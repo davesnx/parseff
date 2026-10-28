@@ -4,3 +4,12 @@
  (libraries re uucp)
  (ocamlopt_flags
   (:standard -O3 -unbox-closures -inline 50)))
+
+(rule
+ (targets compat.ml)
+ (deps compat/compat_stock.ml compat/compat_oxcaml.ml)
+ (action
+  (with-stdout-to
+   %{targets}
+   (system
+    "if %{ocamlopt} -config | grep -q '^flambda_backend: true'; then cat compat/compat_oxcaml.ml; else cat compat/compat_stock.ml; fi"))))

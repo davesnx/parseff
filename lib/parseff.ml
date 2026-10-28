@@ -276,7 +276,7 @@ module State = struct
       active = false;
     }
 
-  let key : t Domain.DLS.key = Domain.DLS.new_key make
+  let key : t Compat.key = Compat.new_key make
   let[@inline always] is_active (t : t) = t.active
   let[@inline always] get_diagnostics_rev (t : t) = t.diagnostics_rev
 
@@ -389,7 +389,7 @@ end
 exception Not_in_parse_context
 
 let () =
-  Printexc.register_printer (function
+  Compat.register_printer (function
     | Not_in_parse_context ->
         Some
           "Parseff: parser called outside of a parse context. Parser \
@@ -401,7 +401,7 @@ let () =
     )
 
 let[@inline always] get_state () =
-  let st = Domain.DLS.get State.key in
+  let st = Compat.get State.key in
   if not (State.is_active st) then raise Not_in_parse_context;
   st
 
@@ -2015,7 +2015,7 @@ let attach_diagnostics result diagnostics =
       Stdlib.Error { pos; error; diagnostics }
 
 let parse ?(max_depth = 128) input (parser : unit -> 'a) : ('a, 'e) result =
-  let st = Domain.DLS.get State.key in
+  let st = Compat.get State.key in
   let saved = State.save st in
   State.reset_for_input st ~input ~max_depth;
   let result =
@@ -2038,7 +2038,7 @@ let parse_until_end ?(max_depth = 128) input (parser : unit -> 'a) :
       'd
     )
     result_with_diagnostics =
-  let st = Domain.DLS.get State.key in
+  let st = Compat.get State.key in
   let saved = State.save st in
   State.reset_for_input st ~input ~max_depth;
   let result =
@@ -2071,7 +2071,7 @@ let parse_source ?(max_depth = 128)
       | `Depth_limit_exceeded of string ]
     )
     result =
-  let st = Domain.DLS.get State.key in
+  let st = Compat.get State.key in
   let saved = State.save st in
   State.reset_for_source st ~src ~max_depth ~backtrack_window;
   let result =
@@ -2102,7 +2102,7 @@ let parse_source_until_end ?(max_depth = 128)
       'd
     )
     result_with_diagnostics =
-  let st = Domain.DLS.get State.key in
+  let st = Compat.get State.key in
   let saved = State.save st in
   State.reset_for_source st ~src ~max_depth ~backtrack_window;
   let result =
