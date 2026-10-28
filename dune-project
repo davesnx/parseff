@@ -41,7 +41,6 @@
    (eio_main :with-test)
    (miou :with-test)
    (benchmark :with-test)
-   (angstrom :with-test)
    (mparser :with-test)
 
   ;; Dev dependencies

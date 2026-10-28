@@ -2,38 +2,6 @@ open Benchmark
 
 let csv_input = "hello,world,foo,bar,baz,qux,quux,corge,grault,garply"
 
-(** {1 Angstrom} *)
-
-module Angstrom_CSV = struct
-  open Angstrom
-
-  let field = take_while (function ',' -> false | _ -> true)
-  let csv = sep_by (char ',') field
-  let parse input = parse_string ~consume:All csv input |> Result.to_option
-end
-
-(** {1 Angstrom (optimized)} *)
-
-module Angstrom_CSV_Optimized = struct
-  open Angstrom
-
-  let field = take_while (function ',' -> false | _ -> true)
-
-  (* Manual loop with peek_char — no sep_by backtracking *)
-  let csv =
-    field >>= fun first ->
-    let rec loop acc =
-      peek_char >>= function
-      | Some ',' ->
-          advance 1 *> field >>= fun f -> loop (f :: acc)
-      | _ ->
-          return (List.rev acc)
-    in
-    loop [ first ]
-
-  let parse input = parse_string ~consume:All csv input |> Result.to_option
-end
-
 (** {1 MParser} *)
 
 module MParser_CSV = struct
@@ -95,12 +63,6 @@ let () =
       Bench_case.make ~name:"Parseff (generic)" ~iterations:2000000L (fun () ->
           ignore (Parseff_CSV_Generic.parse csv_input)
       );
-      Bench_case.make ~name:"Angstrom" ~iterations:2000000L (fun () ->
-          ignore (Angstrom_CSV.parse csv_input)
-      );
-      Bench_case.make ~name:"Angstrom (opt)" ~iterations:2000000L (fun () ->
-          ignore (Angstrom_CSV_Optimized.parse csv_input)
-      );
       Bench_case.make ~name:"MParser" ~iterations:2000000L (fun () ->
           ignore (MParser_CSV.parse csv_input)
       );
@@ -111,7 +73,7 @@ let () =
     List.iter Bench_case.run benches
   done;
 
-  Bench_style.print_banner "CSV Benchmark: Parseff vs Angstrom vs MParser";
+  Bench_style.print_banner "CSV Benchmark: Parseff vs MParser";
   Bench_style.print_label_value "Input" csv_input;
   print_newline ();
 
@@ -126,7 +88,7 @@ let () =
     Bench_report.print_gc_quick ~title:"GC Quick Stats (single batch)" benches
   in
   Bench_report.write_gc_quick_artifacts ~artifact_name:"bench_csv"
-    ~bench_name:"CSV Benchmark: Parseff vs Angstrom vs MParser"
+    ~bench_name:"CSV Benchmark: Parseff vs MParser"
     [ { section with title = "Main benchmark cases" } ];
 
   print_newline ();

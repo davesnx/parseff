@@ -2,77 +2,6 @@ open Benchmark
 
 let arith_input = "1+2*3+4"
 
-(** {1 Angstrom} *)
-
-module Angstrom_Arith = struct
-  open Angstrom
-
-  let is_digit c = c >= '0' && c <= '9'
-  let number = take_while1 (fun c -> is_digit c) >>| int_of_string
-
-  let chainl1 p op =
-    let rec go acc =
-      op >>= (fun f -> p >>= fun x -> go (f acc x)) <|> return acc
-    in
-    p >>= fun init -> go init
-
-  let mul_op = char '*' *> return ( * ) <|> char '/' *> return ( / )
-  let add_op = char '+' *> return ( + ) <|> char '-' *> return ( - )
-  let term = chainl1 number mul_op
-  let expr = chainl1 term add_op
-  let parse input = parse_string ~consume:All expr input |> Result.to_option
-end
-
-(** {1 Angstrom (optimized)} *)
-
-module Angstrom_Arith_Optimized = struct
-  open Angstrom
-
-  let is_digit c = c >= '0' && c <= '9'
-
-  (* Zero-copy integer parsing via Unsafe *)
-  let number =
-    Unsafe.take_while1 is_digit (fun bs ~off ~len ->
-        let rec go acc i =
-          if i >= off + len then
-            acc
-          else
-            let d = Char.code (Bigstringaf.unsafe_get bs i) - Char.code '0' in
-            go ((acc * 10) + d) (i + 1)
-        in
-        go 0 off
-    )
-
-  (* Manual precedence loop with peek_char — no chainl1/<|> backtracking *)
-  let term =
-    number >>= fun init ->
-    let rec loop acc =
-      peek_char >>= function
-      | Some '*' ->
-          advance 1 *> number >>= fun n -> loop (acc * n)
-      | Some '/' ->
-          advance 1 *> number >>= fun n -> loop (acc / n)
-      | _ ->
-          return acc
-    in
-    loop init
-
-  let expr =
-    term >>= fun init ->
-    let rec loop acc =
-      peek_char >>= function
-      | Some '+' ->
-          advance 1 *> term >>= fun t -> loop (acc + t)
-      | Some '-' ->
-          advance 1 *> term >>= fun t -> loop (acc - t)
-      | _ ->
-          return acc
-    in
-    loop init
-
-  let parse input = parse_string ~consume:All expr input |> Result.to_option
-end
-
 (** {1 MParser} *)
 
 module MParser_Arith = struct
@@ -231,12 +160,6 @@ let () =
       Bench_case.make ~name:"Parseff (generic)" ~iterations:5000000L (fun () ->
           ignore (Parseff_Arith_Generic.parse arith_input)
       );
-      Bench_case.make ~name:"Angstrom" ~iterations:5000000L (fun () ->
-          ignore (Angstrom_Arith.parse arith_input)
-      );
-      Bench_case.make ~name:"Angstrom (opt)" ~iterations:5000000L (fun () ->
-          ignore (Angstrom_Arith_Optimized.parse arith_input)
-      );
       Bench_case.make ~name:"MParser" ~iterations:5000000L (fun () ->
           ignore (MParser_Arith.parse arith_input)
       );
@@ -247,8 +170,7 @@ let () =
     List.iter Bench_case.run benches
   done;
 
-  Bench_style.print_banner
-    "Arithmetic Benchmark: Parseff vs Angstrom vs MParser";
+  Bench_style.print_banner "Arithmetic Benchmark: Parseff vs MParser";
   Bench_style.print_label_value "Input" arith_input;
   print_newline ();
 
@@ -263,7 +185,7 @@ let () =
     Bench_report.print_gc_quick ~title:"GC Quick Stats (single batch)" benches
   in
   Bench_report.write_gc_quick_artifacts ~artifact_name:"bench_arithmetic"
-    ~bench_name:"Arithmetic Benchmark: Parseff vs Angstrom vs MParser"
+    ~bench_name:"Arithmetic Benchmark: Parseff vs MParser"
     [ { section with title = "Main benchmark cases" } ];
 
   print_newline ();

@@ -8,12 +8,6 @@ let[@inline always] is_digit_or_sign = function
   | _ ->
       false
 
-let[@inline always] is_ws = function
-  | ' ' | '\t' | '\n' | '\r' ->
-      true
-  | _ ->
-      false
-
 module Parseff_JSON = struct
   let json_array_generic () =
     Parseff.skip_whitespace ();
@@ -64,63 +58,6 @@ module Parseff_JSON_Optimized = struct
         None
 end
 
-module Angstrom_JSON = struct
-  open Angstrom
-
-  let ws = skip_while is_ws
-  let number = take_while1 is_digit_or_sign >>| float_of_string
-
-  let json_array =
-    ws *> char '[' *> ws *> sep_by (ws *> char ',' *> ws) number
-    <* ws <* char ']'
-
-  let parse input =
-    parse_string ~consume:All json_array input |> Result.to_option
-end
-
-module Angstrom_JSON_Optimized = struct
-  open Angstrom
-
-  let is_ws = function ' ' | '\t' | '\n' | '\r' -> true | _ -> false
-  let is_digit_or_sign = function '0' .. '9' | '-' | '.' -> true | _ -> false
-
-  let number =
-    Unsafe.take_while1 is_digit_or_sign (fun bs ~off ~len ->
-        if len = 1 then
-          Float.of_int
-            (Char.code (Bigstringaf.unsafe_get bs off) - Char.code '0')
-        else if len = 2 && Bigstringaf.unsafe_get bs off >= '1' then
-          Float.of_int
-            (((Char.code (Bigstringaf.unsafe_get bs off) - Char.code '0') * 10)
-            + Char.code (Bigstringaf.unsafe_get bs (off + 1))
-            - Char.code '0'
-            )
-        else
-          float_of_string (Bigstringaf.substring bs ~off ~len)
-    )
-
-  let json_array =
-    char '[' *> skip_while is_ws
-    *> ( peek_char >>= function
-         | Some ']' ->
-             advance 1 *> return []
-         | _ ->
-             number >>= fun first ->
-             let rec loop acc =
-               skip_while is_ws *> peek_char >>= function
-               | Some ',' ->
-                   advance 1 *> skip_while is_ws *> number >>= fun n ->
-                   loop (n :: acc)
-               | _ ->
-                   skip_while is_ws *> char ']' *> return (List.rev acc)
-             in
-             loop [ first ]
-       )
-
-  let parse input =
-    parse_string ~consume:All json_array input |> Result.to_option
-end
-
 let run_section title input iterations benches =
   Bench_style.print_banner title;
   Bench_style.print_label_value "Input" input;
@@ -145,12 +82,6 @@ let () =
       Bench_case.make ~name:"Parseff (generic)" ~iterations:1000000L (fun () ->
           ignore (Parseff_JSON.parse json_input)
       );
-      Bench_case.make ~name:"Angstrom (generic)" ~iterations:1000000L (fun () ->
-          ignore (Angstrom_JSON.parse json_input)
-      );
-      Bench_case.make ~name:"Angstrom (optimized)" ~iterations:1000000L
-        (fun () -> ignore (Angstrom_JSON_Optimized.parse json_input)
-      );
     ]
   in
   for _ = 1 to 1000 do
@@ -158,10 +89,9 @@ let () =
   done;
 
   let section =
-    run_section "JSON Benchmark: Parseff vs Angstrom" json_input 1000000L
-      benches
+    run_section "JSON Benchmark: Parseff" json_input 1000000L benches
   in
   Bench_report.write_gc_quick_artifacts ~artifact_name:"bench_json"
-    ~bench_name:"JSON Benchmark: Parseff vs Angstrom" [ section ];
+    ~bench_name:"JSON Benchmark: Parseff" [ section ];
 
   Bench_style.print_notice "Note" "Higher throughput (N/s) is better."

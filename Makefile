@@ -75,6 +75,32 @@ init: setup-githooks create-switch pin install ## Create a local dev enviroment
 BENCH_FILES := $(wildcard bench/bench_*.ml)
 BENCH_NAMES := $(patsubst bench/bench_%.ml,bench-%,$(BENCH_FILES))
 
+OXCAML_SWITCH ?= parseff-oxcaml
+OXCAML_VERSION ?= 5.4.0+ox
+OXCAML_DUNE = opam exec --switch=$(OXCAML_SWITCH) -- dune
+OXCAML_BUILD_DIR = _build-oxcaml
+
+.PHONY: create-switch-oxcaml
+create-switch-oxcaml: ## Create the OxCaml opam switch
+	opam switch create $(OXCAML_SWITCH) $(OXCAML_VERSION) --repos ox=git+https://github.com/oxcaml/opam-repository.git,default -y
+
+.PHONY: install-oxcaml
+install-oxcaml: ## Install dependencies into the OxCaml switch
+	opam install --switch=$(OXCAML_SWITCH) re uucp alcotest eio_main benchmark mparser -y
+
+.PHONY: init-oxcaml
+init-oxcaml: create-switch-oxcaml install-oxcaml ## Create an OxCaml dev enviroment
+
+.PHONY: test-oxcaml
+test-oxcaml: ## Run the unit tests with OxCaml
+	$(OXCAML_DUNE) build @test/runtest --build-dir=$(OXCAML_BUILD_DIR)
+
+.PHONY: bench-oxcaml
+bench-oxcaml: ## Run all benchmarks with OxCaml
+	@for f in $(BENCH_FILES); do \
+		$(OXCAML_DUNE) exec $${f%.ml}.exe --build-dir=$(OXCAML_BUILD_DIR) --profile=release --display-separate-messages --no-print-directory || exit 1; \
+	done
+
 .PHONY: bench
 bench: $(BENCH_NAMES) ## Run all benchmarks
 
