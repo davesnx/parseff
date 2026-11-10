@@ -207,3 +207,10 @@ Reference hand loops, not in the primary metric (4): `ref_json_loop_small`,
 ## Key Insights (batch 3)
 - The small primitives had more avoidable cost than the combinators after batches 1 and 2: allocation in `peek_char`, a closure in `consume`, and a refill-capable check on every call.
 - `take_while` with a short match is now dominated by `String.sub` (about 100 instructions in C) and the scan-loop setup around the predicate closure call.
+
+## Correction (2026-11-10, during batch 4): cycles ratios of runs 2, 6 and 10
+- Cause: `best.exe` was copied from `_build/default` AFTER `./autoresearch.checks.sh`, which rebuilds in the dev profile (dune passes `-opaque`, so the library is not inlined into the bench). Candidate executables were copied after `./autoresearch.sh` (release). The three gates that used `best.exe` compared dev against release and favoured the candidate.
+- Found by worker b4-c3: `best.exe` was 5941448 bytes, a release build of the same commit 6009800.
+- Redone with release builds on both sides (7 rounds each): run 2 0.9348 (was 0.8774), run 6 0.9944 (was 0.9297), run 10 0.9636 (was 0.9200). Runs 5, 9 and 13 already compared two release builds and stand (0.9945, 0.9911, 0.9860).
+- Decisions unchanged: no kept change loses in cycles. Runs 5, 6, 9 and 13 are equal within the 2% noise floor; runs 2 and 10 are real gains in time.
+- Rule from now on: copy the candidate and best executables right after `./autoresearch.sh`, before the checks; `best.exe` is now the release build of e846888.
