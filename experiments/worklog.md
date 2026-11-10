@@ -178,3 +178,32 @@ Reference hand loops, not in the primary metric (4): `ref_json_loop_small`,
 ## Key Insights (batch 2)
 - Per-primitive overhead is now near its floor without unsafe primitives.
 - Small cases carry a GC step effect: compare non-GC instructions when a small case moves by more than a few percent.
+
+### Run 10, batch 3: primitive-entry-overhead - ir_geomean=724341.3 (KEEP)
+- Timestamp: 2026-11-10
+- Base: 78cc86b
+- Candidate: 3e4b4984e209...
+- Files: lib/parseff.ml
+- Result: -4.18% vs batch base, -13.32% vs baseline. Paired cycles ratio 0.920 (7 rounds, 0.900 to 0.923). Commit ca8589c.
+- Insight: per call, `peek_char` 187 -> 21 instructions (no `Some` allocation, table of 256 options), `consume "ab"` 315 -> 100 (no closure), `digit` 63 -> 36, `skip_whitespace` 64 -> 38, `char` 39 -> 34. The in-memory case needs one compare; refill and end of input moved to out-of-line slow functions.
+- Dead end inside it: `Bytes.create` + `blit_string` for slices is slower than `String.sub` (blit is not inlined).
+
+### Run 11, batch 3: per-parse-setup-merge - ir_geomean=748639.2 (RUNNER_UP, kept in run 13)
+- Base: 78cc86b
+- Candidate: 30170ce4bee9...
+- Result: -0.97% vs batch base; 11 fewer minor words per parse; 140 to 170 fewer non-GC instructions per parse. Fast path of get_state identical in the disassembly.
+
+### Run 12, batch 3: remaining-closure-paths - ir_geomean=755790.8 (RUNNER_UP, not combined)
+- Base: 78cc86b
+- Candidate: a55ee1ddc54a...
+- Result: -0.02% vs batch base; only end_by_large moved (-1.03%). `or_` has nothing left to remove. `fold_right` was left alone: three behaviours depend on its frame layout.
+- Insight: the closure direction is exhausted for what the benchmark covers.
+
+### Run 13, batch 3: combine-primitives-and-setup - ir_geomean=717315.9 (KEEP)
+- Base: ca8589c
+- Candidate: 30170ce4bee9... applied with --3way, clean
+- Result: -0.97% vs run 10, -14.16% vs baseline. Paired cycles ratio 0.986, 6 of 7 rounds below 1.0. Commit e846888.
+
+## Key Insights (batch 3)
+- The small primitives had more avoidable cost than the combinators after batches 1 and 2: allocation in `peek_char`, a closure in `consume`, and a refill-capable check on every call.
+- `take_while` with a short match is now dominated by `String.sub` (about 100 instructions in C) and the scan-loop setup around the predicate closure call.

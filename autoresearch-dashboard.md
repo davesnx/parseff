@@ -1,10 +1,10 @@
 # Autoresearch Dashboard: parseff generic combinator performance before 0.6.0
 
-**Batches:** 2 | **Runs:** 9 | **Kept:** 5 | **Runner-ups:** 4 | **Discarded:** 0 | **Failed:** 0
+**Batches:** 3 | **Runs:** 13 | **Kept:** 7 | **Runner-ups:** 6 | **Discarded:** 0 | **Failed:** 0
 **Baseline:** ir_geomean: 835603.4 instructions (#1)
-**Best:** ir_geomean: 755965.8 instructions (#9, -9.53%)
-**Confidence:** 4.8x (best gain / MAD of all runs; the metric is deterministic, so MAD here is the spread between candidates, not noise)
-**Stop:** 8/30 experiments | 0/3 plateau batches | 26/120 minutes
+**Best:** ir_geomean: 717315.9 instructions (#13, -14.16%)
+**Confidence:** 8.7x (best gain / MAD of all runs; the metric is deterministic, so MAD here is the spread between candidates, not noise)
+**Stop:** 12/30 experiments | 0/3 plateau batches | 44/120 minutes
 
 | # | batch | hypothesis | candidate ref | ir_geomean | vs baseline | cycles ratio | status |
 |---|-------|------------|---------------|------------|-------------|--------------|--------|
@@ -17,3 +17,7 @@
 | 7 | 2 | cheap-failure-record | f3f4b82099fd | 771102.3 | -7.72% |  | runner_up |
 | 8 | 2 | per-parse-setup | 6e5cdf39f938 | 762181.3 | -8.79% |  | runner_up |
 | 9 | 2 | combine-cache-and-failure-record | f3f4b82099fd | 755965.8 | -9.53% | 0.9911 | keep |
+| 10 | 3 | primitive-entry-overhead | 3e4b4984e209 | 724341.3 | -13.32% | 0.92 | keep |
+| 11 | 3 | per-parse-setup-merge | 30170ce4bee9 | 748639.2 | -10.41% |  | runner_up |
+| 12 | 3 | remaining-closure-paths | a55ee1ddc54a | 755790.8 | -9.55% |  | runner_up |
+| 13 | 3 | combine-primitives-and-setup | 30170ce4bee9 | 717315.9 | -14.16% | 0.986 | keep |

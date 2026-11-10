@@ -143,3 +143,21 @@ experiments/worklog.md):
 - The large cases spend 35-73% outside lib/parseff.ml: `float_of_string`,
   `int_of_string`, string slices, and GC (the result list of 20k-60k
   elements is promoted). Gains on combinators show diluted there.
+
+### This session (2026-11-10, base b720135, baseline ir_geomean=835603.4)
+Kept, in order: 525bd8e `one_of`/`optional` on one rewind frame, no closure per alternative (-5.1%);
+5d19dd3 one frame and one handler per `many`/`sep_by`/`fold_left` loop (-7.6% cumulative);
+7a33702 no-parse state off the fast path of the state lookup (-9.4%);
+78cc86b inline advance of the furthest-failure record (-9.5%);
+ca8589c one-compare in-memory fast path for `char`, `satisfy`, `peek_char`, `digit`, `any_char`,
+`end_of_input`, `skip_whitespace`, no `Some` allocation in `peek_char`, no closure in `consume` (-13.3%);
+e846888 two state slots per domain, no DLS.set or slot allocation per parse, no `until_end` closure (-14.2%).
+Each kept change passed the paired cycles gate (ratios 0.88, 0.99, 0.93, 0.99, 0.92, 0.99).
+
+Dead ends and limits found: recording a failure is already about 14 instructions; `or_` has nothing left
+to remove; `fold_right` depends on its per-element frames (commit rewinds two elements, `f` raising `Fail`
+falls back, streaming pin); `Bytes.create` + `blit_string` is slower than `String.sub`; the state lookup
+cannot get below three loads, a `Domain.self` C call and a compare without unsafe primitives; small cases
+carry 3,100 to 4,200 instructions of major GC slices per iteration that move in steps with allocation.
+Not combined: remaining-closure-paths (b3-c2 patch: `end_by` and `sep_by ~at_least` on the single-frame
+loop, -0.02%).
