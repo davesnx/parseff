@@ -114,3 +114,37 @@ Reference hand loops, not in the primary metric (4): `ref_json_loop_small`,
 
 ## Next Ideas
 - See autoresearch.ideas.md.
+
+### Run 2, batch 1: one-of-optional-direct - ir_geomean=792761.0 (KEEP)
+- Timestamp: 2026-11-10
+- Base: ec26906
+- Candidate: 08511b19cfbb...
+- Files: lib/parseff.ml
+- Result: -5.13% vs baseline. one_of_char -20% to -24%, kw_backtrack_small -21%, stream_backtrack_64k -25%, minor words of one_of_char_large 1360122 -> 360072. Paired cycles ratio 0.877 (5 rounds). Commit 525bd8e.
+- Insight: the closure per alternative and the frame push/pop per alternative were the cost of `one_of`; one frame restored between alternatives is enough.
+- Next: the same single-frame idea for `or_` chains is not possible (binary), but `fold_right` and `sep_by ~at_least` still go through closures.
+
+### Run 3, batch 1: repeat-frame-reuse - ir_geomean=815257.5 (RUNNER_UP, kept in run 5)
+- Base: ec26906
+- Candidate: 0a4d48e0ee5d...
+- Files: lib/parseff.ml
+- Result: -2.43% vs baseline. csv_lines_large -7.1%, arith_large -4.9%, many/end_by -3.7%. gap_csv_large 1.083 -> 1.006. fold_left no longer allocates a tuple per iteration.
+- Insight: one frame and one handler per loop; the frame is reset per iteration (position, diagnostics length, kind word).
+
+### Run 4, batch 1: cheaper-get-state - ir_geomean=814404.9 (RUNNER_UP, not combined)
+- Base: ec26906
+- Candidate: 907b49ffd0ba...
+- Files: lib/parseff.ml
+- Result: -2.54% vs baseline, but about half comes from `one_of` passing `st`, which run 2 supersedes. The cache part alone measured about -1.4% (824378.9 to 822593.4 in the worker's steps).
+- Insight: `Domain.self` is a noalloc external but still a C call; the fast path can skip the `State.none` test by never caching `none` under the owner id.
+- Next: re-derive the cache part on the new best.
+
+### Run 5, batch 1: combine-one-of-and-repeat-frame - ir_geomean=772485.0 (KEEP)
+- Base: 525bd8e
+- Candidate: 0a4d48e0ee5d... applied with --3way, clean
+- Result: -7.55% vs baseline, -2.56% vs run 2. Paired cycles ratio 0.9945 (5 rounds, range 0.947 to 1.008): equal within the 2% noise floor. Commit 5d19dd3.
+- Insight: the two changes touch different combinators and add up almost exactly.
+
+## Key Insights (batch 1)
+- Frame push/pop and closures per alternative or per iteration were the main avoidable cost of the generic combinators.
+- Cycles on this host: reference cases with unchanged code moved by up to 8% between two builds, so only the per-round geomean over all cases is usable.
