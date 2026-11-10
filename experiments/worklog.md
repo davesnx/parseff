@@ -148,3 +148,33 @@ Reference hand loops, not in the primary metric (4): `ref_json_loop_small`,
 ## Key Insights (batch 1)
 - Frame push/pop and closures per alternative or per iteration were the main avoidable cost of the generic combinators.
 - Cycles on this host: reference cases with unchanged code moved by up to 8% between two builds, so only the per-round geomean over all cases is usable.
+
+### Run 6, batch 2: state-cache-fast-path - ir_geomean=757391.2 (KEEP)
+- Timestamp: 2026-11-10
+- Base: 5d19dd3
+- Candidate: 243561d4df8f...
+- Files: lib/parseff.ml
+- Result: -1.95% vs batch base, -9.36% vs baseline. Paired cycles ratio 0.930 (7 rounds, 0.914 to 0.955). Commit 7a33702.
+- Insight: the `State.none` test and a jump left the fast path; what remains is three loads, the `Domain.self` C call and a compare. Going further needs an unsafe primitive.
+
+### Run 7, batch 2: cheap-failure-record - ir_geomean=771102.3 (RUNNER_UP, kept in run 9)
+- Base: 5d19dd3
+- Candidate: f3f4b82099fd...
+- Result: -0.18% vs batch base. Recording a failure was already about 14 instructions plus 4 for the raise; the 75 in the setup profile included the handlers.
+- Insight: in this workload a failure is never below the furthest position; the common cases are "advance an existing record" and "push at the same position".
+
+### Run 8, batch 2: per-parse-setup - ir_geomean=762181.3 (RUNNER_UP, not combined)
+- Base: 5d19dd3
+- Candidate: 6e5cdf39f938...
+- Result: -1.33% vs batch base; every small case 2-5% lower, 11 fewer minor words per parse, about 200 fewer instructions per parse. Conflicts with run 6 in the cache code.
+- Insight: `install` (DLS.set plus a new cache slot, twice per parse) was about 170 instructions; a mutable slot per domain removes it. Caution: 3,100 to 4,200 instructions per iteration of the small cases are major GC slices, a step function of the allocation in the measured window; arith_small's -14.7% was mostly one slice fewer.
+- Next: merge the mutable per-domain slot with the fast path of run 6.
+
+### Run 9, batch 2: combine-cache-and-failure-record - ir_geomean=755965.8 (KEEP)
+- Base: 7a33702
+- Candidate: f3f4b82099fd... applied with --3way, clean
+- Result: -0.19% vs run 6, -9.53% vs baseline. Paired cycles ratio 0.991, all 7 rounds below 1.0 (0.967 to 0.996). Commit 78cc86b.
+
+## Key Insights (batch 2)
+- Per-primitive overhead is now near its floor without unsafe primitives.
+- Small cases carry a GC step effect: compare non-GC instructions when a small case moves by more than a few percent.
