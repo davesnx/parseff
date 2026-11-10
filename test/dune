@@ -19,5 +19,6 @@
   test_range
   test_capture
   test_numbers
-  test_source_each)
+  test_source_each
+  test_ref)
  (libraries parseff alcotest re uucp))
