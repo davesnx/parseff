@@ -1,10 +1,10 @@
 # Autoresearch Dashboard: parseff generic combinator performance before 0.6.0
 
-**Batches:** 4 | **Runs:** 17 | **Kept:** 9 | **Runner-ups:** 7 | **Discarded:** 1 | **Failed:** 0
+**Batches:** 5 | **Runs:** 21 | **Kept:** 11 | **Runner-ups:** 9 | **Discarded:** 1 | **Failed:** 0
 **Baseline:** ir_geomean: 835603.4 instructions (#1)
-**Best:** ir_geomean: 702114.4 instructions (#17, -15.98%)
+**Best:** ir_geomean: 687145.1 instructions (#21, -17.77%)
 **Confidence:** 3.6x (best gain / MAD of all runs; the metric is deterministic, so MAD here is the spread between candidates, not noise)
-**Stop:** 16/30 experiments | 0/3 plateau batches | 77/120 minutes
+**Stop:** 20/30 experiments | 0/3 plateau batches | 96/120 minutes | stopped: time budget: no further batch can finish within 120 minutes
 
 | # | batch | hypothesis | candidate ref | ir_geomean | vs baseline | cycles ratio | status |
 |---|-------|------------|---------------|------------|-------------|--------------|--------|
@@ -25,3 +25,7 @@
 | 15 | 4 | binary-utf8-fast-path | 36f5aea18a05 | 712825.3 | -14.69% | 1.0006 | runner_up |
 | 16 | 4 | streaming-refill-cost | e4328e9f9446 | 707003.3 | -15.39% | 0.9874 | keep |
 | 17 | 4 | combine-streaming-and-binary-utf8 | 36f5aea18a05 | 702114.4 | -15.98% | 0.999 | keep |
+| 18 | 5 | short-slice | a740813f5732 | 690811.0 | -17.33% | 0.9631 | keep |
+| 19 | 5 | loop-iteration-cost | bed71686ea2c | 698478.0 | -16.41% |  | runner_up |
+| 20 | 5 | choice-failure-path | 8a705f851783 | 698398.6 | -16.42% |  | runner_up |
+| 21 | 5 | combine-short-slice-and-loop | bed71686ea2c | 687145.1 | -17.77% | 0.9939 | keep |

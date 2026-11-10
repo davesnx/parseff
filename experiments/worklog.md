@@ -244,3 +244,32 @@ Reference hand loops, not in the primary metric (4): `ref_json_loop_small`,
 ## Key Insights (batch 4)
 - Instruction count and time parted for the first time (run 14). The cycles gate is necessary, not a formality.
 - What remains in the large cases is mostly outside the library: number conversion, `String.sub`, list allocation and GC.
+
+### Run 18, batch 5: short-slice - ir_geomean=690811.0 (KEEP)
+- Timestamp: 2026-11-10
+- Base: e55256d
+- Candidate: a740813f5732...
+- Result: -1.61%; csv_lines_large -5.7%, tlv_10x -4.6%; paired cycles ratio 0.963 (7 rounds, 0.947 to 0.994). Commit 1af4924.
+- Insight: `String.sub` for 2 to 8 bytes is dominated by call overhead; an unrolled byte copy into `Bytes.create` wins, a loop copy and word copies lose. The copy reads with `String.unsafe_get`: the caller's range invariant replaces the check `String.sub` made. Flag for the code review.
+
+### Run 19, batch 5: loop-iteration-cost - ir_geomean=698478.0 (RUNNER_UP, kept in run 21)
+- Base: e55256d
+- Candidate: bed71686ea2c...
+- Result: -0.52%; `many` loop body 34 -> 28 instructions. Conditional stores of the kind word and diag_len cost more than the unconditional ones.
+
+### Run 20, batch 5: choice-failure-path - ir_geomean=698398.6 (RUNNER_UP, not combined)
+- Base: e55256d
+- Candidate: 8a705f851783...
+- Result: -0.53%, of which 0.42% comes from setting `frames_top` directly in the choice combinators, which removes the `Invalid_argument` consistency check of `pop_rewind_frame`. Not combined: a safety net for 0.4% of instructions that the cycles gate cannot confirm. The `retry_frame` part alone is -0.11%.
+
+### Run 21, batch 5: combine-short-slice-and-loop - ir_geomean=687145.1 (KEEP)
+- Base: 1af4924
+- Candidate: bed71686ea2c... applied with --3way, clean
+- Result: -0.53% vs run 18, -17.77% vs baseline. Paired cycles ratio 0.994 (0.981 to 1.006): equal. Commit 741976b.
+
+## Stop (2026-11-10)
+- Reason: time budget. 94 minutes used when batch 5 was measured; a sixth batch could not finish within 120.
+- Final: ir_geomean 835603.4 -> 687145.0 (-17.77%), 10 kept library commits, 20 experiments, 0 plateau batches.
+- Final checks on 741976b: `./autoresearch.sh` exit 0 (687145.0), `./autoresearch.checks.sh` exit 0, 14 suites.
+- Baseline to best in user-mode cycles, release builds on both sides, 7 rounds: median 0.820 (0.799 to 0.824). Largest gains: one_of_char 0.66 to 0.69, stream_backtrack_64k 0.68, optional_small 0.70, stream_be_int32_4k 0.71. Smallest: end_by_large 0.94, json_optimized_small 0.94.
+- Instruction gap of `sep_by` against the hand loop: JSON 1.04/1.09 -> 1.02/0.99, CSV 1.08/1.08 -> 1.04/1.00.

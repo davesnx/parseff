@@ -161,3 +161,17 @@ cannot get below three loads, a `Domain.self` C call and a compare without unsaf
 carry 3,100 to 4,200 instructions of major GC slices per iteration that move in steps with allocation.
 Not combined: remaining-closure-paths (b3-c2 patch: `end_by` and `sep_by ~at_least` on the single-frame
 loop, -0.02%).
+Batches 4 and 5: 0d9ebf4 count dropped newlines eight bytes per step with `String.get_int64_ne`, reuse a
+per-source regex buffer (-15.4%); e55256d fast paths for the binary readers and the UTF-8 primitives (-16.0%);
+1af4924 slices of 2 to 8 bytes with an unrolled byte copy (-17.3%); 741976b repeat frame base computed once
+per loop (-17.8%). Final ir_geomean=687145.0. Baseline to best in cycles: 0.820.
+
+More dead ends: building result lists in order (tail-modulo-cons or bounded recursion) cuts instructions
+by 2.1% and allocation by 3 words per element but LOSES 4% in cycles (`caml_initialize` per element);
+conditional stores in the repeat frame reset cost more than unconditional ones; a loop copy or word copies
+for short slices are slower than `String.sub`.
+Measurement rule learned: `./autoresearch.checks.sh` rebuilds `_build/default` in the dev profile (library
+not inlined into the bench). Copy executables for the cycles gate right after `./autoresearch.sh`.
+Not combined, patches kept under .workplace/autoresearch-0.6.0/batches/: b3-c2 (end_by, sep_by ~at_least),
+b5-c3 (choice failure path; removes a consistency check).
+
