@@ -1,0 +1,116 @@
+# Worklog: parseff generic combinator overhead
+
+- Session start: 2026-11-10
+- Branch: autoresearch/perf-0.6.0-2026-11-10, base b720135 (0.5.0 plus
+  `capture`, `recover`, `warn ?pos`)
+- Host: 512 cores, shared and loaded (load average about 110-130 during
+  setup). OCaml 5.3.0 without flambda. Hardware counters work
+  (`perf stat -e cycles:u`, `perf_event_paranoid=0`). Primary metric is the
+  callgrind instruction count; the paired cycles comparison is the gate.
+
+## Data summary
+`bench/autoresearch/ar_bench.ml`, 35 cases. Small cases run 2000 iterations
+under callgrind, large and streaming cases 3.
+
+Kept from October (22, same names): `json_generic_small`,
+`json_optimized_small`, `csv_generic_small`, `csv_fused_small`,
+`arith_small`, `tlv_10x`, `utf8_mixed`, `json_generic_large` (20k numbers,
+`sep_by`), `csv_lines_large` (20k lines, `many` of `sep_by`),
+`arith_large` (20k terms, `fold_left` + `or_`), `stream_csv_lines_4k`,
+`stream_regex_words_4k`, `stream_be_int32_4k`, `stream_json_64k`,
+`kw_backtrack_small` (`one_of` of 6 `consume`, last matches),
+`kw_backtrack_label` (`one_of` of 6 labelled `satisfy`), `json_value_backtrack`,
+`json_ctx_backtrack` (recursive JSON with `rec_`, `expect`, `context`),
+`err_json_unclosed_1k`, `err_keyword_miss`, `err_stream_unclosed_4k`,
+`stream_backtrack_64k`.
+
+New, in the primary metric (9):
+- `many_digits_small` / `many_digits_large`: `many` of (digits, skip
+  whitespace), 10 / 20k numbers, checksum of the values.
+- `one_of_char_small` / `one_of_char_large`: `many` of `one_of` with 6 `char`
+  alternatives, input cycles a..f (average 2.5 failed alternatives per
+  element), 12 / 60k chars, checksum of the alternative indices.
+- `or_pair_large`: `many` of `or_ (char 'x') (char 'y')`, 60k chars, half
+  take the right branch.
+- `optional_small` / `optional_large`: `many` of (`optional (char '-')`,
+  digits, skip whitespace), 10 / 20k signed numbers, checksum.
+- `end_by_large`: `end_by` (letters) (`char ';'`), 20k words, total length.
+
+Reference hand loops, not in the primary metric (4): `ref_json_loop_small`,
+`ref_json_loop_large` (same grammar and element functions as
+`json_generic_*`, loop with `peek_char`), `ref_csv_loop_small` (as
+`csv_generic_small`), `ref_csv_loop_large` (as `csv_lines_large`).
+
+## Baseline
+### Run 1, batch 0: baseline - ir_geomean=835603.4 (KEEP)
+- Timestamp: 2026-11-10
+- Base: b720135 (harness uncommitted at the time of the run)
+- Determinism: two runs of `./autoresearch.sh` gave byte-identical output.
+- Gaps: gap_json_small=1.0408, gap_json_large=1.0882, gap_csv_small=1.0831,
+  gap_csv_large=1.0830.
+- A/A cycles (`autoresearch.cycles.sh`, same build twice, 5 rounds, core 7):
+  round ratios 0.9865, 1.0145, 0.9813, 1.0073, 0.9896; median 0.9896.
+  Per-case ratios range from 0.58 to 1.95 in single rounds; per-case medians
+  from 0.92 to 1.10.
+- Checks: `./autoresearch.checks.sh` exit 0, 14 test suites passed.
+
+| case | ir/iter | minor words/iter |
+|---|---:|---:|
+| json_generic_small | 15102.1 | 140 |
+| json_optimized_small | 13255.4 | 183 |
+| csv_generic_small | 9846.1 | 138 |
+| csv_fused_small | 9358.2 | 181 |
+| arith_small | 8625.0 | 86 |
+| tlv_10x | 6927.6 | 51 |
+| utf8_mixed | 4220.6 | 31 |
+| json_generic_large | 23374855.0 | 200054 |
+| csv_lines_large | 68300165.3 | 1739956 |
+| arith_large | 19084043.3 | 155934 |
+| stream_csv_lines_4k | 77825687.7 | 1740560 |
+| stream_regex_words_4k | 179854237.3 | 8100414 |
+| stream_be_int32_4k | 12020116.0 | 500718 |
+| stream_json_64k | 24172196.7 | 200658 |
+| kw_backtrack_small | 178665.1 | 7464 |
+| kw_backtrack_label | 662602.0 | 8070 |
+| json_value_backtrack | 935315.4 | 26728 |
+| json_ctx_backtrack | 1911984.3 | 84525 |
+| err_json_unclosed_1k | 249926.9 | 2495 |
+| err_keyword_miss | 463393.0 | 19108 |
+| err_stream_unclosed_4k | 1950686.0 | 16025 |
+| stream_backtrack_64k | 23490896.3 | 1168835 |
+| many_digits_small | 11135.1 | 134 |
+| many_digits_large | 12245590.0 | 160054 |
+| one_of_char_small | 17100.3 | 394 |
+| one_of_char_large | 51370433.3 | 1360122 |
+| or_pair_large | 26891567.3 | 360058 |
+| optional_small | 13260.6 | 186 |
+| optional_large | 13510950.0 | 260056 |
+| end_by_large | 12230750.7 | 154347 |
+| ref_json_loop_small | 14509.4 | 135 |
+| ref_json_loop_large | 21479523.0 | 240029 |
+| ref_csv_loop_small | 9090.4 | 129 |
+| ref_csv_loop_large | 63067733.3 | 2179923 |
+
+## Key Insights
+- In instructions, the combinator versions are only 4-9% above the hand
+  loops. The 1.4x reported this week does not show in instruction counts
+  here. The reference loops here use the same element parsers
+  (`take_while`, which allocates a string) as the combinator versions; the
+  hand loop from this week used `take_while_span`. In cycles (30 iterations,
+  3 runs, core 7, process start included) the gap is about 1.01 for JSON
+  and about 1.18 for CSV (csv_lines_large 772-804M vs ref 659-681M cycles),
+  so the CSV gap is about twice as large in cycles as in instructions.
+  Element work dominates:
+  `float_of_string`, string slices and GC are 35-73% of the large cases.
+- Shared per-call costs: `get_state ()` about 13 instructions per call; frame
+  push about 12-14, pop about 5; a failure that ends a loop about 75.
+- `one_of` is the most expensive combinator per element (856 instructions
+  per char in `one_of_char_large`): a closure per tried alternative, a frame
+  per `or_`, failure recording per failed alternative.
+- `kw_backtrack_label` spends about 60% in the bench's own
+  `"label" ^ string_of_int i` (sprintf) per call; library changes show
+  diluted there.
+- Full profile: experiments/setup-report.md.
+
+## Next Ideas
+- See autoresearch.ideas.md.
