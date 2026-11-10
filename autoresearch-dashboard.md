@@ -1,10 +1,10 @@
 # Autoresearch Dashboard: parseff generic combinator performance before 0.6.0
 
-**Batches:** 3 | **Runs:** 13 | **Kept:** 7 | **Runner-ups:** 6 | **Discarded:** 0 | **Failed:** 0
+**Batches:** 4 | **Runs:** 17 | **Kept:** 9 | **Runner-ups:** 7 | **Discarded:** 1 | **Failed:** 0
 **Baseline:** ir_geomean: 835603.4 instructions (#1)
-**Best:** ir_geomean: 717315.9 instructions (#13, -14.16%)
-**Confidence:** 8.7x (best gain / MAD of all runs; the metric is deterministic, so MAD here is the spread between candidates, not noise)
-**Stop:** 12/30 experiments | 0/3 plateau batches | 67/120 minutes
+**Best:** ir_geomean: 702114.4 instructions (#17, -15.98%)
+**Confidence:** 3.6x (best gain / MAD of all runs; the metric is deterministic, so MAD here is the spread between candidates, not noise)
+**Stop:** 16/30 experiments | 0/3 plateau batches | 77/120 minutes
 
 | # | batch | hypothesis | candidate ref | ir_geomean | vs baseline | cycles ratio | status |
 |---|-------|------------|---------------|------------|-------------|--------------|--------|
@@ -21,3 +21,7 @@
 | 11 | 3 | per-parse-setup-merge | 30170ce4bee9 | 748639.2 | -10.41% |  | runner_up |
 | 12 | 3 | remaining-closure-paths | a55ee1ddc54a | 755790.8 | -9.55% |  | runner_up |
 | 13 | 3 | combine-primitives-and-setup | 30170ce4bee9 | 717315.9 | -14.16% | 0.986 | keep |
+| 14 | 4 | list-build-in-order | ce42c99cd3c8 | 702081.8 | -15.98% | 1.0417 | discard |
+| 15 | 4 | binary-utf8-fast-path | 36f5aea18a05 | 712825.3 | -14.69% | 1.0006 | runner_up |
+| 16 | 4 | streaming-refill-cost | e4328e9f9446 | 707003.3 | -15.39% | 0.9874 | keep |
+| 17 | 4 | combine-streaming-and-binary-utf8 | 36f5aea18a05 | 702114.4 | -15.98% | 0.999 | keep |

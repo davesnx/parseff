@@ -214,3 +214,33 @@ Reference hand loops, not in the primary metric (4): `ref_json_loop_small`,
 - Redone with release builds on both sides (7 rounds each): run 2 0.9348 (was 0.8774), run 6 0.9944 (was 0.9297), run 10 0.9636 (was 0.9200). Runs 5, 9 and 13 already compared two release builds and stand (0.9945, 0.9911, 0.9860).
 - Decisions unchanged: no kept change loses in cycles. Runs 5, 6, 9 and 13 are equal within the 2% noise floor; runs 2 and 10 are real gains in time.
 - Rule from now on: copy the candidate and best executables right after `./autoresearch.sh`, before the checks; `best.exe` is now the release build of e846888.
+
+### Run 14, batch 4: list-build-in-order - ir_geomean=702081.8 (DISCARD, constraint)
+- Timestamp: 2026-11-10
+- Base: e846888
+- Candidate: ce42c99cd3c8...
+- Result: -2.12% instructions, but paired cycles ratio 1.042 (7 rounds, 1.018 to 1.051; release builds on both sides). Single cases up to +17% in cycles (err_json_unclosed_1k, stream_json_64k, json_generic_large). Minor words -3 per element.
+- Insight: in-order construction needs `caml_initialize` per element (tail-modulo-cons destination write) or deep recursion; both cost more time than a second young allocation plus `List.rev`. Fewer instructions and less allocation did not mean less time. This is the first candidate the cycles gate stopped.
+- Next: do not retry without a way to write the destination cell without the barrier.
+
+### Run 15, batch 4: binary-utf8-fast-path - ir_geomean=712825.3 (RUNNER_UP, kept in run 17)
+- Base: e846888
+- Candidate: 36f5aea18a05...
+- Result: -0.63%; tlv_10x -7.9%, stream_be_int32_4k -9.2%; cycles ratio 1.0006 overall, target cases 0.90 to 0.94.
+- Insight: per call, Utf8.char on ASCII 127 -> 76, Utf8.letter 151 -> 74, BE.any_double 109 -> 88. Utf8.char on a 2-byte character got 8 instructions slower (127 -> 135).
+
+### Run 16, batch 4: streaming-refill-cost - ir_geomean=707003.3 (KEEP)
+- Base: e846888
+- Candidate: e4328e9f9446... (b4-c3b)
+- Result: -1.44%; streaming cases -2% to -16% in instructions; paired cycles ratio 0.987. Commit 0d9ebf4.
+- Insight: counting newlines in dropped bytes one byte at a time was the largest refill cost (29% of stream_be_int32_4k). The first version used `%caml_string_get64u` and measured 705071.4; the coordinator asked for the public `String.get_int64_ne`, which costs 0.27% of the geomean.
+- Not done: the copy of the kept part on each refill; in-place compaction is the October dead end.
+
+### Run 17, batch 4: combine-streaming-and-binary-utf8 - ir_geomean=702114.4 (KEEP)
+- Base: 0d9ebf4
+- Candidate: 36f5aea18a05... applied with --3way, clean
+- Result: -0.69% vs run 16, -15.98% vs baseline. Paired cycles ratio 0.999 (0.985 to 1.014): equal. Commit e55256d.
+
+## Key Insights (batch 4)
+- Instruction count and time parted for the first time (run 14). The cycles gate is necessary, not a formality.
+- What remains in the large cases is mostly outside the library: number conversion, `String.sub`, list allocation and GC.
