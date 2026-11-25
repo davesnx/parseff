@@ -284,7 +284,7 @@ let http_method () =
 
 ## `Iter`
 
-`Parseff.Iter` (unstable: may change in any minor release) passes each value or byte piece to a callback `f` instead of returning it. Memory stays bounded by one element or one piece, so the input can be much larger than `~backtrack_window`.
+`Parseff.Iter` passes each value or byte piece to a callback `f` instead of returning it. Memory stays bounded by one element or one piece, so the input can be much larger than `~backtrack_window`.
 
 ```ocaml
 module Iter : sig
