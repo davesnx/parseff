@@ -137,13 +137,17 @@ let rec to_string = function
 
 let () =
   match Sys.argv with
-  | [| _; input |] -> (
+  | [| _; "-f"; file |] | [| _; file |] -> (
+      let input =
+        if Sys.argv.(1) = "-f" then In_channel.with_open_bin file In_channel.input_all
+        else file
+      in
       let t =
         Tokens.create ~show:Lexer.show ~eof:Lexer.Eof (Lexer.tokens input)
       in
       match parse input (program t) with
       | Ok e ->
-          Printf.printf "%s = %g\n" (to_string e) (eval [] e)
+          if Sys.argv.(1) = "-f" then Printf.printf "%g\n" (eval [] e) else Printf.printf "%s = %g\n" (to_string e) (eval [] e)
       | Error e ->
           print_endline (render_error ~custom:show_error e)
     )
