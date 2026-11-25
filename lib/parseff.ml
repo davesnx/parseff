@@ -1051,11 +1051,8 @@ let[@inline never] get_state_slow () =
   st
 
 let[@inline always] get_state () =
-  let slot = !State.cache in
-  if slot.dls != State.dls_state () || not slot.live then
-    get_state_slow ()
-  else
-    slot.state
+  let slot = Domain.DLS.get State.key in
+  if not slot.live then get_state_slow () else slot.state
 
 let create_line_index () =
   let starts = Array.make 8 0 in
