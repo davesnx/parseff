@@ -2970,19 +2970,21 @@ let some_chars = Array.init 256 (fun i -> Some (Char.chr i))
 
 let[@inline always] some_char c = Array.unsafe_get some_chars (Char.code c)
 
-let[@inline never] peek_char_slow st =
-  if have st 1 then
-    some_char (char_at st st.pos)
+let[@inline never] peek_char_slow st ahead =
+  if ahead < 0 then
+    invalid_arg "Parseff.peek_char: ~ahead is negative"
+  else if have st (ahead + 1) then
+    some_char (char_at st (st.pos + ahead))
   else
     None
 
-let[@inline] peek_char () =
+let[@inline] peek_char ?(ahead = 0) () =
   let st = get_state () in
-  let p = st.pos in
-  if p < st.input_len then
+  let p = st.pos + ahead in
+  if ahead >= 0 && p < st.input_len then
     some_char (char_at st p)
   else
-    peek_char_slow st
+    peek_char_slow st ahead
 
 let[@inline] position () =
   let st = get_state () in

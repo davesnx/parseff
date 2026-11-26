@@ -1160,12 +1160,8 @@ let line_start_at p =
   else
     Dynarray.get lines (line_index p)
 
-let second () =
-  let _ = Parseff.any_char () in
-  Parseff.peek_char ()
-
 (* The byte after the next one. *)
-let peek_second () = Parseff.look_ahead second
+let peek_second () = Parseff.peek_char ~ahead:1 ()
 
 let[@inline] close_gap at stop nl comment =
   gap.at <- at;
