@@ -2984,6 +2984,20 @@ let[@inline] peek_char () =
   else
     peek_char_slow st
 
+let[@inline never] peek_second_slow st =
+  if have st 2 then
+    some_char (char_at st (st.pos + 1))
+  else
+    None
+
+let[@inline] peek_second () =
+  let st = get_state () in
+  let p = st.pos + 1 in
+  if p < st.input_len then
+    some_char (char_at st p)
+  else
+    peek_second_slow st
+
 let[@inline] position () =
   let st = get_state () in
   st.pos

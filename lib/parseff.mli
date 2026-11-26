@@ -674,6 +674,7 @@ val end_of_input : unit -> unit
     is passed. *)
 
 val peek_char : unit -> char option
+val peek_second : unit -> char option
 (** [peek_char ()] returns [Some c] for the next byte without consuming it, or
     [None] at end of input. Avoids the backtracking frame of {!or_} or
     {!look_ahead} for single-byte dispatch.
