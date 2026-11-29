@@ -119,7 +119,7 @@ let tlv_message () =
 - **Positions**: always byte offsets, advancing by the field width.
 - **Streaming and performance**: multi-byte reads use the stdlib's `String.get_int16_be`/`String.get_int32_le` primitives directly on the buffer and work across chunk boundaries in [`Parseff.Source.parse`](./Parseff-Source.md#val-parse) and [`Parseff.Push`](./Parseff-Push.md).
 
-[`Parseff.render_error`](./Parseff.md#val-render_error) prints lines and columns by default, which mean little in binary input. Pass `~binary:true` to print byte offsets and a hex excerpt instead:
+[`Parseff.render_error`](./Parseff.md#val-render_error) prints lines and columns, which mean little in binary input. [`Parseff.render_binary_error`](./Parseff.md#val-render_binary_error) prints byte offsets and a hex excerpt instead:
 
 ```ocaml
 let frame () =
@@ -130,7 +130,7 @@ let () =
   match Parseff.parse "\x00\x0a\x00\x0ahello" frame with
   | Ok _ -> ()
   | Error e ->
-      print_endline (Parseff.render_error ~name:"frame.bin" ~binary:true e)
+      print_endline (Parseff.render_binary_error ~name:"frame.bin" e)
 ```
 
 Output:
@@ -141,4 +141,4 @@ frame.bin: byte 2: [error] expected 10 bytes, found only 7 (end of input)
   |       ^^^^^^^^^^^^^^^^^^^^                         ^^^^^^^
 ```
 
-Without `~binary:true`, the length byte `0x0a` reads as a newline and the header says `frame.bin:2:1`.
+With [`Parseff.render_error`](./Parseff.md#val-render_error), the length byte `0x0a` reads as a newline and the header says `frame.bin:2:1`.

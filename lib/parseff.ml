@@ -333,7 +333,7 @@ type view = {
   right_cut : bool;
   ending : string;
       (** The line end right after [text] that display drops ([\r], [\n], or
-          [\r\n]), kept for the hex excerpt of [render ~binary:true]. *)
+          [\r\n]), kept for the hex excerpt of [render_binary_error]. *)
 }
 
 type shown = {
@@ -6546,7 +6546,7 @@ let byte_reader ?source e =
    separators, and two spaces. *)
 let hex_ascii_column = (16 * 3) + 1
 
-(* The hex excerpt of [render ~binary:true]: rows of 16 bytes, in hexadecimal
+(* The hex excerpt of [render_binary_error]: rows of 16 bytes, in hexadecimal
    and ASCII, with carets under the error bytes and dashes under the notes, in
    both columns. Returns the gutter width, the notes it placed, and the text to
    append. *)
@@ -6687,7 +6687,7 @@ let hex_excerpt e byte_at =
   emit None rows;
   (w, List.map (fun (n, _, _) -> n) placed, Buffer.contents b)
 
-let render ?name ?source ?custom ?(binary = false) e =
+let render ~binary ?name ?source ?custom e =
   let src =
     match source with
     | Some s when not binary ->
@@ -7157,7 +7157,11 @@ let render ?name ?source ?custom ?(binary = false) e =
   );
   Buffer.contents b
 
-let render_error = render
+let render_error ?name ?source ?custom e =
+  render ~binary:false ?name ?source ?custom e
+
+let render_binary_error ?name ?source ?custom e =
+  render ~binary:true ?name ?source ?custom e
 
 let expected_rank = function
   | Label _ ->

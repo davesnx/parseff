@@ -821,7 +821,7 @@ let error_of = function
   | Error e ->
       e
 
-let render ?source e = Parseff.render_error ~name:"f.bin" ?source ~binary:true e
+let render ?source e = Parseff.render_binary_error ~name:"f.bin" ?source e
 
 let chunked n input =
   let pos = ref 0 in
@@ -1079,17 +1079,14 @@ let test_render_end_of_input () =
     "empty input has no bytes to show"
     "f.bin: byte 0: [error] expected 1 byte, found end of input" (at_end "")
 
-let test_render_default_and_no_name () =
+let test_render_no_name () =
   let e = error_of (Parseff.parse "\xde\xad" (fun () -> Parseff.BE.int16 1)) in
-  Alcotest.(check string)
-    "~binary:false is the default" (Parseff.render_error e)
-    (Parseff.render_error ~binary:false e);
   Alcotest.(check string)
     "without ~name"
     "byte 0: [error] expected int16be 0x0001, found 0xDEAD\n\
      0 | de ad                                            ..\n\
     \  | ^^^^^                                            ^^"
-    (Parseff.render_error ~binary:true e)
+    (Parseff.render_binary_error e)
 
 let () =
   Alcotest.run "binary"
@@ -1220,7 +1217,7 @@ let () =
           Alcotest.test_case "TLV composition" `Quick test_streaming_composition;
         ]
       );
-      ( "render_error ~binary:true",
+      ( "render_binary_error",
         [
           Alcotest.test_case "both ways" `Quick test_render_both_ways;
           Alcotest.test_case "streamed" `Quick test_render_streamed;
@@ -1235,8 +1232,7 @@ let () =
           Alcotest.test_case "long range" `Quick test_render_long_range;
           Alcotest.test_case "offset 0" `Quick test_render_offset_zero;
           Alcotest.test_case "end of input" `Quick test_render_end_of_input;
-          Alcotest.test_case "default and no name" `Quick
-            test_render_default_and_no_name;
+          Alcotest.test_case "no name" `Quick test_render_no_name;
         ]
       );
     ]
