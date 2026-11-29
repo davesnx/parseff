@@ -1771,6 +1771,54 @@ let test_render_eof_after_blank_lines () =
     )
     (stream ~read_size:1 " a\n\n")
 
+(* Issue #165: without [~source], a context that starts after the error, and a
+   single blank line between the line above and an opener at end of input,
+   render as with [~source]. *)
+let test_render_issue_165 () =
+  let both label expected input parser =
+    match Parseff.parse input parser with
+    | Stdlib.Ok _ ->
+        Alcotest.failf "%s: expected an error" label
+    | Stdlib.Error e ->
+        check_render label expected (Parseff.render_error e);
+        check_render (label ^ ", ~source") expected
+          (Parseff.render_error ~source:input e)
+  in
+  both "context after the error"
+    (lines
+       [
+         "1:1: [error] from"; "1 |"; "  | ^"; "  * while parsing ctx, from 4:1";
+       ]
+    )
+    "\n\n\nab"
+    (fun () ->
+      Parseff.literal "\n\n\n";
+      Parseff.context "ctx" (fun () ->
+          let _ = Parseff.any_char () in
+          Parseff.fail ~from:0 "from"
+      )
+    );
+  both "one blank line before an opener at end of input"
+    (lines
+       [
+         "4:1: [error] expected 4 bytes, found end of input";
+         "1 | a";
+         "2 |";
+         "3 |";
+         "  | \xe2\x95\xad\xe2\x94\x80\xe2\x95\xaf";
+         "4 | \xe2\x94\x82";
+         "  | \xe2\x95\xb0\xe2\x94\x80^";
+         "  * while parsing ctx, from 3:1";
+       ]
+    )
+    "a\n\n\n"
+    (fun () ->
+      Parseff.literal "a\n\n";
+      Parseff.context ~delimited:true "ctx" (fun () ->
+          Parseff.Iter.take 5 ignore
+      )
+    )
+
 let test_render_gap () =
   let many_lines = String.concat "" (List.init 40 (fun _ -> "1,\n")) in
   check_render "many hidden lines"
@@ -4857,6 +4905,7 @@ let () =
             test_render_eof_at_line_end;
           test_case "end of input after blank lines" `Quick
             test_render_eof_after_blank_lines;
+          test_case "issue 165" `Quick test_render_issue_165;
           test_case "gap" `Quick test_render_gap;
           test_case "context cap" `Quick test_render_context_cap;
           test_case "invalid UTF-8 and control bytes" `Quick

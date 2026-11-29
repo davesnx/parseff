@@ -6312,6 +6312,10 @@ let shown_of ~input ~base ~input_len ~source_open ~limit idx ~pos ~notes frames
       Some (idx.line_base + l + 1, p - idx.starts.(l) + 1)
     end
   in
+  (* A context can start after the error, as with [fail ~from]. *)
+  let max_frame = List.fold_left (fun m (_, s, _) -> imax m s) 0 frames in
+  if max_frame > pos then
+    extend_line_index idx ~base_offset:base input (imin max_frame input_len);
   let frame_locs =
     List.map
       (fun (_, s, _) ->
@@ -6444,7 +6448,17 @@ let shown_of ~input ~base ~input_len ~source_open ~limit idx ~pos ~notes frames
           | Some start ->
               view ~number:(a.number + 1) ~start ~focus:0
           | None ->
-              None
+              (* The line index can start after [a], which the end-of-input
+                 rule picks by scanning bytes; [a]'s line end gives the
+                 middle line's start. *)
+              let e = a.ending in
+              if (not a.right_cut) && e <> "" && e.[String.length e - 1] = '\n'
+              then
+                view ~number:(a.number + 1)
+                  ~start:(a.first + String.length a.text + String.length e)
+                  ~focus:0
+              else
+                None
         in
         a :: (Option.to_list middle @ with_middles (b :: rest))
     | a :: rest ->
