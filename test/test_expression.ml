@@ -562,7 +562,7 @@ let test_build_effects_on_retry () =
     Printf.sprintf "%s, notes [%s], %d calls" (show r)
       (String.concat "; "
          (List.map
-            (fun (e : Parseff.Diagnostics.entry) -> Warning.text e.value)
+            (fun (e : Parseff.error) -> Warning.text e)
             (Parseff.Diagnostics.to_list notes)
          )
       )
@@ -1672,8 +1672,8 @@ module Precedence = struct
       in
       show r
       :: List.map
-           (fun (e : Parseff.Diagnostics.entry) ->
-             Printf.sprintf "%d:%s" e.pos (Warning.text e.value)
+           (fun (e : Parseff.error) ->
+             Printf.sprintf "%d:%s" e.range.start (Warning.text e)
            )
            (Parseff.Diagnostics.to_list d)
       |> String.concat " "

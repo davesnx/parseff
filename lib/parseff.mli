@@ -258,19 +258,17 @@ val render_binary_error :
     advanced a [capture ~release:true]. *)
 
 module Diagnostics : sig
-  type entry = { pos : int; value : error }
-  (** A recorded diagnostic with [pos = value.range.start]. [value.severity] is
-      [`Warning] for {!val:Parseff.warn} and [`Error] for
-      {!val:Parseff.recover}, {!val:Parseff.require}, or {!val:Parseff.list}. *)
-
   type t
   (** Collector for the diagnostics of one parse. *)
 
   val create : unit -> t
 
-  val to_list : t -> entry list
-  (** Diagnostics in source order by [pos]; entries at the same [pos] keep their
-      emission order. Readable after the parse on both [Ok] and [Error]. *)
+  val to_list : t -> error list
+  (** Diagnostics in source order by [range.start]; errors at the same offset
+      keep their emission order. [severity] is [`Warning] for
+      {!val:Parseff.warn} and [`Error] for {!val:Parseff.recover},
+      {!val:Parseff.require}, or {!val:Parseff.list}. Readable after the parse
+      on both [Ok] and [Error]. *)
 
   val length : t -> int
   val is_empty : t -> bool
@@ -1087,7 +1085,7 @@ val capture :
 val recover :
   ?release:bool ->
   ?contexts:[ `All | `Inner ] ->
-  ?keep:(Diagnostics.entry -> Diagnostics.entry list -> Diagnostics.entry list) ->
+  ?keep:(error -> error list -> error list) ->
   sync:(unit -> unit) ->
   (unit -> 'a) ->
   (error -> 'a) ->
@@ -1110,13 +1108,13 @@ val recover :
       end of input.
     - {b [~keep].} By default, inner diagnostics recorded by [parser] before it
       failed are discarded and only [e] is recorded. Pass [~keep] (a pure
-      function receiving [entry] and the discarded [inner] list in source order,
-      like {!Diagnostics.to_list}) to return the exact entries to record. [keep]
+      function receiving [e] and the discarded [inner] list in source order,
+      like {!Diagnostics.to_list}) to return the exact errors to record. [keep]
       may be called more than once for the same error inside a loop; exceptions
       raised by [keep] escape the parse.
     - {b [~release] and [~contexts]} are forwarded to {!capture}; with
       [~release:true], [sync] starts from the last release point and [inner]
-      holds only entries recorded after it.
+      holds only errors recorded after it.
 
     {@ocaml[
     let assignment () =
@@ -1184,7 +1182,7 @@ val require : (unit -> 'a) -> (error -> 'a) -> 'a
       let errors = Diagnostics.create () in
       assert (parse ~diagnostics:errors "f(1, 2" call = Ok ("f", [ 1; 2 ]));
       match Diagnostics.to_list errors with
-      | [ { Diagnostics.value = e; _ } ] ->
+      | [ e ] ->
           assert (error_message e = "expected ')' or ',', found end of input")
       | _ ->
           assert false
@@ -1193,7 +1191,7 @@ val require : (unit -> 'a) -> (error -> 'a) -> 'a
 val list :
   ?release:bool ->
   ?contexts:[ `All | `Inner ] ->
-  ?keep:(Diagnostics.entry -> Diagnostics.entry list -> Diagnostics.entry list) ->
+  ?keep:(error -> error list -> error list) ->
   ?sep:(unit -> unit) ->
   ?trailing:bool ->
   close:(unit -> bool) ->

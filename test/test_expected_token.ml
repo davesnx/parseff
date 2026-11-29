@@ -72,7 +72,7 @@ let test_require () =
     "parse succeeds" true
     (parse ~diagnostics:errors "x y" p = Ok ());
   match Diagnostics.to_list errors with
-  | [ { value = e; _ } ] ->
+  | [ e ] ->
       Alcotest.(check string)
         "recorded at the token" "2-3 expected 'in', found 'y'"
         (Printf.sprintf "%d-%d %s" e.range.start e.range.stop (error_message e))

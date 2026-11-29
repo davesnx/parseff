@@ -326,8 +326,8 @@ let test_diagnostics_per_value () =
   in
   let seen () =
     List.map
-      (fun (d : Parseff.Diagnostics.entry) ->
-        Printf.sprintf "%d:%s" d.pos (Warning.text d.value)
+      (fun (d : Parseff.error) ->
+        Printf.sprintf "%d:%s" d.range.start (Warning.text d)
       )
       (Parseff.Diagnostics.to_list diags)
   in

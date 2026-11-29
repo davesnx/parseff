@@ -129,7 +129,10 @@ let test_earlier_failure_kept () =
 
 let entries d =
   List.map
-    (fun { Diagnostics.pos; value } -> (pos, Warning.text value))
+    (fun (value : error) ->
+      let pos = value.range.start in
+      (pos, Warning.text value)
+    )
     (Diagnostics.to_list d)
 
 let test_diagnostics_removed () =

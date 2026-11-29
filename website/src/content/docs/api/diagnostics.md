@@ -17,17 +17,16 @@ To recover from syntax errors and continue parsing, see the [Error recovery](./e
 type severity = [ `Error | `Warning ]
 
 module Diagnostics : sig
-  type entry = { pos : int; value : error }
   type t
   val create : unit -> t
-  val to_list : t -> entry list
+  val to_list : t -> error list
   val length : t -> int
   val is_empty : t -> bool
   val clear : t -> unit
 end
 ```
 
-A [`Parseff.Diagnostics.t`](./Parseff-Diagnostics.md#type-t) collects the diagnostics of one parse. Each entry carries a [`Parseff.error`](./Parseff.md#type-error) and its start offset (`pos = value.range.start`):
+A [`Parseff.Diagnostics.t`](./Parseff-Diagnostics.md#type-t) collects the diagnostics of one parse, as [`Parseff.error`](./Parseff.md#type-error) values whose `severity` says where they came from:
 
 - `` `Warning ``: emitted by [`Parseff.warn`](./Parseff.md#val-warn).
 - `` `Error ``: recorded by [`Parseff.recover`](./Parseff.md#val-recover), [`Parseff.require`](./Parseff.md#val-require), or [`Parseff.list`](./Parseff.md#val-list) before continuing.
@@ -89,7 +88,7 @@ let report input =
       Printf.printf "Parse error at %d: %s\n" error.range.start
         (Parseff.error_message error));
   List.iter
-    (fun ({ value; _ } : Parseff.Diagnostics.entry) ->
+    (fun (value : Parseff.error) ->
       print_endline
         (Parseff.render_error ~name:"ip" ~source:input ~custom value))
     (Parseff.Diagnostics.to_list diagnostics)
@@ -112,7 +111,7 @@ To inspect specific entries programmatically, match on `severity` and `kind`:
 ```ocaml
 let octets_out_of_range diagnostics =
   List.filter_map
-    (fun ({ value; _ } : Parseff.Diagnostics.entry) ->
+    (fun (value : Parseff.error) ->
       match value with
       | { severity = `Warning; kind = Custom (Octet_out_of_range n); _ } ->
           Some n

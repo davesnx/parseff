@@ -116,7 +116,7 @@ let run parser input =
   | Ok stmts -> print_endline (String.concat "; " (List.map show stmts))
   | Error e -> print_endline (Parseff.render_error ~source:input e));
   List.iter
-    (fun { Parseff.Diagnostics.value = e; _ } ->
+    (fun e ->
       print_endline (Parseff.render_error ~source:input e))
     (Parseff.Diagnostics.to_list errors)
 ]}
@@ -265,7 +265,7 @@ let run_call ?trailing input =
               args))
   | Error e -> print_endline (Parseff.render_error ~source:input e));
   List.iter
-    (fun { Parseff.Diagnostics.value = e; _ } ->
+    (fun e ->
       print_endline (Parseff.render_error ~source:input e))
     (Parseff.Diagnostics.to_list errors)
 ]}
@@ -362,7 +362,7 @@ let run_expr input =
   | Ok e -> print_endline (show_expr e)
   | Error e -> print_endline (Parseff.render_error ~source:input e));
   List.iter
-    (fun { Parseff.Diagnostics.value = e; _ } ->
+    (fun e ->
       print_endline (Parseff.render_error ~source:input e))
     (Parseff.Diagnostics.to_list errors)
 ]}
@@ -392,8 +392,8 @@ edge cases):
   input (so trailing EOF produces one error instead of cascading).
 - {b Nested diagnostics ([~keep])}: by default, [recover] and [list] discard
   diagnostics recorded inside the failing parser and record only the parser's
-  own error. Pass [~keep:(fun entry inner -> ...)] to keep inner errors instead
-  (e.g., [if inner = [] then [ entry ] else inner]).
+  own error. Pass [~keep:(fun e inner -> ...)] to keep inner errors instead
+  (e.g., [if inner = [] then [ e ] else inner]).
 - {b Contexts ([~contexts])}: recovered errors retain enclosing contexts by
   default ([`All]); pass [~contexts:`Inner] to keep only contexts opened inside
   the recovered parser.

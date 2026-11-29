@@ -7,6 +7,16 @@ description: Update code written for an older Parseff release
 
 How to update code written for an older Parseff release. Each section covers one release step; apply them in order when you skip a release.
 
+## From 0.6 to 0.7
+
+| 0.6 | 0.7 |
+| --- | --- |
+| `skip_to pos` | `advance_to pos` |
+| `Source.of_channel ~buf_size ic` | `Source.of_channel ~buffer_size ic` |
+| `Diagnostics.entry`, with `d.pos` and `d.value` | [`Parseff.Diagnostics.to_list`](./Parseff-Diagnostics.md#val-to_list) returns `error list`: use `e` for `d.value` and `e.range.start` for `d.pos` |
+| `~keep:(fun entry inner -> ...)` on entries | `~keep:(fun e inner -> ...)` on `error` values |
+| `match e.kind with Expected { items; _ }` over every `expected` | add a case for `End_of_frame`, reported for bytes left in a [`Parseff.within`](./Parseff.md#val-within) frame and by `end_of_input` inside one |
+
 ## From 0.5 to 0.6
 
 | 0.5 | 0.6 |

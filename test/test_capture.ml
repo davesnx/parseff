@@ -3,15 +3,11 @@ open Parseff
 let recovering ~sync ~hole p () = recover ~sync p (fun _ -> hole)
 
 let errors d =
-  List.map
-    (fun { Diagnostics.value = e; _ } -> (e.range.start, Warning.text e))
-    (Diagnostics.to_list d)
+  List.map (fun e -> (e.range.start, Warning.text e)) (Diagnostics.to_list d)
 
 let renders ~input d =
   List.map
-    (fun { Diagnostics.value = e; _ } ->
-      render_error ~name:"input" ~source:input e
-    )
+    (fun e -> render_error ~name:"input" ~source:input e)
     (Diagnostics.to_list d)
 
 let show_error = function
@@ -102,7 +98,10 @@ let capture_elem () =
 
 let entries d =
   List.map
-    (fun { Diagnostics.pos; value = e } -> (pos, Warning.text e))
+    (fun (e : error) ->
+      let pos = e.range.start in
+      (pos, Warning.text e)
+    )
     (Diagnostics.to_list d)
 
 let test_empty_element () =
@@ -701,9 +700,7 @@ let test_release_moves_rewind_point () =
       )
     in
     ( Result.get_ok r,
-      List.map
-        (fun (e : Diagnostics.entry) -> Warning.text e.value)
-        (Diagnostics.to_list d)
+      List.map (fun (e : error) -> Warning.text e) (Diagnostics.to_list d)
     )
   in
   let outcome = Alcotest.(pair (triple string int int) (list string)) in
@@ -1154,13 +1151,14 @@ let at_start (e : error) = e.range.start
 
 let show_entries l =
   List.map
-    (fun { Diagnostics.pos; value = (e : error) } ->
+    (fun (e : error) ->
+      let pos = e.range.start in
       (pos, (e.range.start, Warning.text e))
     )
     l
 
 let entries d = show_entries (Diagnostics.to_list d)
-let values d = List.map (fun x -> x.Diagnostics.value) (Diagnostics.to_list d)
+let values d = Diagnostics.to_list d
 let entry_list = Alcotest.(list (pair int (pair int string)))
 let unfinished = (12, "unfinished string")
 let no_closer = (16, "expected ')', found '\\n'")
@@ -1289,7 +1287,7 @@ let test_nested () =
   let r2 = parse ~diagnostics:d "(ax" (fun () -> capture (outer ~last:'x')) in
   (match r2 with Ok (Ok 'x') -> () | _ -> Alcotest.fail "expected outer Ok");
   match Diagnostics.to_list d with
-  | [ { value = { kind = Custom (Warning.Recorded e); _ }; _ } ] ->
+  | [ { kind = Custom (Warning.Recorded e); _ } ] ->
       Alcotest.(check string)
         "inner error" "expected 'b', found 'x'" (error_message e);
       Alcotest.(check (list string))
@@ -1387,8 +1385,8 @@ let one_byte_reads input =
 let test_recover_record () =
   let d = Diagnostics.create () in
   let seen = ref [] in
-  let keep_inner (e : Diagnostics.entry) inner =
-    seen := (e.pos, Warning.text e.value) :: !seen;
+  let keep_inner (e : error) inner =
+    seen := (e.range.start, Warning.text e) :: !seen;
     if inner = [] then
       [ e ]
     else
@@ -1431,7 +1429,7 @@ let test_recover_record_scope () =
         warn (Warning.W "before");
         recover
           ~keep:(fun _ inner ->
-            seen := List.map (fun x -> Warning.text x.Diagnostics.value) inner;
+            seen := List.map (fun x -> Warning.text x) inner;
             []
           )
           ~sync:no_sync
@@ -1650,9 +1648,7 @@ let issue_62_render contexts =
   let input = "call(fn {\n  a;\n  b;\n  c;\n  d d;\n})" in
   match parse ~diagnostics:d input call with
   | Ok () ->
-      List.map
-        (fun { Diagnostics.value = e; _ } -> render_error ~source:input e)
-        (Diagnostics.to_list d)
+      List.map (fun e -> render_error ~source:input e) (Diagnostics.to_list d)
   | Error e ->
       [ render_error ~source:input e ]
 

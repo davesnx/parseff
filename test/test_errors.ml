@@ -2629,7 +2629,8 @@ let test_diagnostics_carry_the_error () =
         "message" "expected \"c\", found 'x'"
         (Parseff.error_message error);
       match Parseff.Diagnostics.to_list diagnostics with
-      | [ { value = { kind = Custom (Warning.W "careful"); _ }; pos = 0 } ] ->
+      | [ { kind = Custom (Warning.W "careful"); range = { start = 0; _ }; _ } ]
+        ->
           ()
       | _ ->
           Alcotest.fail "expected the diagnostic"

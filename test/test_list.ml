@@ -35,9 +35,7 @@ let show_result show = function
       Printf.sprintf "Error at %d: %s" e.range.start (error_message e)
 
 let entries d =
-  List.map
-    (fun { Diagnostics.value = e; _ } -> (e.range.start, Warning.text e))
-    (Diagnostics.to_list d)
+  List.map (fun e -> (e.range.start, Warning.text e)) (Diagnostics.to_list d)
 
 let errs = Alcotest.(list (pair int string))
 
@@ -824,7 +822,7 @@ let test_record_separator () =
         let xs =
           list ~sep:(sym ',')
             ~keep:(fun e _ ->
-              calls := e.pos :: !calls;
+              calls := e.range.start :: !calls;
               []
             )
             ~close:(at '}') ~sync:skip_argument expr
@@ -1348,7 +1346,8 @@ let test_progress () =
         Alcotest.failf "%S: %s" input (Printexc.to_string e)
     );
     List.iter
-      (fun { Diagnostics.pos; _ } ->
+      (fun (d : error) ->
+        let pos = d.range.start in
         if pos < 0 || pos > len then Alcotest.failf "%S: entry at %d" input pos
       )
       (Diagnostics.to_list d)
@@ -1472,8 +1471,8 @@ let run_iter ?(window = 4) ~collector ~stream input p =
   Printf.sprintf "f got %d; %s; entries [%s]" (Buffer.length given) r
     (String.concat "; "
        (List.map
-          (fun (x : Diagnostics.entry) ->
-            Printf.sprintf "%d:%s" x.pos (Warning.text x.value)
+          (fun (x : error) ->
+            Printf.sprintf "%d:%s" x.range.start (Warning.text x)
           )
           (Diagnostics.to_list d)
        )

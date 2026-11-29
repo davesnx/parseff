@@ -944,9 +944,7 @@ let outcome ?(shift = 0) ?(check_render = false) ~full ~diags ~partial runner g
             []
         | Some d ->
             List.map
-              (fun (x : Parseff.Diagnostics.entry) ->
-                show_error ~full cx x.value
-              )
+              (fun (x : Parseff.error) -> show_error ~full cx x)
               (Parseff.Diagnostics.to_list d)
       in
       Some ({ result; diags }, cx.bad_render)

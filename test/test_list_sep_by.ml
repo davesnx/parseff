@@ -26,9 +26,7 @@ let show_result = function
       Printf.sprintf "Error at %d: %s" e.range.start (error_message e)
 
 let errors d =
-  List.map
-    (fun { Diagnostics.value = e; _ } -> (e.range.start, Warning.text e))
-    (Diagnostics.to_list d)
+  List.map (fun e -> (e.range.start, Warning.text e)) (Diagnostics.to_list d)
 
 let errs = Alcotest.(list (pair int string))
 let is_digit c = c >= '0' && c <= '9'
@@ -360,7 +358,7 @@ let test_record_arguments () =
           ~keep:(fun e inner ->
             seen :=
               List.map
-                (fun (x : Diagnostics.entry) -> (x.pos, Warning.text x.value))
+                (fun (x : error) -> (x.range.start, Warning.text x))
                 (e :: inner);
             []
           )
@@ -433,7 +431,7 @@ let test_release () =
   ignore
     (run ~release:true
        ~keep:(fun _ l ->
-         inner := List.map (fun x -> Warning.text x.Diagnostics.value) l;
+         inner := List.map (fun x -> Warning.text x) l;
          []
        )
        ()
@@ -552,9 +550,7 @@ let test_outer_false () =
     in
     ignore r;
     List.concat_map
-      (fun { Diagnostics.value = (e : error); _ } ->
-        List.map (fun (c : context) -> c.name) e.contexts
-      )
+      (fun (e : error) -> List.map (fun (c : context) -> c.name) e.contexts)
       (Diagnostics.to_list d)
   in
   Alcotest.(check (list string)) "default" [ "list"; "element" ] (run None);

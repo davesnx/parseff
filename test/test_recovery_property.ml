@@ -1134,9 +1134,7 @@ let test_rule_a_loop_limit () =
 
 let entries d =
   List.map
-    (fun (x : Diagnostics.entry) ->
-      Printf.sprintf "%d %s" x.pos (Warning.text x.value)
-    )
+    (fun (x : error) -> Printf.sprintf "%d %s" x.range.start (Warning.text x))
     (Diagnostics.to_list d)
 
 let partial input g =

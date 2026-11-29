@@ -652,7 +652,7 @@ let test_parse_source_consume_all_error_has_diagnostics () =
   | Error { kind = Expected { found = Text _; _ }; _ } ->
       let got =
         List.map
-          (fun ({ value; _ } : Parseff.Diagnostics.entry) -> Warning.text value)
+          (fun (value : Parseff.error) -> Warning.text value)
           (Parseff.Diagnostics.to_list diagnostics)
       in
       Alcotest.(check (list string))

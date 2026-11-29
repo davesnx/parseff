@@ -25,7 +25,7 @@ let reported kind (r, d) =
   | `Warn, Error _ -> (
       match Parseff.Diagnostics.to_list d with
       | [ entry ] ->
-          entry.Parseff.Diagnostics.value
+          entry
       | _ ->
           Alcotest.fail "expected one diagnostic"
     )

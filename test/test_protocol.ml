@@ -1319,7 +1319,7 @@ let test_limit_with_a_pause_in_recover () =
   check_ok "recover" Alcotest.string "hole" result;
   Alcotest.(check bool) "parses ran during the reads" true (!others > 0);
   match Parseff.Diagnostics.to_list errors with
-  | [ { value = { kind = Parseff.Limit_exceeded { limit }; _ }; _ } ] ->
+  | [ { kind = Parseff.Limit_exceeded { limit }; _ } ] ->
       Alcotest.(check int) "recorded limit" 1 limit
   | l ->
       Alcotest.failf "expected one limit error, got %d errors" (List.length l)

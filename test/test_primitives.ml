@@ -775,7 +775,8 @@ let test_parse_consume_all_requires_eof () =
 
 let diag_list d =
   List.map
-    (fun ({ pos; value } : Parseff.Diagnostics.entry) ->
+    (fun (value : Parseff.error) ->
+      let pos = value.range.start in
       (pos, Warning.text value)
     )
     (Parseff.Diagnostics.to_list d)
@@ -1091,7 +1092,8 @@ let test_warning_next_to_recovered_error () =
       ("error", (3, 4, "expected digit, found 'x'"));
     ]
     (List.map
-       (fun ({ pos; value } : Parseff.Diagnostics.entry) ->
+       (fun (value : Parseff.error) ->
+         let pos = value.range.start in
          ( severity_name value,
            ( pos,
              value.range.stop,
@@ -1102,7 +1104,7 @@ let test_warning_next_to_recovered_error () =
        (Parseff.Diagnostics.to_list d)
     );
   match Parseff.Diagnostics.to_list d with
-  | [ { value = { kind = Custom Leading_zero; _ }; _ }; _ ] ->
+  | [ { kind = Custom Leading_zero; _ }; _ ] ->
       ()
   | _ ->
       Alcotest.fail "expected Custom Leading_zero first"
@@ -1127,7 +1129,7 @@ let test_render_warning () =
       \  * while parsing assignment, from 1:1";
     ]
     (List.map
-       (fun ({ value; _ } : Parseff.Diagnostics.entry) ->
+       (fun (value : Parseff.error) ->
          Parseff.render_error ~name:"input" ~source:input
            ~custom:leading_zero_printer value
        )
@@ -1168,7 +1170,8 @@ let test_warn_range () =
     "ranges"
     [ ("from", 1, 3); ("swapped", 1, 5); ("here", 3, 3); ("upto", 3, 5) ]
     (List.map
-       (fun ({ pos; value } : Parseff.Diagnostics.entry) ->
+       (fun (value : Parseff.error) ->
+         let pos = value.range.start in
          Alcotest.(check int) "pos is the range start" value.range.start pos;
          (Warning.text value, value.range.start, value.range.stop)
        )
@@ -1225,10 +1228,10 @@ let key_value () =
 
 let duplicates diagnostics =
   List.map
-    (fun (e : Parseff.Diagnostics.entry) ->
-      match e.value.kind with
+    (fun (e : Parseff.error) ->
+      match e.kind with
       | Custom (Duplicate_key k) ->
-          (e.pos, k)
+          (e.range.start, k)
       | _ ->
           Alcotest.fail "expected Duplicate_key"
     )

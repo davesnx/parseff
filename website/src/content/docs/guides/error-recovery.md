@@ -98,7 +98,7 @@ let run parser input =
   | Ok stmts -> print_endline (String.concat "; " (List.map show stmts))
   | Error e -> print_endline (Parseff.render_error ~source:input e));
   List.iter
-    (fun { Parseff.Diagnostics.value = e; _ } ->
+    (fun e ->
       print_endline (Parseff.render_error ~source:input e))
     (Parseff.Diagnostics.to_list errors)
 ```
@@ -233,7 +233,7 @@ let run_call ?trailing input =
               args))
   | Error e -> print_endline (Parseff.render_error ~source:input e));
   List.iter
-    (fun { Parseff.Diagnostics.value = e; _ } ->
+    (fun e ->
       print_endline (Parseff.render_error ~source:input e))
     (Parseff.Diagnostics.to_list errors)
 ```
@@ -324,7 +324,7 @@ let run_expr input =
   | Ok e -> print_endline (show_expr e)
   | Error e -> print_endline (Parseff.render_error ~source:input e));
   List.iter
-    (fun { Parseff.Diagnostics.value = e; _ } ->
+    (fun e ->
       print_endline (Parseff.render_error ~source:input e))
     (Parseff.Diagnostics.to_list errors)
 ```
@@ -347,7 +347,7 @@ Key behaviors to keep in mind (see the [`Parseff`](./Parseff.md) API reference f
 
 - **Open choices**: `recover`, `require`, and `list` do not recover inside open choices (`or_`, `one_of`, `optional`, `capture`, `look_ahead`, `peek_with`) until sealed by `commit` or `cut`.
 - **Progress and EOF**: `recover` always advances at least one byte (even if `sync` consumes nothing), and does not recover failures starting at end of input (so trailing EOF produces one error instead of cascading).
-- **Nested diagnostics (`~keep`)**: by default, `recover` and `list` discard diagnostics recorded inside the failing parser and record only the parser's own error. Pass `~keep:(fun entry inner -> ...)` to keep inner errors instead (e.g., `if inner = [] then [ entry ] else inner`).
+- **Nested diagnostics (`~keep`)**: by default, `recover` and `list` discard diagnostics recorded inside the failing parser and record only the parser's own error. Pass `~keep:(fun e inner -> ...)` to keep inner errors instead (e.g., `if inner = [] then [ e ] else inner`).
 - **Contexts (`~contexts`)**: recovered errors retain enclosing contexts by default (`` `All ``); pass ``~contexts:`Inner`` to keep only contexts opened inside the recovered parser.
 - **Collector gating and warnings**: without `~diagnostics`, recovery combinators run their inner parser directly and stop at the first error. [`Parseff.warn`](./Parseff.md#val-warn) writes `` `Warning `` entries to the same collector alongside `` `Error `` recovery entries (see [Diagnostics](./diagnostics.md)).
 - **Tracing**: passing `~trace` emits `Captured` events for each recovered failure.

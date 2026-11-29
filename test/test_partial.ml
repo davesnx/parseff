@@ -475,8 +475,8 @@ let test_require_and_list () =
   let show_diags () =
     String.concat "; "
       (List.map
-         (fun (d : Parseff.Diagnostics.entry) ->
-           Printf.sprintf "%d %s" d.pos (Parseff.error_message d.value)
+         (fun (d : Parseff.error) ->
+           Printf.sprintf "%d %s" d.range.start (Parseff.error_message d)
          )
          (Parseff.Diagnostics.to_list errors)
       )

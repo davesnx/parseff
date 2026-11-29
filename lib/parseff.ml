@@ -377,11 +377,9 @@ type error = {
   excerpt : excerpt;
 }
 
-type diagnostic_entry = { pos : int; value : error }
-
 type diagnostics = {
   busy : bool Atomic.t;
-  mutable rev : diagnostic_entry list;
+  mutable rev : error list;
   mutable self : diag_sink;
 }
 
@@ -393,7 +391,7 @@ let diagnostics_create () =
   t
 let in_source_order entries =
   List.stable_sort
-    (fun (a : diagnostic_entry) b -> Int.compare a.pos b.pos)
+    (fun (a : error) (b : error) -> Int.compare a.range.start b.range.start)
     entries
 
 let diagnostics_to_list t = in_source_order (List.rev t.rev)
@@ -414,7 +412,6 @@ let rec drop_entries l k =
     match l with _ :: rest -> drop_entries rest (k - 1) | [] -> l
 
 module Diagnostics = struct
-  type entry = diagnostic_entry = { pos : int; value : error }
   type t = diagnostics
 
   let create = diagnostics_create
@@ -3522,9 +3519,9 @@ let expected_token ?help ?(notes = []) ~upto label =
     fail_str_hint st p kind label help
       (check_notes "Parseff.expected_token" notes)
 
-let[@inline always] record_diagnostic c st pos value =
+let[@inline always] record_diagnostic c st value =
   if st.diag == c.self then begin
-    c.rev <- { pos; value } :: c.rev;
+    c.rev <- value :: c.rev;
     st.diag_len <- st.diag_len + 1
   end
 
@@ -7749,7 +7746,7 @@ let warn ?from ?upto ?(notes = []) ?help e =
         build st ~last:false ~pos:span.start ~notes ?help (Custom e) span
           (outer_contexts st span.start)
       in
-      record_diagnostic c st span.start { e with severity = `Warning }
+      record_diagnostic c st { e with severity = `Warning }
 
 let captured st start e =
   match st.trace with
@@ -7815,7 +7812,7 @@ let removed_entries st frame c =
 let record_error errors st record e inner =
   match record with
   | None ->
-      record_diagnostic errors st e.range.start e
+      record_diagnostic errors st e
   | Some f ->
       f e inner
 
@@ -7825,11 +7822,7 @@ let record_of_keep errors st = function
   | Some keep ->
       Some
         (fun e inner ->
-          List.iter
-            (fun (x : diagnostic_entry) ->
-              record_diagnostic errors st x.pos x.value
-            )
-            (keep { pos = e.range.start; value = e } inner)
+          List.iter (fun x -> record_diagnostic errors st x) (keep e inner)
         )
 
 let recovering_on st ~release ~contexts ~record ~progress errors ~sync parser
@@ -8038,7 +8031,7 @@ let require_on st errors parser missing =
             saved
         );
       let base = far_copy saved in
-      record_diagnostic errors st e.range.start e;
+      record_diagnostic errors st e;
       let v = missing e in
       mark_recovered st base;
       captured st start e;

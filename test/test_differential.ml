@@ -532,8 +532,8 @@ let run_real ?(traced = false) ~partial runner g input =
     result;
     diags =
       List.map
-        (fun (d : Parseff.Diagnostics.entry) ->
-          (d.pos, int_of_string (Warning.text d.value))
+        (fun (d : Parseff.error) ->
+          (d.range.start, int_of_string (Warning.text d))
         )
         (Parseff.Diagnostics.to_list cx.diags);
     cell = Parseff.Ref.get cx.cell;
