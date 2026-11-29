@@ -104,14 +104,50 @@ let test_within_leftover_items () =
       Parseff.within 3 (fun () -> Parseff.many (fun () -> Parseff.char 'a'))
     )
     (check_message "expected 'a' or end of frame, found 'b'");
-  both "next to end of input" "aabc"
+  both "end_of_input inside a frame" "aabc"
     (fun () ->
       Parseff.within 3 (fun () ->
           let _ = Parseff.many (fun () -> Parseff.char 'a') in
           Parseff.or_ Parseff.end_of_input (fun () -> ())
       )
     )
-    (check_message "expected 'a', end of input, or end of frame, found 'b'")
+    (check_message "expected 'a' or end of frame, found 'b'")
+
+let test_within_end_of_input_in_frame () =
+  both "end_of_input in a frame" "abcdef"
+    (fun () ->
+      Parseff.within 3 (fun () ->
+          let _ = Parseff.take 2 in
+          Parseff.end_of_input ()
+      )
+    )
+    (check_message "expected end of frame, found 'c'");
+  both "in a nested frame" "abcdef"
+    (fun () ->
+      Parseff.within 5 (fun () ->
+          Parseff.within 3 (fun () ->
+              let _ = Parseff.take 2 in
+              Parseff.end_of_input ()
+          )
+      )
+    )
+    (check_message "expected end of frame, found 'c'");
+  both "after the frame returns" "abcdef"
+    (fun () ->
+      let _ = Parseff.within 3 (fun () -> Parseff.take 3) in
+      let _ = Parseff.take 2 in
+      Parseff.end_of_input ()
+    )
+    (check_message "expected end of input, found 'f'");
+  both "after the frame fails" "abcdef"
+    (fun () ->
+      Parseff.or_
+        (fun () -> Parseff.within 3 (fun () -> Parseff.fail "no"))
+        (fun () -> ());
+      let _ = Parseff.take 5 in
+      Parseff.end_of_input ()
+    )
+    (check_message "expected end of input, found 'f'")
 
 let test_within_read_past_end () =
   both "read past the frame" "hello world"
@@ -1367,6 +1403,8 @@ let () =
           Alcotest.test_case "bytes left" `Quick test_within_leftover;
           Alcotest.test_case "end of frame item" `Quick
             test_within_leftover_items;
+          Alcotest.test_case "end_of_input in a frame" `Quick
+            test_within_end_of_input_in_frame;
           Alcotest.test_case "read past the end" `Quick
             test_within_read_past_end;
           Alcotest.test_case "found text" `Quick test_within_found_stops_at_end;

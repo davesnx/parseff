@@ -477,6 +477,7 @@ type state = {
   mutable input : bytes;
   mutable pos : int;
   mutable input_len : int;
+  mutable in_frame : bool;
   mutable base : int;
   max_depth : int;
   mutable current_depth : int;
@@ -613,6 +614,7 @@ module State = struct
       input = Bytes.unsafe_of_string input;
       pos = 0;
       input_len = String.length input;
+      in_frame = false;
       base = 0;
       max_depth;
       current_depth = 0;
@@ -3118,8 +3120,10 @@ let[@inline never] within_string st stop p =
   let far0_n = far0.n in
   let far0_pushes = far_over_pushes far0 in
   let outer_len = st.input_len in
+  let outer_in_frame = st.in_frame in
   let limit = imin stop outer_len in
   st.input_len <- limit;
+  st.in_frame <- true;
   match
     let v = p () in
     frame_end st stop;
@@ -3127,11 +3131,13 @@ let[@inline never] within_string st stop p =
   with
   | v ->
       st.input_len <- outer_len;
+      st.in_frame <- outer_in_frame;
       v
   | exception exn ->
       if exn == Fail then
         frame_failed st start limit far0 far0_pos far0_n far0_pushes;
       st.input_len <- outer_len;
+      st.in_frame <- outer_in_frame;
       raise exn
 
 (* On a streaming source a frame installs a [Frame] source that reads from the
@@ -3165,7 +3171,9 @@ let[@inline never] within_source st stop outer src p =
         window = src.window;
         busy = false;
       };
+  let outer_in_frame = st.in_frame in
   st.input_len <- imin outer_len limit;
+  st.in_frame <- true;
   match
     let v = p () in
     frame_end st stop;
@@ -3174,12 +3182,14 @@ let[@inline never] within_source st stop outer src p =
   | v ->
       st.source <- outer;
       st.input_len <- fr.outer_len;
+      st.in_frame <- outer_in_frame;
       v
   | exception exn ->
       if exn == Fail then
         frame_failed st start limit far0 far0_pos far0_n far0_pushes;
       st.source <- outer;
       st.input_len <- fr.outer_len;
+      st.in_frame <- outer_in_frame;
       raise exn
 
 let ctx_stride = 2
@@ -3387,7 +3397,13 @@ let[@inline never] find_terminator st ~name ~keep_from ~at_most ?label t =
 
 let[@inline never] end_of_input_slow st =
   ignore (have st 1);
-  if st.pos <> st.input_len then fail_int st st.pos tag_end_of_input
+  if st.pos <> st.input_len then
+    fail_int st st.pos
+      ( if st.in_frame then
+          end_of_frame_kind
+        else
+          tag_end_of_input
+      )
 
 let[@inline] end_of_input () =
   let st = get_state () in

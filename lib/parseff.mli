@@ -1802,7 +1802,8 @@ val within : int -> (unit -> 'a) -> 'a
     length-prefixed frame payload).
 
     - [parser] sees end of input after [n] bytes. Fails with
-      [expected end of frame] if [parser] leaves bytes unread, with
+      [expected end of frame] if [parser] leaves bytes unread (as does
+      {!end_of_input} inside [parser]), with
       [expected k bytes, found end of input] if input ends [k] bytes before the
       frame end and [parser] succeeded early, or like {!take} if [n < 0]. Nested
       [within] frames end no later than their enclosing frame.
