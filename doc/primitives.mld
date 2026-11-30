@@ -93,12 +93,10 @@ them as a string. {!val:Parseff.skip_while} does the same without allocating.
 
 {@ocaml skip[
 val take_while :
-  ?at_least:int -> ?at_most:int -> ?label:string -> ?set:Charset.t ->
-  (char -> bool) -> string
+  ?at_least:int -> ?at_most:int -> ?label:string -> (char -> bool) -> string
 
 val skip_while :
-  ?at_least:int -> ?at_most:int -> ?label:string -> ?set:Charset.t ->
-  (char -> bool) -> unit
+  ?at_least:int -> ?at_most:int -> ?label:string -> (char -> bool) -> unit
 ]}
 
 - [~at_least] requires at least that many matching bytes, failing with [~label]
@@ -109,8 +107,8 @@ val skip_while :
 - {!val:Parseff.skip_while} and {!val:Parseff.Slice.take_while} take
   [~at_least], [~at_most] and [~label] too. On a stream, [skip_while] does not keep the
   bytes it skips, so [at_most] can exceed [~backtrack_window].
-- [~set] replaces per-byte predicate calls with a precomputed {!module:Parseff.Charset}
-  lookup table.
+- {!val:Parseff.take_while_in} and {!val:Parseff.skip_while_in} take a
+  {!module:Parseff.Charset} instead of a predicate (see below).
 
 {@ocaml[
 let digits () =
@@ -126,9 +124,9 @@ let csv_field () =
 {2 [Charset]}
 
 {!module:Parseff.Charset} builds a 256-byte lookup table once outside your
-parser so {!val:Parseff.take_while}, {!val:Parseff.skip_while},
-{!val:Parseff.Slice.take_while}, and {!val:Parseff.Iter.take_while} avoid
-calling an OCaml predicate closure per byte.
+parser. {!val:Parseff.take_while_in}, {!val:Parseff.skip_while_in},
+{!val:Parseff.Slice.take_while_in}, and {!val:Parseff.Iter.take_while_in} take
+it in place of a predicate and look each byte up instead of calling a closure.
 
 {@ocaml skip[
 module Charset : sig
@@ -143,7 +141,7 @@ let is_digit c = c >= '0' && c <= '9'
 let digit_set = Parseff.Charset.of_predicate is_digit
 
 let fast_digits () =
-  Parseff.take_while ~at_least:1 ~label:"digit" ~set:digit_set is_digit
+  Parseff.take_while_in ~at_least:1 ~label:"digit" digit_set
 ]}
 
 {2 [take_until] and [skip_until]}

@@ -23,6 +23,11 @@ one release step; apply them in order when you skip a release.
     {td [~keep:(fun entry inner -> ...)] on entries}
     {td [~keep:(fun e inner -> ...)] on [error] values}}
   {tr
+    {td [take_while ~set:cs pred], [skip_while ~set:cs pred],
+        [Slice.take_while ~set:cs pred], [Iter.take_while ~set:cs pred f]}
+    {td [take_while_in cs], [skip_while_in cs], [Slice.take_while_in cs],
+        [Iter.take_while_in cs f]}}
+  {tr
     {td [match e.kind with Expected { items; _ }] over every [expected]}
     {td add a case for [End_of_frame], reported for bytes left in a
         {!val:Parseff.within} frame and by [end_of_input] inside one}}}

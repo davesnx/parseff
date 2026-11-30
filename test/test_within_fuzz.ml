@@ -306,27 +306,38 @@ let rec run ~full cx g =
           None
       in
       let p = preds.(pred) in
-      match op with
-      | 0 ->
-          Parseff.take_while ?at_least ?at_most ?set p
-      | 1 ->
-          Parseff.skip_while ?at_least ?at_most ?set p;
+      match (op, set) with
+      | 0, None ->
+          Parseff.take_while ?at_least ?at_most p
+      | 0, Some set ->
+          Parseff.take_while_in ?at_least ?at_most set
+      | 1, None ->
+          Parseff.skip_while ?at_least ?at_most p;
           "skip"
-      | 2 ->
+      | 1, Some set ->
+          Parseff.skip_while_in ?at_least ?at_most set;
+          "skip"
+      | 2, None ->
+          Parseff.Slice.to_string (Parseff.Slice.take_while ?at_least ?at_most p)
+      | 2, Some set ->
           Parseff.Slice.to_string
-            (Parseff.Slice.take_while ?at_least ?at_most ?set p)
-      | 3 ->
+            (Parseff.Slice.take_while_in ?at_least ?at_most set)
+      | 3, _ ->
           let b = Buffer.create 8 in
-          Parseff.Iter.take_while ?at_most ?set p (fun s ->
-              Buffer.add_string b (Parseff.Slice.to_string s)
+          ( match set with
+          | None ->
+              Parseff.Iter.take_while ?at_most p
+          | Some set ->
+              Parseff.Iter.take_while_in ?at_most set
+          ) (fun s -> Buffer.add_string b (Parseff.Slice.to_string s)
           );
           Buffer.contents b
-      | 4 ->
+      | 4, _ ->
           Parseff.Utf8.take_while ?at_least ?at_most upreds.(pred mod 2)
-      | 5 ->
+      | 5, _ ->
           Parseff.Utf8.skip_while ?at_least ?at_most upreds.(pred mod 2);
           "uskip"
-      | _ ->
+      | _, _ ->
           Parseff.Slice.to_string
             (Parseff.Utf8.Slice.take_while ?at_least ?at_most
                upreds.(pred mod 2)

@@ -48,7 +48,8 @@ v}
 {2 Why Parseff is faster}
 
 - {b Direct character scanning}: {!val:Parseff.take_while} runs a tight loop
-  over the input buffer (optionally backed by a {!module:Parseff.Charset} table).
+  over the input buffer ({!val:Parseff.take_while_in} uses a
+  {!module:Parseff.Charset} table).
 - {b Zero-copy slices}: {!module:Parseff.Slice} avoids per-token [String.sub]
   allocations.
 - {b Fused scanners}: {!val:Parseff.Slice.sep_by_take} scans a separated list

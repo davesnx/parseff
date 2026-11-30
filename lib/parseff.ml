@@ -3406,8 +3406,12 @@ let[@inline] end_of_input () =
   let st = get_state () in
   if st.pos <> st.input_len || st.source != None then end_of_input_slow st
 
-let[@inline] take_while ?(at_least = 0) ?at_most ?label ?set pred =
-  if at_least < 0 then invalid_at_least "Parseff.take_while";
+(* The internal scans take [set : Charset.t option]; with [Some set] they do
+   not call [pred], so the table versions pass [no_pred]. *)
+let no_pred (_ : char) = false
+
+let[@inline] scan_take ~name at_least at_most label set pred =
+  if at_least < 0 then invalid_at_least name;
   let st = get_state () in
   let start = st.pos in
   let end_pos =
@@ -3417,8 +3421,7 @@ let[@inline] take_while ?(at_least = 0) ?at_most ?label ?set pred =
     | None, Some set ->
         scan_set st ~keep_from:start start set
     | Some n, _ ->
-        take_while_at_most st ~name:"Parseff.take_while" ~keep_from:start
-          at_least n set pred
+        take_while_at_most st ~name ~keep_from:start at_least n set pred
   in
   st.pos <- end_pos;
   let n = end_pos - start in
@@ -3427,7 +3430,14 @@ let[@inline] take_while ?(at_least = 0) ?at_most ?label ?set pred =
   else
     slice st start n
 
-let[@inline] skip_while ?(at_least = 0) ?at_most ?label ?set pred =
+let[@inline] take_while ?(at_least = 0) ?at_most ?label pred =
+  scan_take ~name:"Parseff.take_while" at_least at_most label None pred
+
+let[@inline] take_while_in ?(at_least = 0) ?at_most ?label set =
+  scan_take ~name:"Parseff.take_while_in" at_least at_most label (Some set)
+    no_pred
+
+let[@inline] scan_skip ~name at_least at_most label set pred =
   match (at_least, at_most, set) with
   | 0, None, None ->
       handle_skip_while (get_state ()) pred
@@ -3435,13 +3445,17 @@ let[@inline] skip_while ?(at_least = 0) ?at_most ?label ?set pred =
       let st = get_state () in
       st.pos <- scan_set st ~keep_from:no_keep st.pos set
   | _ ->
-      let _ =
-        scan_at_least ~name:"Parseff.skip_while" ~keep:false at_least at_most
-          label set pred
-      in
+      let _ = scan_at_least ~name ~keep:false at_least at_most label set pred in
       ()
 
-let[@inline] take_while_span ?(at_least = 0) ?at_most ?label ?set pred =
+let[@inline] skip_while ?(at_least = 0) ?at_most ?label pred =
+  scan_skip ~name:"Parseff.skip_while" at_least at_most label None pred
+
+let[@inline] skip_while_in ?(at_least = 0) ?at_most ?label set =
+  scan_skip ~name:"Parseff.skip_while_in" at_least at_most label (Some set)
+    no_pred
+
+let[@inline] scan_span ~name at_least at_most label set pred =
   match (at_least, at_most, set) with
   | 0, None, None ->
       handle_take_while_span (get_state ()) pred
@@ -3453,11 +3467,17 @@ let[@inline] take_while_span ?(at_least = 0) ?at_most ?label ?set pred =
       span st start (end_pos - start)
   | _ ->
       let start =
-        scan_at_least ~name:"Parseff.Slice.take_while" ~keep:true at_least
-          at_most label set pred
+        scan_at_least ~name ~keep:true at_least at_most label set pred
       in
       let st = get_state () in
       span st start (st.pos - start)
+
+let[@inline] take_while_span ?(at_least = 0) ?at_most ?label pred =
+  scan_span ~name:"Parseff.Slice.take_while" at_least at_most label None pred
+
+let[@inline] take_while_span_in ?(at_least = 0) ?at_most ?label set =
+  scan_span ~name:"Parseff.Slice.take_while_in" at_least at_most label
+    (Some set) no_pred
 
 let take_until ?(at_most = max_int) ?label t =
   let st = get_state () in
@@ -4268,17 +4288,17 @@ module Iter = struct
 
   (* Scans at most [limit] bytes past [first]. When the limit is reached with
      a byte left to read, that byte decides between stopping and failing. *)
-  let take_while ?at_most ?set pred (f : span -> unit) =
+  let scan ~name ~short at_most set pred (f : span -> unit) =
     let limit =
       match at_most with
       | None ->
           max_int
       | Some n ->
-          check_at_most "Parseff.Iter.take_while" 0 n;
+          check_at_most name 0 n;
           n
     in
     let st = get_state () in
-    check_sealable st "Iter.take_while";
+    check_sealable st short;
     let first = st.pos in
     let more = ref true in
     while !more && have st 1 do
@@ -4318,6 +4338,14 @@ module Iter = struct
         more := false
       end
     done
+
+  let take_while ?at_most pred f =
+    scan ~name:"Parseff.Iter.take_while" ~short:"Iter.take_while" at_most None
+      pred f
+
+  let take_while_in ?at_most set f =
+    scan ~name:"Parseff.Iter.take_while_in" ~short:"Iter.take_while_in" at_most
+      (Some set) no_pred f
 end
 
 let[@inline never] fold_left_replay st frame again p op first =
@@ -8831,6 +8859,7 @@ module Slice = struct
   let get = span_get
   let blit = span_blit
   let take_while = take_while_span
+  let take_while_in = take_while_span_in
   let sep_by_take = sep_by_take_span
   let recognize = recognize_span
   let take = take_span

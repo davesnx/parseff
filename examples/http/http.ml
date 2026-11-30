@@ -114,14 +114,12 @@ let version () =
 
 let field () =
   let name =
-    Parseff.take_while ~at_least:1 ~at_most:max_name ~label:"field name"
-      ~set:tchar is_tchar
+    Parseff.take_while_in ~at_least:1 ~at_most:max_name ~label:"field name"
+      tchar
   in
   let _ = Parseff.char ':' in
-  Parseff.skip_while ~set:ows is_ows;
-  let value =
-    Parseff.take_while ~at_most:max_value ~set:field_char is_field_char
-  in
+  Parseff.skip_while_in ows;
+  let value = Parseff.take_while_in ~at_most:max_value field_char in
   crlf ();
   (name, trim_ows value)
 
@@ -136,15 +134,15 @@ let request_head () =
   if Parseff.peek_char () = Some '\r' then crlf ();
   let meth =
     Parseff.context "method" (fun () ->
-        Parseff.take_while ~at_least:1 ~at_most:max_method ~label:"method"
-          ~set:tchar is_tchar
+        Parseff.take_while_in ~at_least:1 ~at_most:max_method ~label:"method"
+          tchar
     )
   in
   let _ = Parseff.char ' ' in
   let target =
     Parseff.context "request target" (fun () ->
-        Parseff.take_while ~at_least:1 ~at_most:max_target
-          ~label:"request target" ~set:target_char is_target_char
+        Parseff.take_while_in ~at_least:1 ~at_most:max_target
+          ~label:"request target" target_char
     )
   in
   let _ = Parseff.char ' ' in
@@ -154,7 +152,7 @@ let request_head () =
   { meth; target; version; headers }
 
 let status () =
-  let code = Parseff.take_while ~set:digit is_digit in
+  let code = Parseff.take_while_in digit in
   match String.length code with
   | 0 ->
       Parseff.fail "status code empty"
@@ -171,11 +169,8 @@ let folded_fields () =
       let line () =
         match Parseff.peek_char () with
         | Some (' ' | '\t') when Parseff.position () > start ->
-            Parseff.skip_while ~set:ows is_ows;
-            let more =
-              Parseff.take_while ~at_most:max_value ~set:field_char
-                is_field_char
-            in
+            Parseff.skip_while_in ows;
+            let more = Parseff.take_while_in ~at_most:max_value field_char in
             crlf ();
             `Fold more
         | _ ->
@@ -221,9 +216,7 @@ let response_head () =
   let _ = Parseff.char ' ' in
   let status = status () in
   let _ = Parseff.char ' ' in
-  let reason =
-    Parseff.take_while ~at_most:max_value ~set:field_char is_field_char
-  in
+  let reason = Parseff.take_while_in ~at_most:max_value field_char in
   crlf ();
   let headers = folded_fields () in
   { version; status; reason; headers }
@@ -256,14 +249,12 @@ let list_elements values =
 let chunk_size () =
   Parseff.context "chunk size" (fun () ->
       let start = Parseff.position () in
-      Parseff.skip_while ~set:zero is_zero;
+      Parseff.skip_while_in zero;
       let digits =
-        Parseff.take_while ~at_most:max_chunk_digits ~label:"chunk size"
-          ~set:hex is_hex
+        Parseff.take_while_in ~at_most:max_chunk_digits ~label:"chunk size" hex
       in
       if Parseff.position () = start then
-        ignore
-          (Parseff.take_while ~at_least:1 ~label:"chunk size" ~set:hex is_hex);
+        ignore (Parseff.take_while_in ~at_least:1 ~label:"chunk size" hex);
       if digits = "" then
         0
       else
@@ -271,12 +262,12 @@ let chunk_size () =
   )
 
 let token label =
-  Parseff.take_while ~at_least:1 ~at_most:max_name ~label ~set:tchar is_tchar
+  Parseff.take_while_in ~at_least:1 ~at_most:max_name ~label tchar
 
 let quoted_string () =
   let _ = Parseff.char '"' in
   let rec rest () =
-    ignore (Parseff.take_while ~at_most:max_value ~set:qdtext is_qdtext);
+    ignore (Parseff.take_while_in ~at_most:max_value qdtext);
     if Parseff.peek_char () = Some '\\' then begin
       let _ = Parseff.char '\\' in
       ignore (Parseff.satisfy ~label:"quoted character" is_field_char);
@@ -287,15 +278,15 @@ let quoted_string () =
   rest ()
 
 let chunk_extension () =
-  Parseff.skip_while ~set:ows is_ows;
+  Parseff.skip_while_in ows;
   let _ = Parseff.char ';' in
-  Parseff.skip_while ~set:ows is_ows;
+  Parseff.skip_while_in ows;
   ignore (token "extension name");
   ignore
     (Parseff.optional (fun () ->
-         Parseff.skip_while ~set:ows is_ows;
+         Parseff.skip_while_in ows;
          let _ = Parseff.char '=' in
-         Parseff.skip_while ~set:ows is_ows;
+         Parseff.skip_while_in ows;
          Parseff.or_ quoted_string (fun () -> ignore (token "extension value"))
      )
     )
@@ -340,13 +331,11 @@ let form_decode s =
     )
 
 let form_field () =
-  let key =
-    Parseff.take_while ~at_least:1 ~label:"form key" ~set:form_key is_form_key
-  in
+  let key = Parseff.take_while_in ~at_least:1 ~label:"form key" form_key in
   let value =
     Parseff.optional (fun () ->
         let _ = Parseff.char '=' in
-        Parseff.take_while ~set:form_value is_form_value
+        Parseff.take_while_in form_value
     )
   in
   (form_decode key, form_decode (Option.value value ~default:""))
@@ -427,8 +416,7 @@ let response_body ?(max_body = default_max_body) ~meth (head : response) on_data
   else
     let total = ref 0 in
     Parseff.context "body" (fun () ->
-        Parseff.Iter.take_while ~at_most:max_body ~set:any_byte is_any
-          (fun piece ->
+        Parseff.Iter.take_while_in ~at_most:max_body any_byte (fun piece ->
             total := !total + Parseff.Slice.length piece;
             on_data piece
         )

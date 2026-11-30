@@ -1,5 +1,21 @@
 exception Boom
 
+(* Run the predicate scan, or its [_in] version when [set] is given, so a test
+   can compare the two on the same class. *)
+let take_while_opt ?at_least ?at_most ?label ?set pred =
+  match set with
+  | None ->
+      Parseff.take_while ?at_least ?at_most ?label pred
+  | Some set ->
+      Parseff.take_while_in ?at_least ?at_most ?label set
+
+let iter_take_while_opt ?at_most ?set pred f =
+  match set with
+  | None ->
+      Parseff.Iter.take_while ?at_most pred f
+  | Some set ->
+      Parseff.Iter.take_while_in ?at_most set f
+
 let generated ?(chunk = 7) next =
   let pending = ref "" and at = ref 0 and ended = ref false in
   Parseff.Source.of_function ?initial_buffer_size:Buffer_size_env.buffer_size
@@ -394,12 +410,10 @@ let test_iter_take_while_set_in_or () =
       (body_source ~prefix:"" ~len:body_len ~suffix:"0") (fun () ->
         Parseff.or_
           (fun () ->
-            Parseff.Iter.take_while ~set:letters
-              (fun _ -> false)
-              (fun piece ->
+            Parseff.Iter.take_while_in letters (fun piece ->
                 largest := max !largest (Parseff.Slice.length piece);
                 Buffer.add_string out (Parseff.Slice.to_string piece)
-              );
+            );
             Parseff.char '0'
           )
           (fun () -> Parseff.char '?')
@@ -465,7 +479,7 @@ let test_take_while_at_most () =
               let expected_bytes = ref "" in
               let reference =
                 Parseff.parse input (fun () ->
-                    expected_bytes := Parseff.take_while ~at_most ?set is_letter;
+                    expected_bytes := take_while_opt ~at_most ?set is_letter;
                     tail ()
                 )
               in
@@ -479,7 +493,7 @@ let test_take_while_at_most () =
               let iter () =
                 let b = Buffer.create 16 in
                 let p () =
-                  Parseff.Iter.take_while ~at_most ?set is_letter (fun s ->
+                  iter_take_while_opt ~at_most ?set is_letter (fun s ->
                       Buffer.add_string b (Parseff.Slice.to_string s)
                   );
                   tail ()
@@ -494,7 +508,7 @@ let test_take_while_at_most () =
                     ( if set = None then
                         ""
                       else
-                        " ~set"
+                        " _in"
                     )
                     what
                 in
@@ -521,15 +535,30 @@ let test_take_while_at_most () =
         [ 0; 1; 3; 4; 5 ]
     )
     inputs;
-  match
-    Parseff.parse "a" (fun () ->
-        Parseff.Iter.take_while ~at_most:(-1) is_letter ignore
-    )
-  with
-  | _ ->
-      Alcotest.fail "negative ~at_most: no Invalid_argument"
-  | exception Invalid_argument _ ->
+  Alcotest.check_raises "negative ~at_most"
+    (Invalid_argument
+       "Parseff.Iter.take_while: at_most must be at least 0 and at least \
+        at_least"
+    ) (fun () ->
+      let _ =
+        Parseff.parse "a" (fun () ->
+            Parseff.Iter.take_while ~at_most:(-1) is_letter ignore
+        )
+      in
       ()
+  );
+  Alcotest.check_raises "negative ~at_most, take_while_in"
+    (Invalid_argument
+       "Parseff.Iter.take_while_in: at_most must be at least 0 and at least \
+        at_least"
+    ) (fun () ->
+      let _ =
+        Parseff.parse "a" (fun () ->
+            Parseff.Iter.take_while_in ~at_most:(-1) letters ignore
+        )
+      in
+      ()
+  )
 
 let test_take_while_at_most_past_window () =
   let total = ref 0 in
@@ -537,7 +566,7 @@ let test_take_while_at_most_past_window () =
     total := 0;
     Parseff.Source.parse ~backtrack_window:64
       (body_source ~prefix:"" ~len:body_len ~suffix:"0") (fun () ->
-        Parseff.Iter.take_while ~at_most ~set:letters is_letter (fun s ->
+        Parseff.Iter.take_while_in ~at_most letters (fun s ->
             total := !total + Parseff.Slice.length s
         );
         Parseff.char '0'
@@ -594,11 +623,11 @@ let test_iter_take_string () =
     (pieces_of (Parseff.Iter.take_while (fun c -> c = 'x')) "abcd");
   let ab = Parseff.Charset.of_predicate (fun c -> c = 'a' || c = 'b') in
   Alcotest.(check (pair string (list string)))
-    "while ~set" ("ok", [ "ab" ])
-    (pieces_of (Parseff.Iter.take_while ~set:ab (fun _ -> false)) "abcd");
+    "while_in" ("ok", [ "ab" ])
+    (pieces_of (Parseff.Iter.take_while_in ab) "abcd");
   Alcotest.(check (pair string (list string)))
-    "while ~set, to the end" ("ok", [ "abab" ])
-    (pieces_of (Parseff.Iter.take_while ~set:ab (fun _ -> false)) "abab")
+    "while_in, to the end" ("ok", [ "abab" ])
+    (pieces_of (Parseff.Iter.take_while_in ab) "abab")
 
 let test_inside_or_seals () =
   let got = ref 0 in
@@ -800,6 +829,24 @@ let test_barriers_raise () =
       );
     ]
 
+let test_take_while_in_barrier () =
+  Alcotest.check_raises "Iter.take_while_in in look_ahead"
+    (Invalid_argument
+       "Parseff.Iter.take_while_in: called inside look_ahead, peek_with, an \
+        operator lookup of precedence, capture without ~release:true, require \
+        that can recover, or recover or list without ~release:true that can \
+        recover, which can rewind before a value that it gives out"
+    ) (fun () ->
+      let _ =
+        Parseff.parse ~consume:`Partial "ab" (fun () ->
+            Parseff.look_ahead (fun () ->
+                Parseff.Iter.take_while_in letters (fun _ -> ())
+            )
+        )
+      in
+      ()
+  )
+
 let test_released_capture () =
   let got = ref 0 in
   let r =
@@ -901,7 +948,7 @@ let () =
             test_take_fails_in_small_window;
           test_case "Iter.take_while in a small window" `Quick
             test_iter_take_while_pieces;
-          test_case "Iter.take_while ~set in or_ in a small window" `Quick
+          test_case "Iter.take_while_in in or_ in a small window" `Quick
             test_iter_take_while_set_in_or;
           test_case "string input" `Quick test_iter_take_string;
           test_case "Iter.take_while ~at_most" `Quick test_take_while_at_most;
@@ -913,6 +960,8 @@ let () =
         [
           test_case "or_ is sealed" `Quick test_inside_or_seals;
           test_case "optional is sealed" `Quick test_inside_optional_seals;
+          test_case "take_while_in in look_ahead raises" `Quick
+            test_take_while_in_barrier;
           test_case "barriers raise" `Quick test_barriers_raise;
           test_case "recover raises only with its collector" `Quick
             test_recover_raises_with_collector;

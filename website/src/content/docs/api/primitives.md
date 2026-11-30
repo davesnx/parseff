@@ -95,18 +95,16 @@ let assign_or_equal () =
 
 ```ocaml
 val take_while :
-  ?at_least:int -> ?at_most:int -> ?label:string -> ?set:Charset.t ->
-  (char -> bool) -> string
+  ?at_least:int -> ?at_most:int -> ?label:string -> (char -> bool) -> string
 
 val skip_while :
-  ?at_least:int -> ?at_most:int -> ?label:string -> ?set:Charset.t ->
-  (char -> bool) -> unit
+  ?at_least:int -> ?at_most:int -> ?label:string -> (char -> bool) -> unit
 ```
 
 - `~at_least` requires at least that many matching bytes, failing with `~label` (default: `"at least n characters"`) if fewer match.
 - `~at_most` caps the byte count, failing with `Limit_exceeded { limit = at_most }` if another matching byte follows. The error covers those `at_most + 1` bytes.
 - [`Parseff.skip_while`](./Parseff.md#val-skip_while) and [`Parseff.Slice.take_while`](./Parseff-Slice.md#val-take_while) take `~at_least`, `~at_most` and `~label` too. On a stream, `skip_while` does not keep the bytes it skips, so `at_most` can exceed `~backtrack_window`.
-- `~set` replaces per-byte predicate calls with a precomputed [`Parseff.Charset`](./Parseff-Charset.md) lookup table.
+- [`Parseff.take_while_in`](./Parseff.md#val-take_while_in) and [`Parseff.skip_while_in`](./Parseff.md#val-skip_while_in) take a [`Parseff.Charset`](./Parseff-Charset.md) instead of a predicate (see below).
 
 ```ocaml
 let digits () =
@@ -121,7 +119,7 @@ let csv_field () =
 
 ### `Charset`
 
-[`Parseff.Charset`](./Parseff-Charset.md) builds a 256-byte lookup table once outside your parser so [`Parseff.take_while`](./Parseff.md#val-take_while), [`Parseff.skip_while`](./Parseff.md#val-skip_while), [`Parseff.Slice.take_while`](./Parseff-Slice.md#val-take_while), and [`Parseff.Iter.take_while`](./Parseff-Iter.md#val-take_while) avoid calling an OCaml predicate closure per byte.
+[`Parseff.Charset`](./Parseff-Charset.md) builds a 256-byte lookup table once outside your parser. [`Parseff.take_while_in`](./Parseff.md#val-take_while_in), [`Parseff.skip_while_in`](./Parseff.md#val-skip_while_in), [`Parseff.Slice.take_while_in`](./Parseff-Slice.md#val-take_while_in), and [`Parseff.Iter.take_while_in`](./Parseff-Iter.md#val-take_while_in) take it in place of a predicate and look each byte up instead of calling a closure.
 
 ```ocaml
 module Charset : sig
@@ -136,7 +134,7 @@ let is_digit c = c >= '0' && c <= '9'
 let digit_set = Parseff.Charset.of_predicate is_digit
 
 let fast_digits () =
-  Parseff.take_while ~at_least:1 ~label:"digit" ~set:digit_set is_digit
+  Parseff.take_while_in ~at_least:1 ~label:"digit" digit_set
 ```
 
 ### `take_until` and `skip_until`

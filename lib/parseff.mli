@@ -458,9 +458,9 @@ val satisfy : ?label:string -> (char -> bool) -> char
 val char : char -> char
 (** [char c] matches and returns the byte [c]. *)
 
-(** Precomputed byte set for the [~set] argument of {!take_while},
-    {!skip_while}, {!Slice.take_while}, and {!Iter.take_while}. Build once
-    outside the parser. *)
+(** Precomputed byte set for {!take_while_in}, {!skip_while_in},
+    {!Slice.take_while_in}, and {!Iter.take_while_in}. Build once outside the
+    parser. *)
 module Charset : sig
   type t
 
@@ -472,18 +472,10 @@ module Charset : sig
 end
 
 val take_while :
-  ?at_least:int ->
-  ?at_most:int ->
-  ?label:string ->
-  ?set:Charset.t ->
-  (char -> bool) ->
-  string
-(** [take_while ?at_least ?at_most ?label ?set pred] reads bytes while [pred]
-    holds and returns them as a string (may be empty when [~at_least] is
-    omitted).
+  ?at_least:int -> ?at_most:int -> ?label:string -> (char -> bool) -> string
+(** [take_while ?at_least ?at_most ?label pred] reads bytes while [pred] holds
+    and returns them as a string (may be empty when [~at_least] is omitted).
 
-    - [~set] replaces per-byte calls to [pred] with a {!Charset} lookup; build
-      [set] with [Charset.of_predicate pred] so the two agree.
     - [~at_least] requires at least that many matching bytes, failing at the end
       of the matched prefix with [expected <label>] (default
       ["at least n characters"]).
@@ -498,25 +490,34 @@ val take_while :
     let digits () = take_while (fun c -> c >= '0' && c <= '9')
     let digits1 () =
       take_while ~at_least:1 (fun c -> c >= '0' && c <= '9') ~label:"digit"
+    ]} *)
 
-    let is_field_char c = c = '\t' || (c >= ' ' && c <> '\127')
-    let field_char = Charset.of_predicate is_field_char
-    let value () = take_while ~at_most:8190 ~set:field_char is_field_char
+val take_while_in :
+  ?at_least:int -> ?at_most:int -> ?label:string -> Charset.t -> string
+(** [take_while_in ?at_least ?at_most ?label set] works like {!take_while} with
+    a {!Charset} lookup per byte instead of a predicate call. Faster on long
+    runs; on runs of a few bytes the predicate is usually cheaper.
+
+    {@ocaml[
+    let field_char =
+      Charset.of_predicate (fun c -> c = '\t' || (c >= ' ' && c <> '\127'))
+
+    let value () = take_while_in ~at_most:8190 field_char
     ]} *)
 
 val skip_while :
-  ?at_least:int ->
-  ?at_most:int ->
-  ?label:string ->
-  ?set:Charset.t ->
-  (char -> bool) ->
-  unit
-(** [skip_while ?at_least ?at_most ?label ?set pred] advances past bytes while
-    [pred] holds without allocating a string. [~at_least], [~at_most], [~label],
-    and [~set] work as in {!take_while}; without [~at_least] or [~at_most],
-    always succeeds. On a stream, it does not keep the skipped bytes unless an
-    outer frame does, so [at_most] can exceed [~backtrack_window] and the range
-    of a [Limit_exceeded] error can start before the kept input. *)
+  ?at_least:int -> ?at_most:int -> ?label:string -> (char -> bool) -> unit
+(** [skip_while ?at_least ?at_most ?label pred] advances past bytes while [pred]
+    holds without allocating a string. [~at_least], [~at_most], and [~label]
+    work as in {!take_while}; without [~at_least] or [~at_most], always
+    succeeds. On a stream, it does not keep the skipped bytes unless an outer
+    frame does, so [at_most] can exceed [~backtrack_window] and the range of a
+    [Limit_exceeded] error can start before the kept input. *)
+
+val skip_while_in :
+  ?at_least:int -> ?at_most:int -> ?label:string -> Charset.t -> unit
+(** [skip_while_in ?at_least ?at_most ?label set] works like {!skip_while} with
+    a {!Charset} lookup, as {!take_while_in} does. *)
 
 val take_until : ?at_most:int -> ?label:string -> string -> string
 (** [take_until ?at_most ?label terminator] reads and returns all bytes before
@@ -1331,14 +1332,14 @@ module Slice : sig
       [Invalid_argument] if either range is out of bounds. *)
 
   val take_while :
-    ?at_least:int ->
-    ?at_most:int ->
-    ?label:string ->
-    ?set:Charset.t ->
-    (char -> bool) ->
-    t
-  (** [take_while ?at_least ?at_most ?label ?set pred] works like
+    ?at_least:int -> ?at_most:int -> ?label:string -> (char -> bool) -> t
+  (** [take_while ?at_least ?at_most ?label pred] works like
       {!Parseff.take_while} and returns a slice without allocating a string. *)
+
+  val take_while_in :
+    ?at_least:int -> ?at_most:int -> ?label:string -> Charset.t -> t
+  (** [take_while_in ?at_least ?at_most ?label set] works like
+      {!Parseff.take_while_in} and returns a slice. *)
 
   val sep_by_take : ws:(char -> bool) -> sep:char -> (char -> bool) -> t list
   (** [sep_by_take ~ws ~sep is_value_char] works like {!Parseff.sep_by_take} and
@@ -1919,21 +1920,20 @@ module Iter : sig
         )
       ]} *)
 
-  val take_while :
-    ?at_most:int ->
-    ?set:Charset.t ->
-    (char -> bool) ->
-    (Slice.t -> unit) ->
-    unit
-  (** [take_while ?at_most ?set pred f] reads bytes while [pred] holds (or using
-      [~set], as in {!Parseff.take_while}) and passes them to [f] in pieces like
-      {!take}. Does not call [f] if the first byte does not match.
+  val take_while : ?at_most:int -> (char -> bool) -> (Slice.t -> unit) -> unit
+  (** [take_while ?at_most pred f] reads bytes while [pred] holds and passes
+      them to [f] in pieces like {!take}. Does not call [f] if the first byte
+      does not match.
 
       - [~at_most] caps the run length. A matching [(at_most + 1)]-th byte fails
         with [Limit_exceeded { limit = at_most }], after [f] has received the
         first [at_most] bytes. Unlike {!Parseff.take_while}, the bytes need not
         fit in [~backtrack_window]. Raises [Invalid_argument] if [at_most < 0].
       - Without [~at_most], never fails. *)
+
+  val take_while_in : ?at_most:int -> Charset.t -> (Slice.t -> unit) -> unit
+  (** [take_while_in ?at_most set f] works like {!take_while} with a
+      {!Parseff.Charset} lookup per byte. *)
 end
 
 (** {1:streaming Streaming}

@@ -23,7 +23,7 @@ parse_value ()
 
 ## Precompute byte sets with `Charset`
 
-[`Parseff.take_while`](./Parseff.md#val-take_while), [`Parseff.skip_while`](./Parseff.md#val-skip_while), [`Parseff.Slice.take_while`](./Parseff-Slice.md#val-take_while), and [`Parseff.Iter.take_while`](./Parseff-Iter.md#val-take_while) accept a precomputed [`Parseff.Charset`](./Parseff-Charset.md) via `~set`, replacing per-byte closure calls with a 256-byte table lookup. Build the set once outside the parser:
+[`Parseff.take_while_in`](./Parseff.md#val-take_while_in), [`Parseff.skip_while_in`](./Parseff.md#val-skip_while_in), [`Parseff.Slice.take_while_in`](./Parseff-Slice.md#val-take_while_in), and [`Parseff.Iter.take_while_in`](./Parseff-Iter.md#val-take_while_in) scan with a precomputed [`Parseff.Charset`](./Parseff-Charset.md), a 256-byte table lookup instead of a predicate call per byte. It pays off on long runs. Build the set once outside the parser:
 
 ```ocaml
 let is_ident c =
@@ -31,7 +31,7 @@ let is_ident c =
 
 let ident_set = Parseff.Charset.of_predicate is_ident
 
-let ident () = Parseff.take_while ~at_least:1 ~label:"identifier" ~set:ident_set is_ident
+let ident () = Parseff.take_while_in ~at_least:1 ~label:"identifier" ident_set
 ```
 
 ## Use zero-copy slices and fused scanners

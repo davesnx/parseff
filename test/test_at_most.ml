@@ -4,6 +4,29 @@ let chunks n s =
     ((len + n - 1) / n)
     (fun i -> String.sub s (i * n) (min n (len - (i * n))))
 
+(* Run the predicate scan, or its [_in] version when [set] is given, so a test
+   can compare the two on the same class. *)
+let take_while_opt ?at_least ?at_most ?label ?set pred =
+  match set with
+  | None ->
+      Parseff.take_while ?at_least ?at_most ?label pred
+  | Some set ->
+      Parseff.take_while_in ?at_least ?at_most ?label set
+
+let skip_while_opt ?at_least ?at_most ?label ?set pred =
+  match set with
+  | None ->
+      Parseff.skip_while ?at_least ?at_most ?label pred
+  | Some set ->
+      Parseff.skip_while_in ?at_least ?at_most ?label set
+
+let slice_take_while_opt ?at_least ?at_most ?label ?set pred =
+  match set with
+  | None ->
+      Parseff.Slice.take_while ?at_least ?at_most ?label pred
+  | Some set ->
+      Parseff.Slice.take_while_in ?at_least ?at_most ?label set
+
 let push_parse ?backtrack_window n input p =
   let rec go t = function
     | [] ->
@@ -156,7 +179,7 @@ let test_byte_scans () =
                         (classify
                            (run input
                               (prefixed (fun () ->
-                                   Parseff.take_while ~at_least ?at_most ?set
+                                   take_while_opt ~at_least ?at_most ?set
                                      is_lower
                                )
                               )
@@ -167,8 +190,8 @@ let test_byte_scans () =
                            (run input
                               (prefixed (fun () ->
                                    Parseff.Slice.to_string
-                                     (Parseff.Slice.take_while ~at_least
-                                        ?at_most ?set is_lower
+                                     (slice_take_while_opt ~at_least ?at_most
+                                        ?set is_lower
                                      )
                                )
                               )
@@ -178,7 +201,7 @@ let test_byte_scans () =
                         (classify
                            (run input
                               (prefixed (fun () ->
-                                   Parseff.skip_while ~at_least ?at_most ?set
+                                   skip_while_opt ~at_least ?at_most ?set
                                      is_lower;
                                    ""
                                )

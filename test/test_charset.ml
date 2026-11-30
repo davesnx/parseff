@@ -51,46 +51,10 @@ let test_matches_take_while () =
   List.iter
     (fun input ->
       let by_pred = run (fun () -> Parseff.take_while is_field_char) input in
-      let by_set =
-        run (fun () -> Parseff.take_while ~set:field is_field_char) input
-      in
+      let by_set = run (fun () -> Parseff.take_while_in field) input in
       Alcotest.(check string) input (show by_pred) (show by_set)
     )
     inputs
-
-let test_predicate_not_called () =
-  let calls = ref 0 in
-  let counted c =
-    incr calls;
-    is_field_char c
-  in
-  let input = "abc\r" in
-  ignore (run (fun () -> Parseff.take_while ~set:field counted) input);
-  ignore (run (fun () -> Parseff.take_while ~at_most:8 ~set:field counted) input);
-  ignore
-    (run
-       (fun () ->
-         Parseff.skip_while ~set:field counted;
-         ""
-       )
-       input
-    );
-  ignore
-    (run
-       (fun () ->
-         Parseff.Slice.to_string (Parseff.Slice.take_while ~set:field counted)
-       )
-       input
-    );
-  ignore
-    (run
-       (fun () ->
-         Parseff.Iter.take_while ~set:field counted (fun _ -> ());
-         ""
-       )
-       input
-    );
-  Alcotest.(check int) "calls" 0 !calls
 
 let test_at_least () =
   let input = "\r" in
@@ -100,11 +64,7 @@ let test_at_least () =
       input
   in
   let by_set =
-    run
-      (fun () ->
-        Parseff.take_while ~at_least:1 ~label:"field" ~set:field is_field_char
-      )
-      input
+    run (fun () -> Parseff.take_while_in ~at_least:1 ~label:"field" field) input
   in
   Alcotest.(check string) "message" (show by_pred) (show by_set)
 
@@ -113,25 +73,21 @@ let test_at_most () =
   let by_pred =
     run (fun () -> Parseff.take_while ~at_most:4 is_field_char) over
   in
-  let by_set =
-    run (fun () -> Parseff.take_while ~at_most:4 ~set:field is_field_char) over
-  in
+  let by_set = run (fun () -> Parseff.take_while_in ~at_most:4 field) over in
   Alcotest.(check string) "over the limit" (show by_pred) (show by_set);
   let exact = String.make 4 'a' ^ "\r" in
-  let got =
-    run (fun () -> Parseff.take_while ~at_most:4 ~set:field is_field_char) exact
-  in
+  let got = run (fun () -> Parseff.take_while_in ~at_most:4 field) exact in
   Alcotest.(check string) "at the limit" "Ok \"aaaa\" at 4" (show got)
 
 let test_invalid_at_most () =
   let message =
-    "Parseff.take_while: at_most must be at least 0 and at least at_least"
+    "Parseff.take_while_in: at_most must be at least 0 and at least at_least"
   in
   let boom ~at_least ~at_most =
     try
       ignore
         (Parseff.parse "" (fun () ->
-             Parseff.take_while ~at_least ~at_most ~set:field is_field_char
+             Parseff.take_while_in ~at_least ~at_most field
          )
         );
       Alcotest.fail "expected Invalid_argument"
@@ -145,7 +101,7 @@ let test_skip_and_span () =
   let skipped =
     run
       (fun () ->
-        Parseff.skip_while ~set:field is_field_char;
+        Parseff.skip_while_in field;
         ""
       )
       input
@@ -154,7 +110,7 @@ let test_skip_and_span () =
   let spanned =
     run
       (fun () ->
-        let sp = Parseff.Slice.take_while ~set:field is_field_char in
+        let sp = Parseff.Slice.take_while_in field in
         Parseff.Slice.to_string sp
       )
       input
@@ -166,7 +122,7 @@ let test_iter_pieces () =
   let r =
     run
       (fun () ->
-        Parseff.Iter.take_while ~set:field is_field_char (fun piece ->
+        Parseff.Iter.take_while_in field (fun piece ->
             got := Parseff.Slice.to_string piece :: !got
         );
         ""
@@ -179,7 +135,7 @@ let test_iter_pieces () =
   let r =
     run
       (fun () ->
-        Parseff.Iter.take_while ~set:field is_field_char (fun _ -> incr calls);
+        Parseff.Iter.take_while_in field (fun _ -> incr calls);
         ""
       )
       "\r"
@@ -193,7 +149,7 @@ let test_stream () =
   let skipped =
     Parseff.Source.parse ~backtrack_window:32 ~consume:`Partial (src ())
       (fun () ->
-        Parseff.skip_while ~set:ays is_a;
+        Parseff.skip_while_in ays;
         Parseff.position ()
     )
   in
@@ -202,7 +158,7 @@ let test_stream () =
     (Result.map_error Parseff.error_message skipped);
   let taken =
     Parseff.Source.parse ~backtrack_window:32 ~consume:`Partial (src ())
-      (fun () -> Parseff.take_while ~set:ays is_a
+      (fun () -> Parseff.take_while_in ays
     )
   in
   ( match taken with
@@ -218,7 +174,7 @@ let test_stream () =
   let walked =
     Parseff.Source.parse ~backtrack_window:32 ~consume:`Partial (src ())
       (fun () ->
-        Parseff.Iter.take_while ~set:ays is_a (fun piece ->
+        Parseff.Iter.take_while_in ays (fun piece ->
             Buffer.add_string out (Parseff.Slice.to_string piece)
         );
         Parseff.char '\r'
@@ -251,14 +207,14 @@ let check_scans ~name ~off set pred input =
       (show (run (after_off p_set) input))
   in
   same "take_while"
-    (fun () -> Parseff.take_while ~set pred)
+    (fun () -> Parseff.take_while_in set)
     (fun () -> Parseff.take_while pred);
   same "Slice.take_while"
-    (fun () -> Parseff.Slice.to_string (Parseff.Slice.take_while ~set pred))
+    (fun () -> Parseff.Slice.to_string (Parseff.Slice.take_while_in set))
     (fun () -> Parseff.Slice.to_string (Parseff.Slice.take_while pred));
   same "skip_while"
     (fun () ->
-      Parseff.skip_while ~set pred;
+      Parseff.skip_while_in set;
       ""
     )
     (fun () ->
@@ -271,13 +227,13 @@ let check_scans ~name ~off set pred input =
     Buffer.contents b
   in
   same "Iter.take_while"
-    (iter (Parseff.Iter.take_while ~set pred))
+    (iter (Parseff.Iter.take_while_in set))
     (iter (Parseff.Iter.take_while pred));
   List.iter
     (fun at_most ->
       same
         (Printf.sprintf "at_most %d" at_most)
-        (fun () -> Parseff.take_while ~at_most ~set pred)
+        (fun () -> Parseff.take_while_in ~at_most set)
         (fun () -> Parseff.take_while ~at_most pred)
     )
     [ 0; 7; 9; 16 ];
@@ -294,7 +250,7 @@ let check_scans ~name ~off set pred input =
       Alcotest.(check (result (pair string int) string))
         (Printf.sprintf "%s stream %d %S" name size input)
         (stream size (fun () -> Parseff.take_while pred))
-        (stream size (fun () -> Parseff.take_while ~set pred))
+        (stream size (fun () -> Parseff.take_while_in set))
     )
     [ 1; 5; 13 ]
 
@@ -487,9 +443,8 @@ let () =
         [
           test_case "mem matches the predicate" `Quick
             test_mem_matches_predicate;
-          test_case "~set matches the predicate" `Quick test_matches_take_while;
-          test_case "~set does not call the predicate" `Quick
-            test_predicate_not_called;
+          test_case "take_while_in matches take_while" `Quick
+            test_matches_take_while;
           test_case "at_least" `Quick test_at_least;
           test_case "at_most" `Quick test_at_most;
           test_case "invalid at_most" `Quick test_invalid_at_most;

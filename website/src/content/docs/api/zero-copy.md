@@ -20,8 +20,9 @@ module Slice : sig
   val length : t -> int
   val get : t -> int -> char
   val take_while :
-    ?at_least:int -> ?at_most:int -> ?label:string -> ?set:Charset.t ->
-    (char -> bool) -> t
+    ?at_least:int -> ?at_most:int -> ?label:string -> (char -> bool) -> t
+  val take_while_in :
+    ?at_least:int -> ?at_most:int -> ?label:string -> Charset.t -> t
   val take : int -> t
   val recognize : (unit -> 'a) -> t
   val sep_by_take :
@@ -33,7 +34,7 @@ end
 
 ### `Slice.take_while`
 
-Zero-copy counterpart of [`Parseff.take_while`](./Parseff.md#val-take_while), with the same `~at_least`, `~at_most`, `~label`, and `~set`.
+Zero-copy counterpart of [`Parseff.take_while`](./Parseff.md#val-take_while), with the same `~at_least`, `~at_most`, and `~label`. [`Parseff.Slice.take_while_in`](./Parseff-Slice.md#val-take_while_in) is the [`Parseff.Charset`](./Parseff-Charset.md) version.
 
 ```ocaml
 let int_of_slice slice =

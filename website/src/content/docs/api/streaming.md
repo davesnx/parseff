@@ -293,12 +293,8 @@ module Iter : sig
   val sep_by :
     ?at_least:int -> (unit -> 'a) -> (unit -> 'b) -> ('a -> unit) -> unit
   val take : int -> (Slice.t -> unit) -> unit
-  val take_while :
-    ?at_most:int ->
-    ?set:Charset.t ->
-    (char -> bool) ->
-    (Slice.t -> unit) ->
-    unit
+  val take_while : ?at_most:int -> (char -> bool) -> (Slice.t -> unit) -> unit
+  val take_while_in : ?at_most:int -> Charset.t -> (Slice.t -> unit) -> unit
 end
 ```
 

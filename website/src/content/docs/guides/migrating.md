@@ -15,6 +15,7 @@ How to update code written for an older Parseff release. Each section covers one
 | `Source.of_channel ~buf_size ic` | `Source.of_channel ~buffer_size ic` |
 | `Diagnostics.entry`, with `d.pos` and `d.value` | [`Parseff.Diagnostics.to_list`](./Parseff-Diagnostics.md#val-to_list) returns `error list`: use `e` for `d.value` and `e.range.start` for `d.pos` |
 | `~keep:(fun entry inner -> ...)` on entries | `~keep:(fun e inner -> ...)` on `error` values |
+| `take_while ~set:cs pred`, `skip_while ~set:cs pred`, `Slice.take_while ~set:cs pred`, `Iter.take_while ~set:cs pred f` | `take_while_in cs`, `skip_while_in cs`, `Slice.take_while_in cs`, `Iter.take_while_in cs f` |
 | `match e.kind with Expected { items; _ }` over every `expected` | add a case for `End_of_frame`, reported for bytes left in a [`Parseff.within`](./Parseff.md#val-within) frame and by `end_of_input` inside one |
 
 ## From 0.5 to 0.6

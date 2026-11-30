@@ -20,6 +20,10 @@ let test_negative_at_least () =
   check "take_while" (fun () ->
       Parseff.take_while ~at_least:(-5) ~at_most:0 (fun _ -> true)
   );
+  check "take_while_in" (fun () ->
+      Parseff.take_while_in ~at_least:(-1)
+        (Parseff.Charset.of_predicate (fun _ -> true))
+  );
   check "many" (fun () -> Parseff.many ~at_least:(-1) digit);
   check "many" (fun () -> Parseff.many ~at_least:(-1) ~at_most:0 digit);
   check "sep_by" (fun () -> Parseff.sep_by ~at_least:(-1) digit comma);
@@ -36,18 +40,16 @@ let test_negative_at_least () =
   check "Slice.take_while" (fun () ->
       Parseff.Slice.take_while ~at_least:(-1) (fun _ -> true)
   );
-  check "Slice.take_while" (fun () ->
-      Parseff.Slice.take_while ~at_least:(-1)
-        ~set:(Parseff.Charset.of_predicate (fun _ -> true))
-        (fun _ -> true)
+  check "Slice.take_while_in" (fun () ->
+      Parseff.Slice.take_while_in ~at_least:(-1)
+        (Parseff.Charset.of_predicate (fun _ -> true))
   );
   check "skip_while" (fun () ->
       Parseff.skip_while ~at_least:(-1) (fun _ -> true)
   );
-  check "skip_while" (fun () ->
-      Parseff.skip_while ~at_least:(-1)
-        ~set:(Parseff.Charset.of_predicate (fun _ -> true))
-        (fun _ -> true)
+  check "skip_while_in" (fun () ->
+      Parseff.skip_while_in ~at_least:(-1)
+        (Parseff.Charset.of_predicate (fun _ -> true))
   );
   check "Utf8.skip_while" (fun () ->
       Parseff.Utf8.skip_while ~at_least:(-1) (fun _ -> true)
@@ -193,20 +195,20 @@ let test_invalid_at_most () =
   check "take_while" (fun at_least at_most ->
       Parseff.take_while ~at_least ~at_most any
   );
-  check "take_while" (fun at_least at_most ->
-      Parseff.take_while ~at_least ~at_most ~set any
+  check "take_while_in" (fun at_least at_most ->
+      Parseff.take_while_in ~at_least ~at_most set
   );
   check "Slice.take_while" (fun at_least at_most ->
       Parseff.Slice.take_while ~at_least ~at_most any
   );
-  check "Slice.take_while" (fun at_least at_most ->
-      Parseff.Slice.take_while ~at_least ~at_most ~set any
+  check "Slice.take_while_in" (fun at_least at_most ->
+      Parseff.Slice.take_while_in ~at_least ~at_most set
   );
   check "skip_while" (fun at_least at_most ->
       Parseff.skip_while ~at_least ~at_most any
   );
-  check "skip_while" (fun at_least at_most ->
-      Parseff.skip_while ~at_least ~at_most ~set any
+  check "skip_while_in" (fun at_least at_most ->
+      Parseff.skip_while_in ~at_least ~at_most set
   );
   check "Utf8.take_while" (fun at_least at_most ->
       Parseff.Utf8.take_while ~at_least ~at_most (fun _ -> true)

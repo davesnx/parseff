@@ -44,7 +44,7 @@ Arithmetic  ~11,860,000    ~2,960,000        ~5,360,000      ~1,510,000
 
 ### Why Parseff is faster
 
-- **Direct character scanning**: [`Parseff.take_while`](./Parseff.md#val-take_while) runs a tight loop over the input buffer (optionally backed by a [`Parseff.Charset`](./Parseff-Charset.md) table).
+- **Direct character scanning**: [`Parseff.take_while`](./Parseff.md#val-take_while) runs a tight loop over the input buffer ([`Parseff.take_while_in`](./Parseff.md#val-take_while_in) uses a [`Parseff.Charset`](./Parseff-Charset.md) table).
 - **Zero-copy slices**: [`Parseff.Slice`](./Parseff-Slice.md) avoids per-token `String.sub` allocations.
 - **Fused scanners**: [`Parseff.Slice.sep_by_take`](./Parseff-Slice.md#val-sep_by_take) scans a separated list in one loop without chaining monadic closures.
 - **Direct-style calls**: sequencing uses plain OCaml function calls rather than CPS closures.
