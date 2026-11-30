@@ -1,90 +1,90 @@
-(* Glue between a lexer and parseff. The lexer runs on demand, and its tokens
-   stay in an array so that a rewind finds them again without lexing twice.
-   The parser position stays a byte offset: it is always the start of the
-   current token, or a position before the first token.
+(* Glue between a lexer and parseff. The lexer runs on demand and reads its
+   bytes through parseff ([Lexer.at]), so the same glue works under [parse],
+   [Source.parse] and [Push]. The parser position stays a byte offset: between
+   tokens it is the start of the next token.
 
-   Tokens are keyed by position only, so the lexer must not depend on what the
-   parser expects, as a regular expression against division does: after a
-   rewind, a token lexed for one reading would be reused for the other.
-   [examples/single_pass] reads such tokens where the grammar needs them. *)
+   - The input the lexer needs is the input the parser holds, so
+     [~backtrack_window] bounds both. The window must hold the whitespace and
+     comments before the next token, the token, and the character that ends
+     it, counted from the end of the token before.
+   - The glue keeps the last [size] tokens, which is enough for the usual
+     [peek] then [advance]. After a rewind to an older token, it lexes again
+     from there. So the lexer must be able to start at any token start: no
+     modes, nesting counters or other state carried from token to token.
+   - Nothing has to be dropped after [commit] or [cut]: the glue never holds
+     more than [size] tokens, and parseff drops the input. *)
 
 open Parseff
 
 type 'tok token = { value : 'tok; start : int; stop : int }
 
+let size = 4
+
 type 'tok t = {
-  mutable tokens : 'tok token array;
-  mutable len : int;
-  next : unit -> 'tok token;
-  eof : 'tok;
+  lexer_at : int -> unit -> 'tok token;
   show : 'tok -> string;
-  mutable last : int;
+  (* Ring of recent tokens. Token [i] was lexed from [froms.(i)], the end of
+     the token before it, so the positions [froms.(i)] to [tokens.(i).start]
+     all lead to it. *)
+  froms : int array;
+  tokens : 'tok token array;
+  mutable next_slot : int;
+  (* The lexer in use, and the position its next token is lexed from. *)
+  mutable live : unit -> 'tok token;
+  mutable live_at : int;
 }
 
-(* [next ()] returns the next token. After the input, it must return [eof]
-   with [start = stop = length]. *)
-let create ~show ~eof next =
-  { tokens = [||]; len = 0; next; eof; show; last = 0 }
+(* [lexer_at start] returns a lexer that reads from the absolute position
+   [start], one token per call. After the input, it must return [eof] with
+   [start = stop =] the end of the input. *)
+let create ~show ~eof lexer_at =
+  {
+    lexer_at;
+    show;
+    froms = Array.make size (-1);
+    tokens = Array.make size { value = eof; start = -1; stop = -1 };
+    next_slot = 0;
+    live = (fun () -> assert false);
+    live_at = -1;
+  }
 
-let push t tok =
-  if t.len = Array.length t.tokens then begin
-    let tokens = Array.make (max 16 (2 * t.len)) tok in
-    Array.blit t.tokens 0 tokens 0 t.len;
-    t.tokens <- tokens
-  end;
-  t.tokens.(t.len) <- tok;
-  t.len <- t.len + 1
-
-(* Lexes until a token starts at or after [pos], or the input ends. *)
-let fill t pos =
-  while
-    t.len = 0
-    ||
-    let tok = t.tokens.(t.len - 1) in
-    tok.start < pos && tok.value <> t.eof
-  do
-    push t (t.next ())
-  done
-
-(* The index of the first token that starts at or after [pos]. Positions only
-   change by [advance_to] and backtracking, so the last answer is usually still
-   right and is checked first. *)
-let index_at t pos =
-  fill t pos;
-  let i = t.last in
-  if
-    i < t.len && t.tokens.(i).start >= pos
-    && (i = 0 || t.tokens.(i - 1).start < pos)
-  then
-    i
+let rec find t pos i =
+  if i = size then
+    raise_notrace Not_found
   else
-    let rec search lo hi =
-      if lo >= hi then
-        lo
-      else
-        let mid = (lo + hi) / 2 in
-        if t.tokens.(mid).start >= pos then
-          search lo mid
-        else
-          search (mid + 1) hi
-    in
-    let i = search 0 (t.len - 1) in
-    t.last <- i;
-    i
+    let tok = t.tokens.(i) in
+    if t.froms.(i) <= pos && pos <= tok.start then
+      tok
+    else
+      find t pos (i + 1)
+
+(* The token lexed from [pos]. *)
+let token_from t pos =
+  match find t pos 0 with
+  | tok ->
+      tok
+  | exception Not_found ->
+      if t.live_at <> pos then t.live <- t.lexer_at pos;
+      let tok = t.live () in
+      t.live_at <- tok.stop;
+      t.froms.(t.next_slot) <- pos;
+      t.tokens.(t.next_slot) <- tok;
+      t.next_slot <- (t.next_slot + 1) mod size;
+      tok
 
 let peek t =
-  let tok = t.tokens.(index_at t (position ())) in
+  let tok = token_from t (position ()) in
   advance_to tok.start;
   tok
 
-(* To the start of the next token, so a combinator that starts here starts
-   where the next token check fails. *)
+(* Moves past the token before lexing the next one, so the bytes from the
+   position to what the lexer reads are only the whitespace and the next
+   token: that is what [~backtrack_window] has to hold. A combinator that
+   starts after this starts where the next token check fails. *)
 let advance t =
-  let i = index_at t (position ()) in
-  fill t t.tokens.(i).stop;
-  let i = min (i + 1) (t.len - 1) in
-  t.last <- i;
-  advance_to t.tokens.(i).start
+  let tok = peek t in
+  advance_to tok.stop;
+  advance_to (token_from t tok.stop).start
 
 let unexpected tok label = expected_token ~upto:tok.stop label
 
