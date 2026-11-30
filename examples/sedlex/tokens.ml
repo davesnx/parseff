@@ -58,7 +58,6 @@ let rec find t pos i =
     else
       find t pos (i + 1)
 
-(* The token lexed from [pos]. *)
 let token_from t pos =
   match find t pos 0 with
   | tok ->

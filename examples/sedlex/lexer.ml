@@ -126,9 +126,7 @@ let decode_at scratch off =
         if i = n then
           true
         else
-          (* Stops at the first byte that cannot continue the character, so
-             a bad lead byte reads no further than the byte after it. *)
-            match Parseff.peek_char ~ahead:(ahead + i) () with
+          match Parseff.peek_char ~ahead:(ahead + i) () with
           | Some ('\x80' .. '\xbf' as c) ->
               Bytes.set scratch i c;
               fill (i + 1)
@@ -145,8 +143,6 @@ let decode_at scratch off =
         Bad
 
 let at start =
-  (* Per lexer, since a [Push] parse can suspend in the middle of a
-     character while another parse runs. *)
   let scratch = Bytes.create 4 in
   let base = ref start in
   let off = ref start in
@@ -170,9 +166,6 @@ let at start =
   fun () ->
     match next !lexbuf with
     | Eof when !bad ->
-        (* The bytes that do not decode, up to the next character that does
-           or the end of the input, become one token, and a new sedlex buffer
-           starts after them. *)
         let rec stop i =
           match decode_at scratch i with Bad -> stop (i + 1) | _ -> i
         in

@@ -33,9 +33,6 @@ let rec numbers t acc =
   | None ->
       List.rev acc
 
-(* [let NAME = NUMBER* in NAME], else [let NAME = NUMBER*]. The first branch
-   reads every number before it fails, so the second starts over at [let],
-   which the glue no longer holds. *)
 let rewind t () =
   or_
     (fun () ->
@@ -56,8 +53,6 @@ let rewind t () =
       Printf.sprintf "%s = [%s]" x (String.concat " " ns)
     )
 
-(* The same, with [commit] after [let]: the second branch is never tried, and
-   the input before the position can be dropped. *)
 let committed t () =
   or_
     (fun () ->
@@ -72,7 +67,6 @@ let committed t () =
     )
     (fun () -> "second branch")
 
-(* Numbers to the end. *)
 let flat t () =
   let ns = numbers t [] in
   Tokens.eat t Lexer.Eof;

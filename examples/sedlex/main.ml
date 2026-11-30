@@ -137,7 +137,6 @@ let rec to_string = function
   | Let (name, value, body) ->
       Printf.sprintf "(let %s %s %s)" name (to_string value) (to_string body)
 
-(* A file prints only the value, since [to_string] is slow on large input. *)
 let value_only = ref false
 
 let print = function
@@ -156,9 +155,6 @@ let chunks n input =
     ((len + n - 1) / n)
     (fun i -> String.sub input (i * n) (min n (len - (i * n))))
 
-(* [--source N] parses the input in chunks of [N] bytes pulled by
-   [Source.parse], [--push N] pushes them with [Push.feed], with a backtrack
-   window of [W] bytes when [--window W] comes first. *)
 let run ?backtrack_window mode input =
   match mode with
   | `String ->
@@ -187,7 +183,6 @@ let usage () =
      PATH)";
   exit 2
 
-(* A positive number of bytes. *)
 let bytes n =
   match int_of_string_opt n with Some n when n > 0 -> n | _ -> usage ()
 
