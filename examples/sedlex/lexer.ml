@@ -86,40 +86,99 @@ let rec next buf =
   | _ ->
       assert false
 
-(* The length of the longest valid UTF-8 prefix of [s]. *)
-let valid_utf_8_prefix s =
-  let rec loop i =
-    if i >= String.length s then
-      i
-    else
-      let d = String.get_utf_8_uchar s i in
-      if Uchar.utf_decode_is_valid d then
-        loop (i + Uchar.utf_decode_length d)
-      else
-        i
-  in
-  loop 0
+(* A lexer that reads the input through parseff: [peek_char ~ahead] reads the
+   parser's buffer, pulls more input from a [Source], or suspends a [Push]
+   parse until the next chunk. So it works under [parse], [Source.parse] and
+   [Push] alike, and keeps no input of its own.
 
-(* A lexer for [input] that returns one token per call, then [Eof] with
-   [start = stop = String.length input] forever. sedlex raises on invalid
-   UTF-8, so it lexes only the valid prefix, and the rest becomes one
-   [Invalid] token. *)
-let tokens input =
-  let len = String.length input in
-  let valid = valid_utf_8_prefix input in
-  let buf = Sedlexing.Utf8.from_string (String.sub input 0 valid) in
-  let ended = ref false in
+   [at start] lexes from the absolute position [start], which must be a token
+   start or the position before the whitespace in front of one, and returns
+   one token per call. Each refill hands sedlex one character, so the lexer
+   never reads more than the token it is matching and the character that ends
+   it. sedlex raises on invalid UTF-8, so the refill stops at bytes that do not
+   decode, and they become one [Invalid] token. *)
+
+type decoded = Char of Uchar.t * int | Bad | End
+
+(* The character at the absolute position [off], which must not be before the
+   parser's position. [scratch] holds its bytes while they are decoded. *)
+let decode_at scratch off =
+  let ahead = off - Parseff.position () in
+  match Parseff.peek_char ~ahead () with
+  | None ->
+      End
+  | Some c when Char.code c < 0x80 ->
+      Char (Uchar.of_char c, 1)
+  | Some c ->
+      let n =
+        match c with
+        | '\xc2' .. '\xdf' ->
+            2
+        | '\xe0' .. '\xef' ->
+            3
+        | '\xf0' .. '\xf4' ->
+            4
+        | _ ->
+            1
+      in
+      Bytes.set scratch 0 c;
+      let rec fill i =
+        if i = n then
+          true
+        else
+          match Parseff.peek_char ~ahead:(ahead + i) () with
+          | Some ('\x80' .. '\xbf' as c) ->
+              Bytes.set scratch i c;
+              fill (i + 1)
+          | Some _ | None ->
+              false
+      in
+      if n > 1 && fill 1 then
+        let d = Bytes.get_utf_8_uchar scratch 0 in
+        if Uchar.utf_decode_is_valid d then
+          Char (Uchar.utf_decode_uchar d, n)
+        else
+          Bad
+      else
+        Bad
+
+let at start =
+  let scratch = Bytes.create 4 in
+  let base = ref start in
+  let off = ref start in
+  let bad = ref false in
+  let refill buf pos _len =
+    match decode_at scratch !off with
+    | Char (u, n) ->
+        buf.(pos) <- u;
+        off := !off + n;
+        1
+    | Bad ->
+        bad := true;
+        0
+    | End ->
+        0
+  in
+  let create () =
+    Sedlexing.create ~bytes_per_char:Uchar.utf_8_byte_length refill
+  in
+  let lexbuf = ref (create ()) in
   fun () ->
-    if !ended then
-      { Tokens.value = Eof; start = len; stop = len }
-    else
-      match next buf with
-      | Eof when valid < len ->
-          ended := true;
-          { Tokens.value = Invalid; start = valid; stop = len }
-      | Eof ->
-          ended := true;
-          { Tokens.value = Eof; start = len; stop = len }
-      | value ->
-          let start, stop = Sedlexing.bytes_loc buf in
-          { Tokens.value; start; stop }
+    match next !lexbuf with
+    | Eof when !bad ->
+        let rec stop i =
+          match decode_at scratch i with Bad -> stop (i + 1) | _ -> i
+        in
+        let tok =
+          { Tokens.value = Invalid; start = !off; stop = stop (!off + 1) }
+        in
+        bad := false;
+        base := tok.stop;
+        off := tok.stop;
+        lexbuf := create ();
+        tok
+    | Eof ->
+        { Tokens.value = Eof; start = !off; stop = !off }
+    | value ->
+        let s, e = Sedlexing.bytes_loc !lexbuf in
+        { Tokens.value; start = !base + s; stop = !base + e }

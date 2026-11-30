@@ -1,9 +1,10 @@
 (* sedlex lexes, parseff parses.
 
-   [Lexer.tokens] runs the sedlex lexer one token at a time, when the parser
-   first asks for a token. The parser reads tokens instead of bytes through
-   [Tokens]. Because positions are byte offsets in the original input,
-   parseff errors still point at the source text. An unexpected token fails
+   [Lexer.at] runs the sedlex lexer one token at a time, when the parser first
+   asks for a token, and reads the input through parseff. The parser reads
+   tokens instead of bytes through [Tokens]. Because positions are byte offsets
+   in the original input, parseff errors still point at the source text, and
+   the same parser runs on a string, a [Source] or [Push]. An unexpected token fails
    with [expected_token], so the error merges with the other expected items
    and quotes the token as written. *)
 
@@ -136,18 +137,78 @@ let rec to_string = function
   | Let (name, value, body) ->
       Printf.sprintf "(let %s %s %s)" name (to_string value) (to_string body)
 
-let () =
-  match Sys.argv with
-  | [| _; input |] -> (
-      let t =
-        Tokens.create ~show:Lexer.show ~eof:Lexer.Eof (Lexer.tokens input)
+let value_only = ref false
+
+let print = function
+  | Ok e when !value_only ->
+      Printf.printf "%g\n" (eval [] e)
+  | Ok e ->
+      Printf.printf "%s = %g\n" (to_string e) (eval [] e)
+  | Error e ->
+      print_endline (render_error ~custom:show_error e)
+
+let parser () = program (Tokens.create ~show:Lexer.show ~eof:Lexer.Eof Lexer.at)
+
+let chunks n input =
+  let len = String.length input in
+  List.init
+    ((len + n - 1) / n)
+    (fun i -> String.sub input (i * n) (min n (len - (i * n))))
+
+let run ?backtrack_window mode input =
+  match mode with
+  | `String ->
+      print (parse input (parser ()))
+  | `Source n ->
+      let source = Source.of_seq (List.to_seq (chunks n input)) in
+      print (Source.parse ?backtrack_window source (parser ()))
+  | `Push n ->
+      let p = Push.parse ?backtrack_window (parser ()) in
+      let rec go = function
+        | [] ->
+            Result.map fst (Push.finish p)
+        | chunk :: rest -> (
+            match Push.feed p chunk with
+            | Push.Await ->
+                go rest
+            | Push.Done r ->
+                Result.map fst r
+          )
       in
-      match parse input (program t) with
-      | Ok e ->
-          Printf.printf "%s = %g\n" (to_string e) (eval [] e)
-      | Error e ->
-          print_endline (render_error ~custom:show_error e)
-    )
+      print (go (chunks n input))
+
+let usage () =
+  prerr_endline
+    "usage: main.exe [--window W] [--source N | --push N] (EXPRESSION | --file \
+     PATH)";
+  exit 2
+
+let bytes n =
+  match int_of_string_opt n with Some n when n > 0 -> n | _ -> usage ()
+
+let read_input = function
+  | [ "--file"; path ] ->
+      value_only := true;
+      In_channel.with_open_bin path In_channel.input_all
+  | [ input ] ->
+      input
   | _ ->
-      prerr_endline "usage: main.exe EXPRESSION";
-      exit 2
+      usage ()
+
+let () =
+  let args = List.tl (Array.to_list Sys.argv) in
+  let backtrack_window, args =
+    match args with
+    | "--window" :: w :: rest ->
+        (Some (bytes w), rest)
+    | _ ->
+        (None, args)
+  in
+  match args with
+  | "--source" :: n :: rest ->
+      run ?backtrack_window (`Source (bytes n)) (read_input rest)
+  | "--push" :: n :: rest ->
+      run ?backtrack_window (`Push (bytes n)) (read_input rest)
+  | rest ->
+      if backtrack_window <> None then usage ();
+      run `String (read_input rest)
