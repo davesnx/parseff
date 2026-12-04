@@ -18,102 +18,107 @@ let loc = Lexer.loc
 let pos = Parseff.position
 let peek = Parseff.peek_char
 let is_eof () = match peek () with None -> true | Some _ -> false
-let next_is c = match peek () with Some d -> d = c | None -> false
-let is_kw k = function Lexer.Kw k' -> k' == k | _ -> false
+let next_is char = match peek () with Some next -> next = char | None -> false
+let is_kw kw = function Lexer.Kw other -> other == kw | _ -> false
 
-let caused_by_lexical ?word ~region (e : Parseff.error) =
-  (not (Lexer.is_lexical e))
+let caused_by_lexical ?word ~region (error : Parseff.error) =
+  let blamed (lexical : Lexer.lexical) =
+    match word with
+    | Some `End ->
+        lexical.ends
+    | Some `Until ->
+        lexical.untils
+    | None ->
+        true
+  in
+  (not (Lexer.is_lexical error))
   && Hashtbl.fold
-       (fun start (l : Lexer.lexical) found ->
+       (fun start lexical found ->
          found
-         || start >= region && start <= e.range.stop
-            &&
-            match word with
-            | Some `End ->
-                l.ends
-            | Some `Until ->
-                l.untils
-            | None ->
-                true
+         || (start >= region && start <= error.range.stop && blamed lexical)
        )
        Lexer.lexical_errors false
 
-let report ?word ?region (e : Parseff.error) =
+let report ?word ?region (error : Parseff.error) =
   let consequence =
     match region with
     | Some region ->
-        caused_by_lexical ?word ~region e
+        caused_by_lexical ?word ~region error
     | None ->
         false
   in
   if not consequence then
-    Parseff.warn ~from:e.range.start ~upto:e.range.stop (Reported e)
+    Parseff.warn ~from:error.range.start ~upto:error.range.stop (Reported error)
 
-let found (v : Lexer.view) = Lexer.found_tok v.tok
+let found (view : Lexer.view) = Lexer.found_tok view.tok
 
-let fail_at ?notes ?help (v : Lexer.view) msg : 'a =
-  match v.tok with
+let fail_at ?notes ?help (view : Lexer.view) msg : 'a =
+  match view.tok with
   | Lexer.Eof ->
       Lexer.error ~from:(Lexer.prev_stop ()) ?notes ?help ~eof:true msg
   | _ ->
-      Lexer.error ~from:v.start ~upto:v.stop ?notes ?help msg
+      Lexer.error ~from:view.start ~upto:view.stop ?notes ?help msg
 
-let error_at_view ?notes ?help (v : Lexer.view) msg =
-  match v.tok with
+let error_at_view ?notes ?help (view : Lexer.view) msg =
+  match view.tok with
   | Lexer.Eof ->
       Lexer.make_error ~from:(Lexer.prev_stop ()) ?notes ?help ~eof:true msg
   | _ ->
-      Lexer.make_error ~from:v.start ~upto:v.stop ?notes ?help msg
+      Lexer.make_error ~from:view.start ~upto:view.stop ?notes ?help msg
 
-let soft_at ?word ?region ?notes ?help v msg =
-  report ?word ?region (error_at_view ?notes ?help v msg)
+let soft_at ?word ?region ?notes ?help view msg =
+  report ?word ?region (error_at_view ?notes ?help view msg)
 
 (* [Parseff.expected_token] fails at the position and quotes the token's
    bytes, but [found] names an invalid token, shows a string by its value, and
    keeps non-ASCII characters that [expected_token] can escape. *)
-let quoted_as_written (v : Lexer.view) =
-  v.start = pos ()
+let quoted_as_written (view : Lexer.view) =
+  view.start = pos ()
   &&
-  match v.tok with
+  match view.tok with
   | Lexer.Name _ | Lexer.Kw _ | Lexer.Sym _ | Lexer.Number _ ->
       true
-  | Lexer.Other t ->
-      String.for_all (fun c -> Char.code c < 0x80) t
+  | Lexer.Other text ->
+      String.for_all (fun char -> Char.code char < 0x80) text
   | Lexer.String _ | Lexer.Bad | Lexer.Eof ->
       false
 
 (* An expected item merges with the others at the token. At end of input,
    [fail_at] points after the token before, so the excerpt shows its line. *)
-let expected ?notes ?help (v : Lexer.view) label : 'a =
-  if quoted_as_written v then
-    Parseff.expected_token ?notes ?help ~upto:v.stop label
+let expected ?notes ?help (view : Lexer.view) label : 'a =
+  if quoted_as_written view then
+    Parseff.expected_token ?notes ?help ~upto:view.stop label
   else
-    fail_at ?notes ?help v
-      (Printf.sprintf "expected %s, found %s" label (found v))
+    fail_at ?notes ?help view
+      (Printf.sprintf "expected %s, found %s" label (found view))
 
-let soft_expected ?region ?help v label =
-  match Parseff.capture (fun () -> (expected ?help v label : unit)) with
-  | Error e ->
-      report ?region e
+let soft_expected ?region ?help view label =
+  match Parseff.capture (fun () -> (expected ?help view label : unit)) with
+  | Error error ->
+      report ?region error
   | Ok () ->
       assert false
 
-let is_eof_error (e : Parseff.error) =
-  match e.kind with Custom (Lexer.Lua { eof = true; _ }) -> true | _ -> false
+let is_eof_error (error : Parseff.error) =
+  match error.kind with
+  | Custom (Lexer.Lua { eof = true; _ }) ->
+      true
+  | _ ->
+      false
 
-let span a b = { start = a.start; stop = b.stop }
+let span first last = { start = first.start; stop = last.stop }
 let mk_expr edesc erange = { edesc; erange }
-let bad_expr r = mk_expr Bad_expr r
+let bad_expr range = mk_expr Bad_expr range
 
-let token_hint (v : Lexer.view) =
-  match v.tok with
+let token_hint (view : Lexer.view) =
+  match view.tok with
   | Lexer.Other "!=" ->
       Some "Lua writes \"not equal\" as '~='"
   | Lexer.Other "!" ->
       Some "Lua writes logical negation as 'not'"
-  | Lexer.Sym Lexer.Amp when !Lexer.amp_end = v.start ->
+  | Lexer.Sym Lexer.Amp when !Lexer.amp_end = view.start ->
       Some "Lua writes logical \"and\" as 'and'"
-  | Lexer.Sym Lexer.Pipe when !Lexer.pipe_end = v.start ->
+  | Lexer.Sym Lexer.Pipe when !Lexer.pipe_end = view.start ->
       Some "Lua writes logical \"or\" as 'or'"
   | Lexer.Sym Lexer.Assign ->
       Some "use '==' to compare values; '=' only assigns"
@@ -122,15 +127,35 @@ let token_hint (v : Lexer.view) =
   | _ ->
       None
 
-let expression_hint (v : Lexer.view) =
-  match v.tok with
+let expression_hint (view : Lexer.view) =
+  match view.tok with
   | Lexer.Sym (Lexer.Assign | Lexer.Lbrace) ->
       None
   | _ ->
-      token_hint v
+      token_hint view
 
-let reserved_help w =
-  Printf.sprintf "'%s' is a reserved word in Lua and cannot be used as a name" w
+let reserved_help word =
+  Printf.sprintf "'%s' is a reserved word in Lua and cannot be used as a name"
+    word
+
+let expression_alone_help =
+  "an expression alone is not a statement; only a call or an assignment is"
+
+let then_help = "\"then\" must follow the condition of an \"if\" or \"elseif\""
+
+let statement_help (view : Lexer.view) =
+  match view.tok with
+  | Lexer.Sym (Lexer.Rbrace | Lexer.Rparen | Lexer.Rbracket) ->
+      Some "this bracket has no matching opening bracket"
+  | Lexer.Number _
+  | Lexer.String _
+  | Lexer.Sym Lexer.Lbrace
+  | Lexer.Kw (Lexer.Nil | Lexer.True | Lexer.False | Lexer.Not) ->
+      Some expression_alone_help
+  | Lexer.Kw Lexer.Then ->
+      Some then_help
+  | _ ->
+      token_hint view
 
 let is_terminator = function
   | Lexer.Kw (Lexer.End | Lexer.Else | Lexer.Elseif | Lexer.Until) ->
@@ -179,60 +204,63 @@ type scan = {
   mutable cur : Lexer.view;
 }
 
-let count sc (tok : Lexer.token) stop =
+let count scanner (tok : Lexer.token) stop =
   ( match tok with
   | Lexer.Kw (Lexer.Function | Lexer.If | Lexer.Do | Lexer.Repeat) ->
-      sc.depth <- sc.depth + 1
+      scanner.depth <- scanner.depth + 1
   | Lexer.Kw (Lexer.End | Lexer.Until) ->
-      sc.depth <- max 0 (sc.depth - 1)
+      scanner.depth <- max 0 (scanner.depth - 1)
   | Lexer.Sym (Lexer.Lparen | Lexer.Lbracket | Lexer.Lbrace) ->
-      sc.bal <- sc.bal + 1
+      scanner.bal <- scanner.bal + 1
   | Lexer.Sym (Lexer.Rparen | Lexer.Rbracket | Lexer.Rbrace) ->
-      sc.bal <- max 0 (sc.bal - 1)
+      scanner.bal <- max 0 (scanner.bal - 1)
   | _ ->
       ()
   );
-  sc.last <- stop
+  scanner.last <- stop
 
-let account sc =
-  count sc sc.cur.tok sc.cur.stop;
-  Lexer.skip_view sc.cur;
-  sc.cur <- Lexer.view ()
+let account scanner =
+  count scanner scanner.cur.tok scanner.cur.stop;
+  Lexer.skip_view scanner.cur;
+  scanner.cur <- Lexer.view ()
 
-let at_eof sc = match sc.cur.tok with Lexer.Eof -> true | _ -> false
+let at_eof scanner = match scanner.cur.tok with Lexer.Eof -> true | _ -> false
 
 (* [first] is a word that the parser already read: it counts as the first
    token. *)
-let scan ?sc ?first ~skip_first stop =
-  let sc =
-    match sc with
-    | Some sc ->
-        sc
+let scan ?scanner ?first ~skip_first stops_at =
+  let scanner =
+    match scanner with
+    | Some scanner ->
+        scanner
     | None ->
         let cur = Lexer.view () in
         { depth = 0; bal = 0; last = cur.start; cur }
   in
   ( match first with
-  | Some (f : Lexer.view) ->
-      count sc f.tok f.stop
+  | Some (word : Lexer.view) ->
+      count scanner word.tok word.stop
   | None ->
       ()
   );
-  if skip_first && not (at_eof sc) then account sc;
-  while (not (at_eof sc)) && not (stop sc) do
-    account sc
+  if skip_first && not (at_eof scanner) then account scanner;
+  while (not (at_eof scanner)) && not (stops_at scanner) do
+    account scanner
   done;
-  sc
+  scanner
 
-let hard_stop sc =
-  sc.depth = 0
-  && (is_terminator sc.cur.tok || (statement_only sc.cur.tok && sc.cur.nl))
+let hard_stop scanner =
+  scanner.depth = 0
+  && (is_terminator scanner.cur.tok
+     || (statement_only scanner.cur.tok && scanner.cur.nl)
+     )
 
 let sync_statement ?first () =
-  (scan ?first ~skip_first:(Option.is_none first) (fun sc ->
-       let t = sc.cur.tok in
-       (sc.depth = 0 && (is_terminator t || statement_only t))
-       || (sc.depth = 0 && sc.bal = 0 && sc.cur.nl && starts_statement t)
+  (scan ?first ~skip_first:(Option.is_none first) (fun scanner ->
+       let tok = scanner.cur.tok in
+       (scanner.depth = 0 && (is_terminator tok || statement_only tok))
+       || scanner.depth = 0 && scanner.bal = 0 && scanner.cur.nl
+          && starts_statement tok
    )
   )
     .last
@@ -243,21 +271,26 @@ let closing_bracket = function
   | _ ->
       false
 
-let sync_elem ?sc ~stops ~line_stop ~err () =
-  scan ?sc ~skip_first:false (fun sc ->
-      hard_stop sc
-      || sc.depth = 0 && sc.bal = 0
-         && (stops sc.cur.tok || closing_bracket sc.cur.tok)
-      || line_stop && sc.depth = 0 && sc.bal = 0 && sc.cur.start > err
-         && sc.cur.nl
+let sync_elem ?scanner ~stops ~line_stop ~err () =
+  scan ?scanner ~skip_first:false (fun scanner ->
+      hard_stop scanner
+      || scanner.depth = 0 && scanner.bal = 0
+         && (stops scanner.cur.tok || closing_bracket scanner.cur.tok)
+      || line_stop && scanner.depth = 0 && scanner.bal = 0
+         && scanner.cur.start > err && scanner.cur.nl
   )
 
 let sync_kw ?first ~kw ~err () =
-  scan ?first ~skip_first:false (fun sc ->
-      (sc.bal = 0 && is_kw kw sc.cur.tok)
-      || hard_stop sc
-      || (sc.depth = 0 && sc.bal = 0 && sc.cur.start > err && sc.cur.nl)
+  scan ?first ~skip_first:false (fun scanner ->
+      (scanner.bal = 0 && is_kw kw scanner.cur.tok)
+      || hard_stop scanner
+      || scanner.depth = 0 && scanner.bal = 0 && scanner.cur.start > err
+         && scanner.cur.nl
   )
+
+let skip_to_kw ?first ~kw ~err () =
+  let scanner = sync_kw ?first ~kw ~err () in
+  if is_kw kw scanner.cur.tok then Lexer.skip_view scanner.cur
 
 let comma = function Lexer.Sym Lexer.Comma -> true | _ -> false
 
@@ -269,86 +302,88 @@ let list_elem ?(line_stop = false) ?(skip_word = false) ?region
   else
     let start = pos () in
     match Lexer.attempt parse with
-    | Ok v ->
-        v
-    | Error e when fail_at_end && is_eof_error e ->
+    | Ok elem ->
+        elem
+    | Error error when fail_at_end && is_eof_error error ->
         parse ()
-    | Error e ->
-        report ~region:(Option.value region ~default:start) e;
-        let err = e.range.start in
-        let sc = sync_elem ~stops ~line_stop ~err () in
-        let sc =
-          match sc.cur.tok with
-          | Lexer.Kw _ when skip_word && sc.cur.start = start ->
-              account sc;
-              sync_elem ~sc ~stops ~line_stop ~err ()
+    | Error error ->
+        report ~region:(Option.value region ~default:start) error;
+        let err = error.range.start in
+        let scanner = sync_elem ~stops ~line_stop ~err () in
+        let scanner =
+          match scanner.cur.tok with
+          | Lexer.Kw _ when skip_word && scanner.cur.start = start ->
+              account scanner;
+              sync_elem ~scanner ~stops ~line_stop ~err ()
           | _ ->
-              sc
+              scanner
         in
-        bad { start; stop = max start sc.last }
+        bad { start; stop = max start scanner.last }
 
 exception Truncated
 
 let header ~region ~kw parse =
   match Lexer.attempt parse with
-  | Ok v ->
-      Some v
-  | Error e ->
-      report ~region e;
-      let sc = sync_kw ~kw ~err:e.range.start () in
-      if at_eof sc then raise Truncated;
-      if is_kw kw sc.cur.tok then Lexer.skip_view sc.cur;
+  | Ok parsed ->
+      Some parsed
+  | Error error ->
+      report ~region error;
+      let scanner = sync_kw ~kw ~err:error.range.start () in
+      if at_eof scanner then raise Truncated;
+      if is_kw kw scanner.cur.tok then Lexer.skip_view scanner.cur;
       None
 
 let what_header = function
   | "for" ->
       "the \"for\" header"
-  | k ->
-      "the \"" ^ k ^ "\" condition"
+  | kind ->
+      "the \"" ^ kind ^ "\" condition"
 
 (* Reads a name; a reserved word or another token fails. The name stops at
    [Lexer.prev_stop ()]. *)
 let need_name ~what () =
   match peek () with
-  | Some c when Lexer.is_alpha c ->
-      let s = pos () in
-      let w = Lexer.word () in
-      if Lexer.is_reserved w then
-        Lexer.error ~from:s ~upto:(Lexer.prev_stop ()) ~help:(reserved_help w)
-          (Printf.sprintf "expected %s, found reserved word '%s'" what w)
+  | Some char when Lexer.is_alpha char ->
+      let start = pos () in
+      let word = Lexer.word () in
+      if Lexer.is_reserved word then
+        Lexer.error ~from:start ~upto:(Lexer.prev_stop ())
+          ~help:(reserved_help word)
+          (Printf.sprintf "expected %s, found reserved word '%s'" what word)
       else
-        w
+        word
   | _ ->
       expected (Lexer.view ()) what
 
 let field_name ~what () =
   match peek () with
-  | Some c when Lexer.is_alpha c ->
-      let s = pos () in
-      let w = Lexer.word () in
-      let r = { start = s; stop = s + String.length w } in
-      if Lexer.is_reserved w then
+  | Some char when Lexer.is_alpha char ->
+      let start = pos () in
+      let word = Lexer.word () in
+      let range = { start; stop = start + String.length word } in
+      if Lexer.is_reserved word then
         report
-          (Lexer.make_error ~from:s ~upto:r.stop
+          (Lexer.make_error ~from:start ~upto:range.stop
              ~help:
                (Printf.sprintf
                   "'%s' is a reserved word in Lua; write [\"%s\"] to use it as \
                    a key"
-                  w w
+                  word word
                )
-             (Printf.sprintf "expected %s, found reserved word '%s'" what w)
+             (Printf.sprintf "expected %s, found reserved word '%s'" what word)
           );
-      (w, r)
+      (word, range)
   | _ ->
       expected (Lexer.view ()) what
 
-let expect_view s = expected (Lexer.view ()) (Lexer.quote (Lexer.sym_text s))
+let expect_view sym = expected (Lexer.view ()) (Lexer.quote (Lexer.sym_text sym))
 
 let expect_assign () =
   match peek () with
   | Some '=' ->
-      Lexer.assign_or (fun s ->
-          Lexer.error ~from:s ~upto:(s + 2) "expected \"=\", found '=='"
+      Lexer.assign_or (fun op_start ->
+          Lexer.error ~from:op_start ~upto:(op_start + 2)
+            "expected \"=\", found '=='"
       )
   | _ ->
       expect_view Lexer.Assign
@@ -356,19 +391,23 @@ let expect_assign () =
 let expect_comma () =
   match peek () with Some ',' -> Lexer.sym1 () | _ -> expect_view Lexer.Comma
 
-let note_close opener (t : ending) =
-  if t.term_indent < opener.indent then
+let note_close opener (ending : ending) =
+  if ending.term_indent < opener.indent then
     Parseff.Ref.set unclosed_hints
-      ((opener.kind, opener.at, t.term_at) :: Parseff.Ref.get unclosed_hints)
+      ((opener.kind, opener.at, ending.term_at)
+      :: Parseff.Ref.get unclosed_hints
+      )
 
 let missing_end opener =
-  let inside (r : range) = r.start > opener.at.start in
+  let inside (range : range) = range.start > opener.at.start in
   let else_if =
-    List.find_opt (fun (e, _) -> inside e) (List.rev (Parseff.Ref.get else_ifs))
+    List.find_opt
+      (fun (else_at, _) -> inside else_at)
+      (List.rev (Parseff.Ref.get else_ifs))
   in
   let dedented =
     List.find_opt
-      (fun (_, r, _) -> inside r)
+      (fun (_, open_at, _) -> inside open_at)
       (List.rev (Parseff.Ref.get unclosed_hints))
   in
   let base =
@@ -410,17 +449,17 @@ let missing_end opener =
     | None, None ->
         ([ base ], None)
   in
-  let v = Lexer.view () in
-  soft_at ~word:`End ~region:opener.at.start ~notes ?help v
+  let view = Lexer.view () in
+  soft_at ~word:`End ~region:opener.at.start ~notes ?help view
     (Printf.sprintf "expected \"end\" to close the \"%s\" at %s, found %s"
-       opener.kind (loc opener.at.start) (found v)
+       opener.kind (loc opener.at.start) (found view)
     )
 
-let close_end opener (t : ending) =
-  match t.term with
+let close_end opener (ending : ending) =
+  match ending.term with
   | T_end ->
-      note_close opener t;
-      t.term_at.stop
+      note_close opener ending;
+      ending.term_at.stop
   | _ ->
       missing_end opener;
       Lexer.prev_stop ()
@@ -428,18 +467,18 @@ let close_end opener (t : ending) =
 let one_of_text = function
   | [] ->
       ""
-  | [ x ] ->
-      x
-  | xs ->
-      let rev = List.rev xs in
+  | [ item ] ->
+      item
+  | items ->
+      let rev = List.rev items in
       String.concat ", " (List.rev (List.tl rev)) ^ " or " ^ List.hd rev
 
-let line_of i = Lexer.line_index i
+let line_of offset = Lexer.line_index offset
 
 let unclosed ~(opener : range) ~what what_expected =
-  let v = Lexer.view () in
+  let view = Lexer.view () in
   let caret =
-    match v.tok with Lexer.Eof -> Lexer.prev_stop () | _ -> v.start
+    match view.tok with Lexer.Eof -> Lexer.prev_stop () | _ -> view.start
   in
   let notes =
     if line_of caret > line_of opener.start then
@@ -452,32 +491,32 @@ let unclosed ~(opener : range) ~what what_expected =
     else
       []
   in
-  expected ~notes v
+  expected ~notes view
     (Printf.sprintf "%s in the %s that starts at %s" what_expected what
        (loc opener.start)
     )
 
-let quote_char c = Lexer.quote (String.make 1 c)
+let quote_char char = Lexer.quote (String.make 1 char)
 
-let close_sym ~opener ~what c =
+let close_sym ~opener ~what closer =
   match peek () with
-  | Some d when d = c ->
-      let p = pos () in
+  | Some next when next = closer ->
+      let start = pos () in
       Lexer.sym1 ();
-      { start = p; stop = p + 1 }
+      { start; stop = start + 1 }
   | _ ->
-      unclosed ~opener ~what (quote_char c)
+      unclosed ~opener ~what (quote_char closer)
 
 (* A separator ([sep1] or [sep2]) gives [-1], the closer gives its stop. *)
 let sep_or_close ~opener ~what sep1 sep2 closer =
   match peek () with
-  | Some c when c = sep1 || c = sep2 ->
+  | Some next when next = sep1 || next = sep2 ->
       Lexer.sym1 ();
       -1
-  | Some c when c = closer ->
-      let p = pos () in
+  | Some next when next = closer ->
+      let start = pos () in
       Lexer.sym1 ();
-      p + 1
+      start + 1
   | _ ->
       let seps =
         if sep1 = sep2 then
@@ -490,8 +529,11 @@ let sep_or_close ~opener ~what sep1 sep2 closer =
 
 let unary_priority = 12
 
+let binop_expr op left right =
+  mk_expr (Binop (op, left, right)) (span left.erange right.erange)
+
 let binop op =
-  let combine a b = mk_expr (Binop (op, a, b)) (span a.erange b.erange) in
+  let combine = binop_expr op in
   let token () =
     Lexer.trivia ();
     Parseff.commit ();
@@ -527,7 +569,7 @@ let op_mod = binop Mod
 let op_pow = binop Pow
 
 let marked mark op =
-  let combine a b = mk_expr (Binop (op, a, b)) (span a.erange b.erange) in
+  let combine = binop_expr op in
   let token () =
     mark := pos ();
     Lexer.trivia ();
@@ -588,12 +630,246 @@ let operator () =
   | Some Or ->
       op_or
 
-let expected_expression_view v =
-  expected ?help:(expression_hint v) v "expression"
+let expected_expression_view view =
+  expected ?help:(expression_hint view) view "expression"
 
-let expected_expression_word w s e =
-  Lexer.error ~from:s ~upto:e
-    (Printf.sprintf "expected expression, found %s" (Lexer.quoted w))
+let expected_expression_word word start stop =
+  Lexer.error ~from:start ~upto:stop
+    (Printf.sprintf "expected expression, found %s" (Lexer.quoted word))
+
+let label_stat start (opening : Lexer.view) =
+  Lexer.skip_view opening;
+  let label = need_name ~what:"a label name after '::'" () in
+  let closing = Lexer.view () in
+  ( match closing.tok with
+  | Lexer.Sym Lexer.Dcolon ->
+      Lexer.skip_view closing
+  | _ ->
+      expected closing (Lexer.quote "::")
+  );
+  { sdesc = Label label; srange = { start; stop = closing.stop } }
+
+let note_else_if (else_at : range) =
+  match peek () with
+  | Some 'i'
+    when (not (Lexer.nl ()))
+         && String.equal (fst (Parseff.peek_with Lexer.word_text)) "if" ->
+      let start = pos () in
+      Parseff.Ref.set else_ifs
+        ((else_at, { start; stop = start + 2 }) :: Parseff.Ref.get else_ifs)
+  | _ ->
+      ()
+
+let bad_loop_after found ~from ~upto =
+  Lexer.error ~from ~upto
+    (Printf.sprintf "expected '=' or \"in\" after the loop variable, found %s"
+       found
+    )
+
+let expect_in () =
+  match peek () with
+  | Some char when Lexer.is_alpha char ->
+      let start = pos () in
+      let word = Lexer.word () in
+      if not (String.equal word "in") then
+        Lexer.error ~from:start ~upto:(Lexer.prev_stop ())
+          (Printf.sprintf "expected \"in\", found %s" (Lexer.quoted word))
+  | _ ->
+      expected (Lexer.view ()) "\"in\""
+
+let rec qualified_parts ~name_start text (view : Lexer.view) last_error =
+  match view.tok with
+  | Lexer.Sym ((Lexer.Dot | Lexer.Colon) as sym) -> (
+      Buffer.add_string text (Lexer.sym_text sym);
+      Lexer.skip_view view;
+      let part = need_name ~what:"a name" () in
+      Buffer.add_string text part;
+      let error =
+        Lexer.make_error ~from:name_start ~upto:(Lexer.prev_stop ())
+          ~help:
+            "write \"function a.b()\" without \"local\" to set a field, or \
+             \"local function b()\" for a local"
+          (Printf.sprintf "a local function cannot have a qualified name '%s'"
+             (Buffer.contents text)
+          )
+      in
+      match peek () with
+      | Some ('.' | ':') ->
+          qualified_parts ~name_start text (Lexer.view ()) (Some error)
+      | _ ->
+          Some error
+    )
+  | _ ->
+      last_error
+
+let reports_qualified_name ~name_start name =
+  match peek () with
+  | Some ('.' | ':') -> (
+      let view = Lexer.view () in
+      match view.tok with
+      | Lexer.Sym (Lexer.Dot | Lexer.Colon) ->
+          let text = Buffer.create 32 in
+          Buffer.add_string text name;
+          Option.iter report (qualified_parts ~name_start text view None);
+          true
+      | _ ->
+          false
+    )
+  | _ ->
+      false
+
+let named_attribute closes =
+  let start = pos () in
+  let name = Lexer.word () in
+  let stop = start + String.length name in
+  match name with
+  | "const" ->
+      Const
+  | "close" ->
+      incr closes;
+      if !closes > 1 then
+        report
+          (Lexer.make_error ~from:start ~upto:stop
+             ~help:
+               "declare each <close> variable in its own \"local\" statement"
+             "multiple to-be-closed variables in one local declaration"
+          );
+      Close
+  | _ when Lexer.is_reserved name ->
+      Lexer.error ~from:start ~upto:stop ~help:(reserved_help name)
+        (Printf.sprintf "expected an attribute name, found reserved word '%s'"
+           name
+        )
+  | _ ->
+      Lexer.error ~from:start ~upto:stop
+        ~help:"the attributes are <const> and <close>"
+        (Printf.sprintf "unknown attribute '%s'" name)
+
+let attribute closes =
+  match peek () with
+  | Some char when Lexer.is_alpha char ->
+      named_attribute closes
+  | _ ->
+      ignore (need_name ~what:"an attribute name" ());
+      Const
+
+let expect_attribute_close () =
+  match peek () with
+  | Some '>' ->
+      Lexer.gt_or (fun op_start next ->
+          Lexer.error ~from:op_start ~upto:(op_start + 2)
+            (Printf.sprintf "expected \"%s\", found '>%c'" ">" next)
+      )
+  | _ ->
+      expect_view Lexer.Gt
+
+let local_name closes () =
+  let name = need_name ~what:"a variable name after \"local\"" () in
+  match peek () with
+  | Some '<' when Lexer.lt () ->
+      let attrib = attribute closes in
+      expect_attribute_close ();
+      Var (name, Some attrib)
+  | _ ->
+      Var (name, None)
+
+let returned_by stat =
+  match stat.sdesc with
+  | Return _ ->
+      Some { start = stat.srange.start; stop = stat.srange.start + 6 }
+  | _ ->
+      None
+
+let check_target target =
+  match target.edesc with
+  | Name _ | Index _ ->
+      ()
+  | Call _ | Method_call _ ->
+      Lexer.error ~from:target.erange.start ~upto:target.erange.stop
+        "cannot assign to a function call"
+  | Paren _ ->
+      Lexer.error ~from:target.erange.start ~upto:target.erange.stop
+        ~help:"remove the parentheses around the target"
+        "cannot assign to a parenthesized expression"
+  | _ ->
+      Lexer.error ~from:target.erange.start ~upto:target.erange.stop
+        "cannot assign to this expression"
+
+let not_a_statement_error ?help (stray : expr) msg =
+  Lexer.error ~from:stray.erange.start ~upto:stray.erange.stop ?help msg
+
+let standalone_help =
+  "only a function call or an assignment can stand alone as a statement"
+
+let compound_operator ~at =
+  if pos () = at then
+    let view = Lexer.view () in
+    match view.tok with
+    | Lexer.Sym
+        ( ( Lexer.Plus
+          | Lexer.Minus
+          | Lexer.Star
+          | Lexer.Slash
+          | Lexer.Dslash
+          | Lexer.Percent
+          | Lexer.Caret
+          | Lexer.Concat
+          | Lexer.Pipe
+          | Lexer.Amp
+          | Lexer.Shl
+          | Lexer.Shr ) as sym
+        ) ->
+        Some (sym, view)
+    | _ ->
+        None
+  else
+    None
+
+let compound_error ~target stray sym (view : Lexer.view) =
+  let op_start = view.start in
+  Parseff.advance_to view.stop;
+  match peek () with
+  | Some '=' ->
+      Lexer.error ~from:op_start ~upto:(Lexer.view ()).stop
+        ~help:
+          (Printf.sprintf "write %s = %s %s ..." target target
+             (Lexer.sym_text sym)
+          )
+        (Printf.sprintf "Lua has no '%s=' operator" (Lexer.sym_text sym))
+  | Some '+' when sym == Lexer.Plus ->
+      Lexer.error ~from:op_start ~upto:(Lexer.view ()).stop
+        ~help:(Printf.sprintf "write %s = %s + 1" target target)
+        "Lua has no '++' operator"
+  | _ ->
+      not_a_statement_error stray ~help:standalone_help
+        "this expression is not a statement"
+
+(* [at] is the start of the token after [stray]. *)
+let not_a_statement ~at stray =
+  let target = match stray.edesc with Name name -> name | _ -> "x" in
+  match compound_operator ~at with
+  | Some (sym, view) ->
+      compound_error ~target stray sym view
+  | None when Lexer.comment_in_gap ~at ~from:stray.erange.stop ->
+      not_a_statement_error stray
+        ~help:
+          (Printf.sprintf
+             "'--' starts a comment in Lua; to decrement, write %s = %s - 1"
+             target target
+          )
+        "this expression is not a statement"
+  | None -> (
+      match stray.edesc with
+      | Name "continue" ->
+          not_a_statement_error stray
+            ~help:
+              "Lua has no \"continue\"; write \"goto continue\" and put the \
+               label \"::continue::\" at the end of the loop body"
+            "\"continue\" is not a Lua statement"
+      | _ ->
+          not_a_statement_error stray ~help:standalone_help
+            "this expression is not a statement"
+    )
 
 let rec expr () = Parseff.rec_ (fun () -> Parseff.precedence ~operator operand)
 
@@ -603,13 +879,13 @@ and unary_operand () =
   )
 
 (* An expression whose first word is already read. *)
-and expr_from_word w s e ind =
+and expr_from_word word start stop indent =
   let first = ref true in
   Parseff.rec_ (fun () ->
       Parseff.precedence ~operator (fun () ->
           if !first then begin
             first := false;
-            operand_word w s e ind
+            operand_word word start stop indent
           end else
             operand ()
       )
@@ -617,11 +893,11 @@ and expr_from_word w s e ind =
 
 and operand () =
   match peek () with
-  | Some c when Lexer.is_alpha c ->
-      let s = pos () in
-      let ind = Lexer.indent_at s in
-      let w = Lexer.word () in
-      operand_word w s (s + String.length w) ind
+  | Some char when Lexer.is_alpha char ->
+      let start = pos () in
+      let indent = Lexer.indent_at start in
+      let word = Lexer.word () in
+      operand_word word start (start + String.length word) indent
   | Some ('"' | '\'' | '0' .. '9' | '-' | '[' | '.' | '#' | '~' | '{' | '(')
   | None ->
       operand_token ()
@@ -631,198 +907,211 @@ and operand () =
       expected_expression_view (Lexer.view ())
 
 and unop op start =
-  let e = unary_operand () in
-  mk_expr (Unop (op, e)) { start; stop = e.erange.stop }
+  let inner = unary_operand () in
+  mk_expr (Unop (op, inner)) { start; stop = inner.erange.stop }
 
-and operand_word w s e ind =
-  match w with
+and operand_word word start stop indent =
+  match word with
   | "not" ->
-      unop Not s
+      unop Not start
   | "nil" ->
-      mk_expr Nil { start = s; stop = e }
+      mk_expr Nil { start; stop }
   | "true" ->
-      mk_expr True { start = s; stop = e }
+      mk_expr True { start; stop }
   | "false" ->
-      mk_expr False { start = s; stop = e }
+      mk_expr False { start; stop }
   | "function" ->
-      let op =
-        { kind = "function"; at = { start = s; stop = e }; indent = ind }
-      in
-      let f, stop = funcbody op in
-      mk_expr (Function f) { start = s; stop }
-  | _ when Lexer.is_reserved w ->
-      expected_expression_word w s e
+      let opener = { kind = "function"; at = { start; stop }; indent } in
+      let func, stop = funcbody opener in
+      mk_expr (Function func) { start; stop }
+  | _ when Lexer.is_reserved word ->
+      expected_expression_word word start stop
   | _ ->
-      suffixes (mk_expr (Name w) { start = s; stop = e })
+      suffixes (mk_expr (Name word) { start; stop })
 
 (* A token that is not a word: the scanner reads it, then its trivia when it
    can start an operand. *)
 and operand_token () =
-  let s = pos () in
-  let b = !Lexer.breaks in
+  let start = pos () in
+  let breaks = !Lexer.breaks in
   match Lexer.lex_token () with
   | Lexer.Sym Lexer.Minus ->
       Lexer.trivia ();
-      unop Neg s
+      unop Neg start
   | Lexer.Sym Lexer.Hash ->
       Lexer.trivia ();
-      unop Len s
+      unop Len start
   | Lexer.Sym Lexer.Tilde ->
       Lexer.trivia ();
-      unop Bnot s
-  | Lexer.Number (v, text) ->
+      unop Bnot start
+  | Lexer.Number (value, text) ->
       let stop = Lexer.finish () in
-      mk_expr (Number (v, text)) { start = s; stop }
+      mk_expr (Number (value, text)) { start; stop }
   | Lexer.String str ->
-      let stop = Lexer.after_token s (!Lexer.breaks > b) in
-      mk_expr (String str) { start = s; stop }
+      let stop = Lexer.after_token start (!Lexer.breaks > breaks) in
+      mk_expr (String str) { start; stop }
   | Lexer.Sym Lexer.Dots ->
       let stop = Lexer.finish () in
-      mk_expr Vararg { start = s; stop }
+      mk_expr Vararg { start; stop }
   | Lexer.Sym Lexer.Lbrace ->
       Lexer.trivia ();
-      table_after_brace s
+      table_after_brace start
   | Lexer.Sym Lexer.Lparen ->
       Lexer.trivia ();
-      suffixes (paren s)
+      suffixes (paren start)
   | Lexer.Eof ->
       expected_expression_view (Lexer.view ())
   | tok ->
       (* Read already, as ['..']: [expected] reports it with [fail_at]. *)
-      let v =
-        { Lexer.tok; start = s; stop = pos (); nl = false; inside = false }
+      let view =
+        { Lexer.tok; start; stop = pos (); nl = false; inside = false }
       in
-      expected_expression_view v
+      expected_expression_view view
 
-and paren s =
-  let r1 = { start = s; stop = s + 1 } in
-  let e = expr () in
-  let r2 = close_sym ~opener:r1 ~what:"parenthesized expression" ')' in
-  mk_expr (Paren e) (span r1 r2)
+and paren start =
+  let open_at = { start; stop = start + 1 } in
+  let inner = expr () in
+  let close_at =
+    close_sym ~opener:open_at ~what:"parenthesized expression" ')'
+  in
+  mk_expr (Paren inner) (span open_at close_at)
 
 and primary () =
   match peek () with
-  | Some c when Lexer.is_alpha c ->
-      let s = pos () in
-      let w = Lexer.word () in
-      let e = s + String.length w in
-      if Lexer.is_reserved w then
-        expected_expression_word w s e
+  | Some char when Lexer.is_alpha char ->
+      let start = pos () in
+      let word = Lexer.word () in
+      let stop = start + String.length word in
+      if Lexer.is_reserved word then
+        expected_expression_word word start stop
       else
-        mk_expr (Name w) { start = s; stop = e }
+        mk_expr (Name word) { start; stop }
   | Some '(' ->
-      let s = pos () in
+      let start = pos () in
       Lexer.sym1 ();
-      paren s
+      paren start
   | _ ->
       expected_expression_view (Lexer.view ())
 
 and suffixed () = suffixes (primary ())
 
-and suffixes e =
+and suffixes prefix =
   match peek () with
-  | Some '.' ->
-      if Lexer.dot () then
-        let n, r = field_name ~what:"a field name after '.'" () in
-        suffixes (mk_expr (Index (e, mk_expr (String n) r)) (span e.erange r))
-      else
-        e
-  | Some '[' ->
-      let s = pos () in
-      if Lexer.lbracket () then
-        let k = expr () in
-        let r =
-          close_sym ~opener:{ start = s; stop = s + 1 } ~what:"index" ']'
-        in
-        suffixes (mk_expr (Index (e, k)) (span e.erange r))
-      else
-        string_suffix e
-  | Some ':' ->
-      if Lexer.colon () then
-        let m = need_name ~what:"a method name after ':'" () in
-        let args, stop = method_args () in
-        suffixes
-          (mk_expr (Method_call (e, m, args)) { start = e.erange.start; stop })
-      else
-        e
-  | Some ('"' | '\'') ->
-      string_suffix e
-  | Some '(' ->
-      let args, stop = paren_args () in
-      suffixes (mk_expr (Call (e, args)) { start = e.erange.start; stop })
-  | Some '{' ->
-      let t = table () in
+  | Some '.' when Lexer.dot () ->
+      let name, range = field_name ~what:"a field name after '.'" () in
       suffixes
         (mk_expr
-           (Call (e, [ t ]))
-           { start = e.erange.start; stop = t.erange.stop }
+           (Index (prefix, mk_expr (String name) range))
+           (span prefix.erange range)
+        )
+  | Some '.' ->
+      prefix
+  | Some '[' ->
+      let start = pos () in
+      if Lexer.lbracket () then
+        let key = expr () in
+        let close_at =
+          close_sym ~opener:{ start; stop = start + 1 } ~what:"index" ']'
+        in
+        suffixes (mk_expr (Index (prefix, key)) (span prefix.erange close_at))
+      else
+        string_suffix prefix
+  | Some ':' when Lexer.colon () ->
+      let meth = need_name ~what:"a method name after ':'" () in
+      let args, stop = method_args () in
+      suffixes
+        (mk_expr
+           (Method_call (prefix, meth, args))
+           { start = prefix.erange.start; stop }
+        )
+  | Some ':' ->
+      prefix
+  | Some ('"' | '\'') ->
+      string_suffix prefix
+  | Some '(' ->
+      let args, stop = paren_args () in
+      suffixes
+        (mk_expr (Call (prefix, args)) { start = prefix.erange.start; stop })
+  | Some '{' ->
+      let arg = table () in
+      suffixes
+        (mk_expr
+           (Call (prefix, [ arg ]))
+           { start = prefix.erange.start; stop = arg.erange.stop }
         )
   | _ ->
-      e
+      prefix
 
 (* A string argument is read on the side: an invalid one is not an argument,
    and the call ends before it. *)
-and string_suffix e =
-  let v = Lexer.view () in
-  match v.tok with
-  | Lexer.String s ->
-      Lexer.skip_view v;
-      let arg = mk_expr (String s) { start = v.start; stop = v.stop } in
+and string_suffix prefix =
+  let view = Lexer.view () in
+  match view.tok with
+  | Lexer.String text ->
+      Lexer.skip_view view;
+      let arg =
+        mk_expr (String text) { start = view.start; stop = view.stop }
+      in
       suffixes
-        (mk_expr (Call (e, [ arg ])) { start = e.erange.start; stop = v.stop })
+        (mk_expr
+           (Call (prefix, [ arg ]))
+           { start = prefix.erange.start; stop = view.stop }
+        )
   | _ ->
-      e
+      prefix
 
 and method_args () =
-  let fail v =
-    expected ~help:"a method call needs arguments, as in obj:name()" v
+  let fail view =
+    expected ~help:"a method call needs arguments, as in obj:name()" view
       "arguments after the method name"
   in
   match peek () with
   | Some '(' ->
       paren_args ()
   | Some '{' ->
-      let t = table () in
-      ([ t ], t.erange.stop)
+      let arg = table () in
+      ([ arg ], arg.erange.stop)
   | Some ('"' | '\'' | '[') -> (
-      let v = Lexer.view () in
-      match v.tok with
-      | Lexer.String s ->
-          Lexer.skip_view v;
-          ([ mk_expr (String s) { start = v.start; stop = v.stop } ], v.stop)
+      let view = Lexer.view () in
+      match view.tok with
+      | Lexer.String text ->
+          Lexer.skip_view view;
+          ( [ mk_expr (String text) { start = view.start; stop = view.stop } ],
+            view.stop
+          )
       | _ ->
-          fail v
+          fail view
     )
   | _ ->
       fail (Lexer.view ())
 
 and paren_args () =
-  let s = pos () in
+  let start = pos () in
   Lexer.sym1 ();
-  let opener = { start = s; stop = s + 1 } in
+  let opener = { start; stop = start + 1 } in
   match peek () with
   | Some ')' ->
-      let p = pos () in
+      let close_start = pos () in
       Lexer.sym1 ();
-      ([], p + 1)
+      ([], close_start + 1)
   | _ ->
       let rec loop acc =
-        let e = list_elem ~stops:comma expr bad_expr in
-        let c = sep_or_close ~opener ~what:"argument list" ',' ',' ')' in
-        if c < 0 then
-          loop (e :: acc)
+        let arg = list_elem ~stops:comma expr bad_expr in
+        let close = sep_or_close ~opener ~what:"argument list" ',' ',' ')' in
+        if close < 0 then
+          loop (arg :: acc)
         else
-          (List.rev (e :: acc), c)
+          (List.rev (arg :: acc), close)
       in
       loop []
 
 and table () =
-  let s = pos () in
+  let start = pos () in
   Lexer.sym1 ();
-  table_after_brace s
+  table_after_brace start
 
-and table_after_brace s =
-  let r1 = { start = s; stop = s + 1 } in
+and table_after_brace start =
+  let opener = { start; stop = start + 1 } in
   let stops = function
     | Lexer.Sym (Lexer.Comma | Lexer.Semi) ->
         true
@@ -832,101 +1121,111 @@ and table_after_brace s =
   let rec loop acc =
     match peek () with
     | Some '}' ->
-        let p = pos () in
+        let close_start = pos () in
         Lexer.sym1 ();
-        (List.rev acc, p + 1)
+        (List.rev acc, close_start + 1)
     | _ ->
-        let f = list_elem ~stops field (fun _ -> Bad_field) in
-        let c = sep_or_close ~opener:r1 ~what:"table" ',' ';' '}' in
-        if c < 0 then
-          loop (f :: acc)
+        let entry = list_elem ~stops field (fun _ -> Bad_field) in
+        let close = sep_or_close ~opener ~what:"table" ',' ';' '}' in
+        if close < 0 then
+          loop (entry :: acc)
         else
-          (List.rev (f :: acc), c)
+          (List.rev (entry :: acc), close)
   in
   let fields, stop = loop [] in
-  mk_expr (Table fields) { start = s; stop }
+  mk_expr (Table fields) { start; stop }
 
 and field () =
   match peek () with
   | Some '[' ->
-      let s = pos () in
+      let start = pos () in
       if Lexer.lbracket () then begin
-        let k = expr () in
-        let _ = close_sym ~opener:{ start = s; stop = s + 1 } ~what:"key" ']' in
+        let key = expr () in
+        let _ = close_sym ~opener:{ start; stop = start + 1 } ~what:"key" ']' in
         expect_assign ();
-        Keyed (k, expr ())
+        Keyed (key, expr ())
       end else
         Positional (expr ())
-  | Some c when Lexer.is_alpha c ->
-      let s = pos () in
-      let ind = Lexer.indent_at s in
-      let w = Lexer.word () in
-      let e = s + String.length w in
-      if (not (Lexer.is_reserved w)) && next_is '=' && Lexer.assign () then
-        Named (w, expr ())
+  | Some char when Lexer.is_alpha char ->
+      let start = pos () in
+      let indent = Lexer.indent_at start in
+      let word = Lexer.word () in
+      let stop = start + String.length word in
+      if (not (Lexer.is_reserved word)) && next_is '=' && Lexer.assign () then
+        Named (word, expr ())
       else
-        Positional (expr_from_word w s e ind)
+        Positional (expr_from_word word start stop indent)
   | _ ->
       Positional (expr ())
 
 and funcbody opener =
   let params, vararg = param_list () in
-  let body, t = block End_only (Some opener) in
-  let stop = close_end opener t in
+  let body, ending = block End_only (Some opener) in
+  let stop = close_end opener ending in
   ({ params; vararg; body }, stop)
 
 and param_list () =
   if not (next_is '(') then expected (Lexer.view ()) "\"(\"";
-  let s = pos () in
+  let start = pos () in
   Lexer.sym1 ();
-  let opener = { start = s; stop = s + 1 } in
+  let opener = { start; stop = start + 1 } in
+  let rec params acc =
+    match peek () with
+    | Some '.' -> (
+        let view = Lexer.view () in
+        match view.tok with
+        | Lexer.Sym Lexer.Dots ->
+            Lexer.skip_view view;
+            ignore (close_sym ~opener ~what:"parameter list" ')');
+            (List.rev acc, true)
+        | _ ->
+            param acc
+      )
+    | _ ->
+        param acc
+  and param acc =
+    let entry =
+      list_elem ~skip_word:true ~stops:comma
+        (fun () -> Param (need_name ~what:"a parameter name" ()))
+        (fun _ -> Bad_param)
+    in
+    let close = sep_or_close ~opener ~what:"parameter list" ',' ',' ')' in
+    if close < 0 then
+      params (entry :: acc)
+    else
+      (List.rev (entry :: acc), false)
+  in
   match peek () with
   | Some ')' ->
       Lexer.sym1 ();
       ([], false)
   | _ ->
-      let param acc loop =
-        let p =
-          list_elem ~skip_word:true ~stops:comma
-            (fun () -> Param (need_name ~what:"a parameter name" ()))
-            (fun _ -> Bad_param)
-        in
-        let c = sep_or_close ~opener ~what:"parameter list" ',' ',' ')' in
-        if c < 0 then
-          loop (p :: acc)
-        else
-          (List.rev (p :: acc), false)
-      in
-      let rec loop acc =
-        match peek () with
-        | Some '.' -> (
-            let v = Lexer.view () in
-            match v.tok with
-            | Lexer.Sym Lexer.Dots ->
-                Lexer.skip_view v;
-                ignore (close_sym ~opener ~what:"parameter list" ')');
-                (List.rev acc, true)
-            | _ ->
-                param acc loop
-          )
-        | _ ->
-            param acc loop
-      in
-      loop []
+      params []
 
 and explist () =
   let rec loop acc =
-    let e = list_elem ~line_stop:true ~stops:comma expr bad_expr in
+    let value = list_elem ~line_stop:true ~stops:comma expr bad_expr in
     if next_is ',' then begin
       Lexer.sym1 ();
-      loop (e :: acc)
+      loop (value :: acc)
     end else
-      List.rev (e :: acc)
+      List.rev (value :: acc)
   in
   loop []
 
-and ending_of closer w =
-  match (closer, w) with
+and comma_exprs () =
+  let rec loop acc =
+    let value = expr () in
+    if next_is ',' then begin
+      Lexer.sym1 ();
+      loop (value :: acc)
+    end else
+      List.rev (value :: acc)
+  in
+  loop []
+
+and ending_of closer word =
+  match (closer, word) with
   | Chunk, _ ->
       None
   | (End_only | If_branch | Until), "end" ->
@@ -945,87 +1244,89 @@ and ending_of closer w =
 and block ?lead closer opener : block * ending =
   Parseff.rec_ (fun () ->
       let first =
-        match lead with Some (kw, op) -> expect_lead kw op | None -> None
+        match lead with
+        | Some (kw, lead_opener) ->
+            expect_lead kw lead_opener
+        | None ->
+            None
       in
       block_loop closer opener [] None first
   )
 
 and block_loop closer opener acc returned first =
   match first with
-  | Some (w, s, e, ind) ->
-      block_word closer opener acc returned w s e ind
-  | None -> (
-      match peek () with
-      | None ->
-          let p = pos () in
-          ( List.rev acc,
-            {
-              term = T_eof;
-              term_at = { start = p; stop = p };
-              term_indent = Lexer.indent_at p;
-            }
-          )
-      | Some ';' ->
-          Lexer.sym1 ();
-          block_loop closer opener acc returned None
-      | Some c when Lexer.is_alpha c ->
-          let s = pos () in
-          let ind = Lexer.indent_at s in
-          let w = Lexer.word () in
-          block_word closer opener acc returned w s (s + String.length w) ind
-      | Some _ ->
-          after_return_view returned;
-          let st = statement_sym () in
-          next_statement closer opener acc st
-    )
-
-and block_word closer opener acc returned w s e ind =
-  match ending_of closer w with
-  | Some term ->
-      ( List.rev acc,
-        { term; term_at = { start = s; stop = e }; term_indent = ind }
-      )
+  | Some (word, start, stop, indent) ->
+      block_word closer opener acc returned word start stop indent
   | None ->
-      after_return_word returned w s e;
-      let st = statement_word opener w s e ind in
-      next_statement closer opener acc st
+      block_next closer opener acc returned
 
-and next_statement closer opener acc st =
+and block_next closer opener acc returned =
+  match peek () with
+  | None ->
+      let at = pos () in
+      ( List.rev acc,
+        {
+          term = T_eof;
+          term_at = { start = at; stop = at };
+          term_indent = Lexer.indent_at at;
+        }
+      )
+  | Some ';' ->
+      Lexer.sym1 ();
+      block_next closer opener acc returned
+  | Some char when Lexer.is_alpha char ->
+      let start = pos () in
+      let indent = Lexer.indent_at start in
+      let word = Lexer.word () in
+      block_word closer opener acc returned word start
+        (start + String.length word)
+        indent
+  | Some _ ->
+      after_return_view returned;
+      let stat = statement_sym () in
+      next_statement closer opener acc stat
+
+and block_word closer opener acc returned word start stop indent =
+  match ending_of closer word with
+  | Some term ->
+      (List.rev acc, { term; term_at = { start; stop }; term_indent = indent })
+  | None ->
+      after_return_word returned word start stop;
+      let stat = statement_word opener word start stop indent in
+      next_statement closer opener acc stat
+
+and next_statement closer opener acc stat =
   Lexer.cut ();
-  let returned =
-    match st.sdesc with
-    | Return _ ->
-        Some { start = st.srange.start; stop = st.srange.start + 6 }
-    | _ ->
-        None
-  in
-  block_loop closer opener (st :: acc) returned None
+  block_next closer opener (stat :: acc) (returned_by stat)
 
-and after_return_word returned w s e =
+and after_return_word returned word start stop =
   match returned with
-  | Some r when starts_statement (Lexer.keyword w) ->
-      after_return r (Lexer.word_view w ~start:s ~stop:e)
+  | Some return_at when starts_statement (Lexer.keyword word) ->
+      after_return return_at (Lexer.word_view word ~start ~stop)
   | _ ->
       ()
 
 and after_return_view returned =
   match returned with
-  | Some r ->
-      let v = Lexer.view () in
-      if starts_statement v.tok then after_return r v
+  | Some return_at ->
+      let view = Lexer.view () in
+      if starts_statement view.tok then after_return return_at view
   | None ->
       ()
 
-and after_return r v =
-  soft_at ~region:r.start
-    ~notes:[ { Parseff.at = Some r; text = "this \"return\" ends the block" } ]
+and after_return return_at view =
+  soft_at ~region:return_at.start
+    ~notes:
+      [
+        { Parseff.at = Some return_at; text = "this \"return\" ends the block" };
+      ]
     ~help:
       "remove the code after \"return\", or write \"do return end\" to return \
        early"
-    v
+    view
     (Printf.sprintf
        "\"return\" must be the last statement of a block, found %s after it"
-       (found v)
+       (found view)
     )
 
 (* Before the block's first statement, [kw] must come; a missing one is
@@ -1043,106 +1344,89 @@ and expect_lead kw opener =
          )
       )
   in
-  let unexpected v =
-    soft_expected ~region:opener.at.start ?help:(token_hint v) v
+  let unexpected view =
+    soft_expected ~region:opener.at.start ?help:(token_hint view) view
       (Printf.sprintf "\"%s\" after %s" name (what_header opener.kind))
   in
   match peek () with
-  | Some c when Lexer.is_alpha c ->
-      let s = pos () in
-      let ind = Lexer.indent_at s in
+  | Some char when Lexer.is_alpha char ->
+      let start = pos () in
+      let indent = Lexer.indent_at start in
       let nl = Lexer.nl () and prev = Lexer.prev_stop () in
-      let w = Lexer.word () in
-      let e = s + String.length w in
-      if String.equal w name then
+      let word = Lexer.word () in
+      let stop = start + String.length word in
+      if String.equal word name then
         None
       else if nl then begin
-        missing ~from:prev ~upto:e;
-        Some (w, s, e, ind)
-      end else begin
-        let v = Lexer.word_view w ~start:s ~stop:e in
-        unexpected v;
-        if is_terminator v.tok then
-          Some (w, s, e, ind)
+        missing ~from:prev ~upto:stop;
+        Some (word, start, stop, indent)
+      end else
+        let view = Lexer.word_view word ~start ~stop in
+        unexpected view;
+        if is_terminator view.tok then
+          Some (word, start, stop, indent)
         else begin
-          let sc = sync_kw ~first:v ~kw ~err:s () in
-          if is_kw kw sc.cur.tok then Lexer.skip_view sc.cur;
+          skip_to_kw ~first:view ~kw ~err:start ();
           None
         end
-      end
   | None ->
       missing ~from:(Lexer.prev_stop ()) ~upto:(pos ());
       None
   | Some _ ->
-      let v = Lexer.view () in
-      if v.nl then
-        missing ~from:(Lexer.prev_stop ()) ~upto:v.stop
+      let view = Lexer.view () in
+      if view.nl then
+        missing ~from:(Lexer.prev_stop ()) ~upto:view.stop
       else begin
-        unexpected v;
-        let sc = sync_kw ~kw ~err:v.start () in
-        if is_kw kw sc.cur.tok then Lexer.skip_view sc.cur
+        unexpected view;
+        skip_to_kw ~kw ~err:view.start ()
       end;
       None
 
 and bad_stat start =
   { sdesc = Bad_stat; srange = { start; stop = Lexer.prev_stop () } }
 
-and recovered ?first start e =
-  report ~region:start e;
+and recovered ?first start error =
+  report ~region:start error;
   let last = sync_statement ?first () in
   { sdesc = Bad_stat; srange = { start; stop = last } }
 
 (* A statement whose first word is already read. *)
-and statement_word opener w s e ind =
-  match w with
+and statement_word opener word start stop indent =
+  match word with
   | "if" -> (
-      try if_stat s e ind with Truncated -> bad_stat s
+      try if_stat start stop indent with Truncated -> bad_stat start
     )
   | "while" -> (
-      try
-        let op =
-          { kind = "while"; at = { start = s; stop = e }; indent = ind }
-        in
-        let c, lead = condition ~kw:Lexer.Do op in
-        let body, t = block ?lead End_only (Some op) in
-        {
-          sdesc = While (c, body);
-          srange = { start = s; stop = close_end op t };
-        }
-      with Truncated -> bad_stat s
+      try while_stat start stop indent with Truncated -> bad_stat start
     )
   | "do" -> (
-      try
-        let op = { kind = "do"; at = { start = s; stop = e }; indent = ind } in
-        let body, t = block End_only (Some op) in
-        { sdesc = Do body; srange = { start = s; stop = close_end op t } }
-      with Truncated -> bad_stat s
+      try do_stat start stop indent with Truncated -> bad_stat start
     )
   | "for" -> (
-      try for_stat s e ind with Truncated -> bad_stat s
+      try for_stat start stop indent with Truncated -> bad_stat start
     )
   | "repeat" -> (
-      try repeat_stat s e ind with Truncated -> bad_stat s
+      try repeat_stat start stop indent with Truncated -> bad_stat start
     )
   | "function" -> (
-      try function_stat s e ind with Truncated -> bad_stat s
+      try function_stat start stop indent with Truncated -> bad_stat start
     )
   | "local" when local_function_next () -> (
-      try local_function s with Truncated -> bad_stat s
+      try local_function start with Truncated -> bad_stat start
     )
   | _ -> (
-      let a = pos () in
-      match Lexer.attempt (fun () -> simple_word opener w s e) with
-      | Ok st ->
-          st
+      let before = pos () in
+      match Lexer.attempt (fun () -> simple_word opener word start stop) with
+      | Ok stat ->
+          stat
       | Error err ->
           let first =
-            if pos () = a then
-              Some (Lexer.word_view w ~start:s ~stop:e)
+            if pos () = before then
+              Some (Lexer.word_view word ~start ~stop)
             else
               None
           in
-          recovered ?first s err
+          recovered ?first start err
     )
 
 and local_function_next () =
@@ -1152,45 +1436,43 @@ and local_function_next () =
   | _ ->
       false
 
-and simple_word opener w s e =
-  let mk sdesc stop = { sdesc; srange = { start = s; stop } } in
-  match w with
+and simple_word opener word start stop =
+  let mk sdesc stop = { sdesc; srange = { start; stop } } in
+  match word with
   | "return" ->
-      return_stat s e
+      return_stat start stop
   | "break" ->
-      mk Break e
+      mk Break stop
   | "goto" ->
-      let n = need_name ~what:"a label name after \"goto\"" () in
-      mk (Goto n) (Lexer.prev_stop ())
+      let label = need_name ~what:"a label name after \"goto\"" () in
+      mk (Goto label) (Lexer.prev_stop ())
   | "local" ->
-      local_names s
+      local_names start
   | "end" | "else" | "elseif" | "until" ->
-      stray w s e opener
-  | _ when Lexer.is_reserved w ->
+      stray word start stop opener
+  | _ when Lexer.is_reserved word ->
       let help =
-        match w with
+        match word with
         | "nil" | "true" | "false" | "not" ->
-            Some
-              "an expression alone is not a statement; only a call or an \
-               assignment is"
+            Some expression_alone_help
         | "then" ->
-            Some "\"then\" must follow the condition of an \"if\" or \"elseif\""
+            Some then_help
         | _ ->
             None
       in
-      Lexer.error ~from:s ~upto:e ?help
-        (Printf.sprintf "expected a statement, found %s" (Lexer.quoted w))
+      Lexer.error ~from:start ~upto:stop ?help
+        (Printf.sprintf "expected a statement, found %s" (Lexer.quoted word))
   | _ ->
-      expr_stat s (suffixes (mk_expr (Name w) { start = s; stop = e }))
+      expr_stat start (suffixes (mk_expr (Name word) { start; stop }))
 
 (* A statement that starts with a token other than a word. *)
 and statement_sym () =
-  let a = pos () in
+  let before = pos () in
   match Lexer.attempt simple_sym with
-  | Ok st ->
-      st
+  | Ok stat ->
+      stat
   | Error err ->
-      recovered a err
+      recovered before err
 
 and simple_sym () =
   let start = pos () in
@@ -1198,59 +1480,33 @@ and simple_sym () =
   | Some '(' ->
       expr_stat start (suffixed ())
   | _ -> (
-      let v = Lexer.view () in
-      match v.tok with
+      let view = Lexer.view () in
+      match view.tok with
       | Lexer.Sym Lexer.Dcolon ->
-          Lexer.skip_view v;
-          let n = need_name ~what:"a label name after '::'" () in
-          let c = Lexer.view () in
-          ( match c.tok with
-          | Lexer.Sym Lexer.Dcolon ->
-              Lexer.skip_view c
-          | _ ->
-              expected c (Lexer.quote "::")
-          );
-          { sdesc = Label n; srange = { start; stop = c.stop } }
-      | t ->
-          let help =
-            match t with
-            | Lexer.Sym (Lexer.Rbrace | Lexer.Rparen | Lexer.Rbracket) ->
-                Some "this bracket has no matching opening bracket"
-            | Lexer.Number _
-            | Lexer.String _
-            | Lexer.Sym Lexer.Lbrace
-            | Lexer.Kw (Lexer.Nil | Lexer.True | Lexer.False | Lexer.Not) ->
-                Some
-                  "an expression alone is not a statement; only a call or an \
-                   assignment is"
-            | Lexer.Kw Lexer.Then ->
-                Some
-                  "\"then\" must follow the condition of an \"if\" or \
-                   \"elseif\""
-            | _ ->
-                token_hint v
-          in
-          expected ?help v "a statement"
+          label_stat start view
+      | _ ->
+          expected ?help:(statement_help view) view "a statement"
     )
 
-and stray w s e opener =
+and stray word start stop opener =
   let inside =
     match opener with
-    | Some o ->
-        Printf.sprintf " in the body of the \"%s\" at %s" o.kind (loc o.at.start)
+    | Some outer ->
+        Printf.sprintf " in the body of the \"%s\" at %s" outer.kind
+          (loc outer.at.start)
     | None ->
         ""
   in
   let help =
-    match (opener, w) with
-    | Some o, ("else" | "elseif") when o.kind = "if" ->
+    match (opener, word) with
+    | Some outer, ("else" | "elseif") when outer.kind = "if" ->
         Some
           "an \"if\" has at most one \"else\", and every \"elseif\" comes \
            before it"
-    | Some o, _ ->
+    | Some outer, _ ->
         Some
-          (Printf.sprintf "the \"%s\" at %s may be missing its \"end\"" o.kind
-             (loc o.at.start)
+          (Printf.sprintf "the \"%s\" at %s may be missing its \"end\""
+             outer.kind (loc outer.at.start)
           )
     | None, "end" ->
         Some
@@ -1259,307 +1515,243 @@ and stray w s e opener =
     | None, _ ->
         None
   in
-  Lexer.error ~from:s ~upto:e ?help
-    (Printf.sprintf "unexpected \"%s\"%s" w inside)
+  Lexer.error ~from:start ~upto:stop ?help
+    (Printf.sprintf "unexpected \"%s\"%s" word inside)
 
 and condition ~kw opener =
   match header ~region:opener.at.start ~kw expr with
-  | Some c ->
-      (c, Some (kw, opener))
+  | Some cond ->
+      (cond, Some (kw, opener))
   | None ->
-      let p = Lexer.prev_stop () in
-      (bad_expr { start = p; stop = p }, None)
+      let at = Lexer.prev_stop () in
+      (bad_expr { start = at; stop = at }, None)
 
-and if_stat s e ind =
-  let op = { kind = "if"; at = { start = s; stop = e }; indent = ind } in
-  let c, lead = condition ~kw:Lexer.Then op in
-  let b, t = block ?lead If_branch (Some op) in
-  let rec branches acc (t : ending) =
-    match t.term with
+and while_stat start stop indent =
+  let opener = { kind = "while"; at = { start; stop }; indent } in
+  let cond, lead = condition ~kw:Lexer.Do opener in
+  let body, ending = block ?lead End_only (Some opener) in
+  {
+    sdesc = While (cond, body);
+    srange = { start; stop = close_end opener ending };
+  }
+
+and do_stat start stop indent =
+  let opener = { kind = "do"; at = { start; stop }; indent } in
+  let body, ending = block End_only (Some opener) in
+  { sdesc = Do body; srange = { start; stop = close_end opener ending } }
+
+and if_stat start stop indent =
+  let opener = { kind = "if"; at = { start; stop }; indent } in
+  let cond, lead = condition ~kw:Lexer.Then opener in
+  let body, ending = block ?lead If_branch (Some opener) in
+  let rec branches acc (ending : ending) =
+    match ending.term with
     | T_elseif ->
-        let eop = { kind = "elseif"; at = t.term_at; indent = t.term_indent } in
-        let c, lead = condition ~kw:Lexer.Then eop in
-        let b, t = block ?lead If_branch (Some op) in
-        branches ((c, b) :: acc) t
+        let elseif_opener =
+          { kind = "elseif"; at = ending.term_at; indent = ending.term_indent }
+        in
+        let cond, lead = condition ~kw:Lexer.Then elseif_opener in
+        let body, ending = block ?lead If_branch (Some opener) in
+        branches ((cond, body) :: acc) ending
     | T_else ->
-        ( match peek () with
-        | Some 'i'
-          when (not (Lexer.nl ()))
-               && String.equal (fst (Parseff.peek_with Lexer.word_text)) "if" ->
-            let p = pos () in
-            Parseff.Ref.set else_ifs
-              ((t.term_at, { start = p; stop = p + 2 })
-              :: Parseff.Ref.get else_ifs
-              )
-        | _ ->
-            ()
-        );
-        let b, t = block End_only (Some op) in
-        (List.rev acc, Some b, t)
+        note_else_if ending.term_at;
+        let body, ending = block End_only (Some opener) in
+        (List.rev acc, Some body, ending)
     | _ ->
-        (List.rev acc, None, t)
+        (List.rev acc, None, ending)
   in
-  let brs, els, t = branches [ (c, b) ] t in
-  let stop = close_end op t in
-  { sdesc = If (brs, els); srange = { start = s; stop } }
+  let arms, else_body, ending = branches [ (cond, body) ] ending in
+  let stop = close_end opener ending in
+  { sdesc = If (arms, else_body); srange = { start; stop } }
 
-and for_stat s e ind =
-  let op = { kind = "for"; at = { start = s; stop = e }; indent = ind } in
-  let r = op.at in
-  let h = header ~region:s ~kw:Lexer.Do for_header in
-  let lead = match h with Some _ -> Some (Lexer.Do, op) | None -> None in
-  let body, t = block ?lead End_only (Some op) in
-  let stop = close_end op t in
-  let sdesc =
-    match h with
-    | Some (`Num (v, a, b, c)) ->
-        Numeric_for (v, a, b, c, body)
-    | Some (`Gen (vs, es)) ->
-        Generic_for (vs, es, body)
-    | None ->
-        Generic_for ([], [ bad_expr r ], body)
+and for_stat start stop indent =
+  let opener = { kind = "for"; at = { start; stop }; indent } in
+  let parsed = header ~region:start ~kw:Lexer.Do for_header in
+  let lead =
+    match parsed with Some _ -> Some (Lexer.Do, opener) | None -> None
   in
-  { sdesc; srange = { start = s; stop } }
+  let body, ending = block ?lead End_only (Some opener) in
+  let stop = close_end opener ending in
+  let sdesc =
+    match parsed with
+    | Some (`Num (var, first, limit, step)) ->
+        Numeric_for (var, first, limit, step, body)
+    | Some (`Gen (vars, values)) ->
+        Generic_for (vars, values, body)
+    | None ->
+        Generic_for ([], [ bad_expr opener.at ], body)
+  in
+  { sdesc; srange = { start; stop } }
 
 and for_header () =
-  let v = need_name ~what:"a loop variable after \"for\"" () in
-  let bad_after found ~from ~upto =
-    Lexer.error ~from ~upto
-      (Printf.sprintf "expected '=' or \"in\" after the loop variable, found %s"
-         found
-      )
-  in
-  let generic () =
-    let rec names acc =
-      if next_is ',' then begin
-        Lexer.sym1 ();
-        names (need_name ~what:"a loop variable after ','" () :: acc)
-      end else
-        List.rev acc
-    in
-    let vs = names [ v ] in
-    ( match peek () with
-    | Some c when Lexer.is_alpha c ->
-        let s = pos () in
-        let w = Lexer.word () in
-        if not (String.equal w "in") then
-          Lexer.error ~from:s ~upto:(Lexer.prev_stop ())
-            (Printf.sprintf "expected \"in\", found %s" (Lexer.quoted w))
-    | _ ->
-        expected (Lexer.view ()) "\"in\""
-    );
-    let rec exprs acc =
-      let e = expr () in
-      if next_is ',' then begin
-        Lexer.sym1 ();
-        exprs (e :: acc)
-      end else
-        List.rev (e :: acc)
-    in
-    `Gen (vs, exprs [])
-  in
+  let var = need_name ~what:"a loop variable after \"for\"" () in
   match peek () with
   | Some '=' ->
-      Lexer.assign_or (fun s -> bad_after "'=='" ~from:s ~upto:(s + 2));
-      let a = expr () in
-      expect_comma ();
-      let b = expr () in
-      let c =
-        if next_is ',' then begin
-          Lexer.sym1 ();
-          Some (expr ())
-        end else
-          None
-      in
-      `Num (v, a, b, c)
+      numeric_for_header var
   | Some ',' ->
-      generic ()
-  | Some c when Lexer.is_alpha c ->
-      let s = pos () in
-      let w = Lexer.word () in
-      if String.equal w "in" then
-        let rec exprs acc =
-          let e = expr () in
-          if next_is ',' then begin
-            Lexer.sym1 ();
-            exprs (e :: acc)
-          end else
-            List.rev (e :: acc)
-        in
-        `Gen ([ v ], exprs [])
+      generic_for_header var
+  | Some char when Lexer.is_alpha char ->
+      let start = pos () in
+      let word = Lexer.word () in
+      if String.equal word "in" then
+        `Gen ([ var ], comma_exprs ())
       else
-        bad_after (Lexer.quoted w) ~from:s ~upto:(Lexer.prev_stop ())
+        bad_loop_after (Lexer.quoted word) ~from:start ~upto:(Lexer.prev_stop ())
   | _ -> (
-      let c = Lexer.view () in
-      match c.tok with
+      let view = Lexer.view () in
+      match view.tok with
       | Lexer.Eof ->
-          bad_after (found c) ~from:c.start ~upto:c.stop
+          bad_loop_after (found view) ~from:view.start ~upto:view.stop
       | _ ->
-          expected c "'=' or \"in\" after the loop variable"
+          expected view "'=' or \"in\" after the loop variable"
     )
 
-and repeat_stat s e ind =
-  let op = { kind = "repeat"; at = { start = s; stop = e }; indent = ind } in
-  let r = op.at in
-  let body, t = block Until (Some op) in
-  let note = { Parseff.at = Some r; text = "this \"repeat\" is not closed" } in
-  match t.term with
+and numeric_for_header var =
+  Lexer.assign_or (fun op_start ->
+      bad_loop_after "'=='" ~from:op_start ~upto:(op_start + 2)
+  );
+  let first = expr () in
+  expect_comma ();
+  let limit = expr () in
+  let step =
+    if next_is ',' then begin
+      Lexer.sym1 ();
+      Some (expr ())
+    end else
+      None
+  in
+  `Num (var, first, limit, step)
+
+and generic_for_header var =
+  let rec names acc =
+    if next_is ',' then begin
+      Lexer.sym1 ();
+      names (need_name ~what:"a loop variable after ','" () :: acc)
+    end else
+      List.rev acc
+  in
+  let vars = names [ var ] in
+  expect_in ();
+  `Gen (vars, comma_exprs ())
+
+and repeat_stat start stop indent =
+  let opener = { kind = "repeat"; at = { start; stop }; indent } in
+  let repeat_at = opener.at in
+  let body, ending = block Until (Some opener) in
+  let note =
+    { Parseff.at = Some repeat_at; text = "this \"repeat\" is not closed" }
+  in
+  match ending.term with
   | T_until ->
-      let c =
-        list_elem ~line_stop:true ~region:r.start ~at_end:`Report
+      let cond =
+        list_elem ~line_stop:true ~region:repeat_at.start ~at_end:`Report
           ~stops:(fun _ -> false)
           expr bad_expr
       in
-      { sdesc = Repeat (body, c); srange = { start = s; stop = c.erange.stop } }
+      {
+        sdesc = Repeat (body, cond);
+        srange = { start; stop = cond.erange.stop };
+      }
   | T_end ->
       report
-        (Lexer.make_error ~from:t.term_at.start ~upto:t.term_at.stop
+        (Lexer.make_error ~from:ending.term_at.start ~upto:ending.term_at.stop
            ~notes:[ note ]
            ~help:"a \"repeat\" loop ends with \"until\" and a condition"
            (Printf.sprintf
               "expected \"until\" to close the \"repeat\" at %s, found 'end'"
-              (loc r.start)
+              (loc repeat_at.start)
            )
         );
       {
-        sdesc = Repeat (body, bad_expr t.term_at);
-        srange = { start = s; stop = t.term_at.stop };
+        sdesc = Repeat (body, bad_expr ending.term_at);
+        srange = { start; stop = ending.term_at.stop };
       }
   | _ ->
-      let v = Lexer.view () in
-      soft_at ~word:`Until ~region:r.start ~notes:[ note ] v
+      let view = Lexer.view () in
+      soft_at ~word:`Until ~region:repeat_at.start ~notes:[ note ] view
         (Printf.sprintf
            "expected \"until\" to close the \"repeat\" at %s, found %s"
-           (loc r.start) (found v)
+           (loc repeat_at.start) (found view)
         );
-      let p = Lexer.prev_stop () in
+      let at = Lexer.prev_stop () in
       {
-        sdesc = Repeat (body, bad_expr { start = p; stop = p });
-        srange = { start = s; stop = p };
+        sdesc = Repeat (body, bad_expr { start = at; stop = at });
+        srange = { start; stop = at };
       }
 
-and function_stat s e ind =
-  let op = { kind = "function"; at = { start = s; stop = e }; indent = ind } in
-  let a = pos () in
-  match
-    Lexer.attempt (fun () ->
-        if next_is '(' then
-          expected
-            ~help:
-              "an anonymous function is an expression: assign it, as in local \
-               f = function(...) ... end"
-            (Lexer.view ()) "a function name after \"function\"";
-        let n = need_name ~what:"a function name after \"function\"" () in
-        let rec path acc =
-          if next_is '.' && Lexer.dot () then
-            path (need_name ~what:"a name after '.'" () :: acc)
-          else
-            List.rev acc
-        in
-        let names = path [ n ] in
-        let meth =
-          if next_is ':' && Lexer.colon () then
-            Some (need_name ~what:"a method name after ':'" ())
-          else
-            None
-        in
-        let params = param_list () in
-        (names, meth, params)
-    )
-  with
+and function_signature () =
+  if next_is '(' then
+    expected
+      ~help:
+        "an anonymous function is an expression: assign it, as in local f = \
+         function(...) ... end"
+      (Lexer.view ()) "a function name after \"function\"";
+  let first = need_name ~what:"a function name after \"function\"" () in
+  let rec path acc =
+    if next_is '.' && Lexer.dot () then
+      path (need_name ~what:"a name after '.'" () :: acc)
+    else
+      List.rev acc
+  in
+  let names = path [ first ] in
+  let meth =
+    if next_is ':' && Lexer.colon () then
+      Some (need_name ~what:"a method name after ':'" ())
+    else
+      None
+  in
+  let params = param_list () in
+  (names, meth, params)
+
+and function_stat start stop indent =
+  let opener = { kind = "function"; at = { start; stop }; indent } in
+  let before = pos () in
+  match Lexer.attempt function_signature with
   | Error err ->
       let first =
-        if pos () = a then
-          Some (Lexer.word_view "function" ~start:s ~stop:e)
+        if pos () = before then
+          Some (Lexer.word_view "function" ~start ~stop)
         else
           None
       in
-      recovered ?first s err
+      recovered ?first start err
   | Ok (names, meth, (params, vararg)) ->
-      let body, t = block End_only (Some op) in
-      let stop = close_end op t in
+      let body, ending = block End_only (Some opener) in
+      let stop = close_end opener ending in
       {
         sdesc = Function_stat (names, meth, { params; vararg; body });
-        srange = { start = s; stop };
+        srange = { start; stop };
       }
 
+and local_function_signature () =
+  let _ = Lexer.word () in
+  let name_start = pos () in
+  let name = need_name ~what:"a function name after \"local function\"" () in
+  let qualified = reports_qualified_name ~name_start name in
+  let params = param_list () in
+  (name, qualified, params)
+
 and local_function start =
-  let fs = pos () in
-  let op =
+  let function_start = pos () in
+  let opener =
     {
       kind = "function";
-      at = { start = fs; stop = fs + 8 };
-      indent = Lexer.indent_at fs;
+      at = { start = function_start; stop = function_start + 8 };
+      indent = Lexer.indent_at function_start;
     }
   in
-  match
-    Lexer.attempt (fun () ->
-        let _ = Lexer.word () in
-        let name_start = pos () in
-        let n = need_name ~what:"a function name after \"local function\"" () in
-        let qualified =
-          match peek () with
-          | Some ('.' | ':') -> (
-              let v = Lexer.view () in
-              match v.tok with
-              | Lexer.Sym (Lexer.Dot | Lexer.Colon) ->
-                  let text = Buffer.create 32 in
-                  Buffer.add_string text n;
-                  let err = ref None in
-                  let rec parts (v : Lexer.view) =
-                    match v.tok with
-                    | Lexer.Sym ((Lexer.Dot | Lexer.Colon) as sy) -> (
-                        Buffer.add_string text (Lexer.sym_text sy);
-                        Lexer.skip_view v;
-                        let part = need_name ~what:"a name" () in
-                        Buffer.add_string text part;
-                        err :=
-                          Some
-                            (Lexer.make_error ~from:name_start
-                               ~upto:(Lexer.prev_stop ())
-                               ~help:
-                                 "write \"function a.b()\" without \"local\" \
-                                  to set a field, or \"local function b()\" \
-                                  for a local"
-                               (Printf.sprintf
-                                  "a local function cannot have a qualified \
-                                   name '%s'"
-                                  (Buffer.contents text)
-                               )
-                            );
-                        match peek () with
-                        | Some ('.' | ':') ->
-                            parts (Lexer.view ())
-                        | _ ->
-                            ()
-                      )
-                    | _ ->
-                        ()
-                  in
-                  parts v;
-                  Option.iter report !err;
-                  true
-              | _ ->
-                  false
-            )
-          | _ ->
-              false
-        in
-        let params = param_list () in
-        (n, qualified, params)
-    )
-  with
-  | Error e ->
-      recovered start e
-  | Ok (n, qualified, (params, vararg)) ->
-      let body, t = block End_only (Some op) in
-      let stop = close_end op t in
+  match Lexer.attempt local_function_signature with
+  | Error error ->
+      recovered start error
+  | Ok (name, qualified, (params, vararg)) ->
+      let body, ending = block End_only (Some opener) in
+      let stop = close_end opener ending in
       {
         sdesc =
           ( if qualified then
               Bad_stat
             else
-              Local_function (n, { params; vararg; body })
+              Local_function (name, { params; vararg; body })
           );
         srange = { start; stop };
       }
@@ -1573,29 +1765,30 @@ and local_names start =
         false
   in
   let rec names acc =
-    let v =
+    let var =
       list_elem ~line_stop:true ~skip_word:true ~stops (local_name closes)
         (fun _ -> Bad_var
       )
     in
     if next_is ',' then begin
       Lexer.sym1 ();
-      names (v :: acc)
+      names (var :: acc)
     end else
-      List.rev (v :: acc)
+      List.rev (var :: acc)
   in
   let vars = names [] in
   let stop = Lexer.prev_stop () in
   match (peek (), vars) with
-  | Some '(', [ Var (n, None) ]
+  | Some '(', [ Var (name, None) ]
     when (not (Lexer.nl ())) && not (parses_as_statement ()) ->
       soft_at
         ~help:
           (Printf.sprintf
-             "to declare a local function, write \"local function %s(...)\"" n
+             "to declare a local function, write \"local function %s(...)\""
+             name
           )
         (Lexer.view ())
-        (Printf.sprintf "unexpected '(' after \"local %s\"" n);
+        (Printf.sprintf "unexpected '(' after \"local %s\"" name);
       let _, stop =
         funcbody
           {
@@ -1606,11 +1799,11 @@ and local_names start =
       in
       { sdesc = Bad_stat; srange = { start; stop } }
   | Some '=', _ when Lexer.assign () ->
-      let es = explist () in
+      let values = explist () in
       let stop =
-        match List.rev es with e :: _ -> e.erange.stop | [] -> stop
+        match List.rev values with last :: _ -> last.erange.stop | [] -> stop
       in
-      { sdesc = Local (vars, es); srange = { start; stop } }
+      { sdesc = Local (vars, values); srange = { start; stop } }
   | _ ->
       { sdesc = Local (vars, []); srange = { start; stop } }
 
@@ -1632,274 +1825,118 @@ and parses_as_statement () =
           false
   )
 
-and local_name closes () =
-  let n = need_name ~what:"a variable name after \"local\"" () in
-  match peek () with
-  | Some '<' when Lexer.lt () ->
-      let attrib =
-        match peek () with
-        | Some c when Lexer.is_alpha c -> (
-            let s = pos () in
-            let a = Lexer.word () in
-            let e = s + String.length a in
-            match a with
-            | "const" ->
-                Const
-            | "close" ->
-                incr closes;
-                if !closes > 1 then
-                  report
-                    (Lexer.make_error ~from:s ~upto:e
-                       ~help:
-                         "declare each <close> variable in its own \"local\" \
-                          statement"
-                       "multiple to-be-closed variables in one local \
-                        declaration"
-                    );
-                Close
-            | _ when Lexer.is_reserved a ->
-                Lexer.error ~from:s ~upto:e ~help:(reserved_help a)
-                  (Printf.sprintf
-                     "expected an attribute name, found reserved word '%s'" a
-                  )
-            | _ ->
-                Lexer.error ~from:s ~upto:e
-                  ~help:"the attributes are <const> and <close>"
-                  (Printf.sprintf "unknown attribute '%s'" a)
-          )
-        | _ ->
-            ignore (need_name ~what:"an attribute name" ());
-            Const
-      in
-      ( match peek () with
-      | Some '>' ->
-          Lexer.gt_or (fun s c ->
-              Lexer.error ~from:s ~upto:(s + 2)
-                (Printf.sprintf "expected \"%s\", found '>%c'" ">" c)
-          )
-      | _ ->
-          expect_view Lexer.Gt
-      );
-      Var (n, Some attrib)
-  | _ ->
-      Var (n, None)
-
 (* The word after the values, peeked once: it must end the block or start
    the next statement. *)
-and return_stat s e =
+and return_stat start stop =
   let next_word () =
     match peek () with
-    | Some c when Lexer.is_alpha c ->
+    | Some char when Lexer.is_alpha char ->
         Some (Lexer.keyword (fst (Parseff.peek_with Lexer.word_text)))
     | _ ->
         None
   in
   let word = next_word () in
-  let es, word =
+  let values, word =
     match (peek (), word) with
     | (None | Some ';'), _ ->
         ([], word)
-    | _, Some t when is_terminator t ->
+    | _, Some tok when is_terminator tok ->
         ([], word)
     | _ ->
-        let es = explist () in
-        (es, next_word ())
+        let values = explist () in
+        (values, next_word ())
   in
-  let stop = match List.rev es with x :: _ -> x.erange.stop | [] -> e in
+  let stop =
+    match List.rev values with last :: _ -> last.erange.stop | [] -> stop
+  in
   let stop, word =
     if next_is ';' then begin
-      let p = pos () in
+      let semi_start = pos () in
       Lexer.sym1 ();
-      (p + 1, next_word ())
+      (semi_start + 1, next_word ())
     end else
       (stop, word)
   in
-  let fail v =
-    fail_at ~help:"the values of a \"return\" are separated by ','" v
-      (Printf.sprintf "unexpected %s after the return statement" (found v))
+  let fail view =
+    fail_at ~help:"the values of a \"return\" are separated by ','" view
+      (Printf.sprintf "unexpected %s after the return statement" (found view))
   in
   ( match (peek (), word) with
   | None, _ ->
       ()
-  | Some _, Some t ->
-      if not (is_terminator t || starts_statement t) then fail (Lexer.view ())
+  | Some _, Some tok ->
+      if not (is_terminator tok || starts_statement tok) then
+        fail (Lexer.view ())
   | Some _, None ->
-      let v = Lexer.view () in
-      if not (starts_statement v.tok) then fail v
+      let view = Lexer.view () in
+      if not (starts_statement view.tok) then fail view
   );
-  { sdesc = Return es; srange = { start = s; stop } }
+  { sdesc = Return values; srange = { start; stop } }
 
-and expr_stat start e =
-  let assign ts =
-    let es = explist () in
+and expr_stat start head =
+  let assign lhs =
+    let values = explist () in
     let stop =
-      match List.rev es with x :: _ -> x.erange.stop | [] -> e.erange.stop
+      match List.rev values with
+      | last :: _ ->
+          last.erange.stop
+      | [] ->
+          head.erange.stop
     in
-    { sdesc = Assign (ts, es); srange = { start; stop } }
+    { sdesc = Assign (lhs, values); srange = { start; stop } }
   in
   let rec targets acc =
     if next_is ',' then begin
       Lexer.sym1 ();
-      let t = suffixed () in
-      check_target t;
-      targets (t :: acc)
+      let target = suffixed () in
+      check_target target;
+      targets (target :: acc)
     end else
       List.rev acc
   in
-  match peek () with
-  | Some ',' ->
-      check_target e;
-      let ts = targets [ e ] in
+  match (peek (), head.edesc) with
+  | Some ',', _ ->
+      check_target head;
+      let lhs = targets [ head ] in
       expect_assign ();
-      assign ts
-  | Some '=' -> (
-      match e.edesc with
-      | Call _ | Method_call _ ->
-          (* A call cannot be assigned to; before ['=='] it is the whole
-             statement. *)
-          if Lexer.assign () then check_target e;
-          { sdesc = Call_stat e; srange = e.erange }
-      | _ ->
-          Lexer.assign_or (fun s -> not_a_statement ~at:s e);
-          check_target e;
-          assign [ e ]
-    )
-  | _ -> (
-      match e.edesc with
-      | Call _ | Method_call _ ->
-          { sdesc = Call_stat e; srange = e.erange }
-      | _ ->
-          not_a_statement ~at:(pos ()) e
-    )
-
-and check_target t =
-  match t.edesc with
-  | Name _ | Index _ ->
-      ()
-  | Call _ | Method_call _ ->
-      Lexer.error ~from:t.erange.start ~upto:t.erange.stop
-        "cannot assign to a function call"
-  | Paren _ ->
-      Lexer.error ~from:t.erange.start ~upto:t.erange.stop
-        ~help:"remove the parentheses around the target"
-        "cannot assign to a parenthesized expression"
+      assign lhs
+  | Some '=', (Call _ | Method_call _) ->
+      (* A call cannot be assigned to; before ['=='] it is the whole
+         statement. *)
+      if Lexer.assign () then check_target head;
+      { sdesc = Call_stat head; srange = head.erange }
+  | Some '=', _ ->
+      Lexer.assign_or (fun op_start -> not_a_statement ~at:op_start head);
+      check_target head;
+      assign [ head ]
+  | _, (Call _ | Method_call _) ->
+      { sdesc = Call_stat head; srange = head.erange }
   | _ ->
-      Lexer.error ~from:t.erange.start ~upto:t.erange.stop
-        "cannot assign to this expression"
-
-(* [at] is the start of the token after [e]. *)
-and not_a_statement : 'a. at:int -> expr -> 'a =
- fun ~at e ->
-  let target = match e.edesc with Name n -> n | _ -> "x" in
-  let generic ?help msg =
-    Lexer.error ~from:e.erange.start ~upto:e.erange.stop ?help msg
-  in
-  let compound =
-    if pos () = at then
-      let v = Lexer.view () in
-      match v.tok with
-      | Lexer.Sym
-          ( ( Lexer.Plus
-            | Lexer.Minus
-            | Lexer.Star
-            | Lexer.Slash
-            | Lexer.Dslash
-            | Lexer.Percent
-            | Lexer.Caret
-            | Lexer.Concat
-            | Lexer.Pipe
-            | Lexer.Amp
-            | Lexer.Shl
-            | Lexer.Shr ) as s
-          ) ->
-          Some (s, v)
-      | _ ->
-          None
-    else
-      None
-  in
-  match compound with
-  | Some (s, v) -> (
-      let op_start = v.start in
-      Parseff.advance_to v.stop;
-      let adjacent () =
-        let n = Lexer.view () in
-        (n.tok, n.stop)
-      in
-      match peek () with
-      | Some '=' ->
-          let _, stop = adjacent () in
-          Lexer.error ~from:op_start ~upto:stop
-            ~help:
-              (Printf.sprintf "write %s = %s %s ..." target target
-                 (Lexer.sym_text s)
-              )
-            (Printf.sprintf "Lua has no '%s=' operator" (Lexer.sym_text s))
-      | Some '+' when s == Lexer.Plus ->
-          let _, stop = adjacent () in
-          Lexer.error ~from:op_start ~upto:stop
-            ~help:(Printf.sprintf "write %s = %s + 1" target target)
-            "Lua has no '++' operator"
-      | _ ->
-          generic
-            ~help:
-              "only a function call or an assignment can stand alone as a \
-               statement"
-            "this expression is not a statement"
-    )
-  | None ->
-      if Lexer.comment_in_gap ~at ~from:e.erange.stop then
-        generic
-          ~help:
-            (Printf.sprintf
-               "'--' starts a comment in Lua; to decrement, write %s = %s - 1"
-               target target
-            )
-          "this expression is not a statement"
-      else if match e.edesc with Name "continue" -> true | _ -> false then
-        generic
-          ~help:
-            "Lua has no \"continue\"; write \"goto continue\" and put the \
-             label \"::continue::\" at the end of the loop body"
-          "\"continue\" is not a Lua statement"
-      else
-        generic
-          ~help:
-            "only a function call or an assignment can stand alone as a \
-             statement"
-          "this expression is not a statement"
+      not_a_statement ~at:(pos ()) head
 
 let one returned =
   Parseff.Ref.set unclosed_hints [];
   Parseff.Ref.set else_ifs [];
-  let set_returned s =
-    returned :=
-      match s.sdesc with
-      | Return _ ->
-          Some { start = s.srange.start; stop = s.srange.start + 6 }
-      | _ ->
-          None
-  in
   match peek () with
   | None ->
       None
   | Some ';' ->
       Lexer.sym1 ();
       None
-  | Some c when Lexer.is_alpha c ->
-      let s = pos () in
-      let ind = Lexer.indent_at s in
-      let w = Lexer.word () in
-      let e = s + String.length w in
-      after_return_word !returned w s e;
-      let st = statement_word None w s e ind in
-      set_returned st;
-      Some st
+  | Some char when Lexer.is_alpha char ->
+      let start = pos () in
+      let indent = Lexer.indent_at start in
+      let word = Lexer.word () in
+      let stop = start + String.length word in
+      after_return_word !returned word start stop;
+      let stat = statement_word None word start stop indent in
+      returned := returned_by stat;
+      Some stat
   | Some _ ->
       after_return_view !returned;
-      let st = statement_sym () in
-      set_returned st;
-      Some st
+      let stat = statement_sym () in
+      returned := returned_by stat;
+      Some stat
 
 (* The parser of each statement of a new chunk, for [Source.parse_each]. The
    first call also reads the start of the chunk. *)
@@ -1914,24 +1951,24 @@ let chunk () =
     Lexer.trim_lines_at (pos ());
     one returned
 
-let error_in source (r : range) fail =
+let error_in source (range : range) fail =
   match
     Parseff.parse ~consume:`Partial source (fun () ->
-        Parseff.advance_to r.start;
+        Parseff.advance_to range.start;
         (fail () : unit)
     )
   with
-  | Error e ->
-      e
+  | Error error ->
+      error
   | Ok () ->
       assert false
 
-let error_at source (r : range) ?notes ?help msg =
-  error_in source r (fun () ->
-      Lexer.error ~from:r.start ~upto:r.stop ?notes ?help msg
+let error_at source (range : range) ?notes ?help msg =
+  error_in source range (fun () ->
+      Lexer.error ~from:range.start ~upto:range.stop ?notes ?help msg
   )
 
-let expected_at source (r : range) ?notes ?help label =
-  error_in source r (fun () ->
-      Parseff.expected_token ?notes ?help ~upto:r.stop label
+let expected_at source (range : range) ?notes ?help label =
+  error_in source range (fun () ->
+      Parseff.expected_token ?notes ?help ~upto:range.stop label
   )
