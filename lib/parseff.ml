@@ -8584,36 +8584,47 @@ let parse_source_each ?(max_depth = 128)
       Option.iter diagnostics_clear diagnostics;
       Seq.Nil
     end else
-      with_source "Source.parse_each" src @@ fun () ->
-      forced := i + 1;
-      let st = state () in
-      st.far <- far_none;
-      let start = st.pos in
-      held := false;
-      raised := true;
-      let r =
+      with_source "Source.parse_each" src next
+  and next () =
+    incr forced;
+    let st = state () in
+    st.far <- far_none;
+    let start = st.pos in
+    held := false;
+    raised := true;
+    if start < st.input_len then
+      deliver st start
+        (run_source ~copy:false st src ~consume:`Partial ~diagnostics parser)
+    else
+      match
         run_source ~copy:false st src ~consume:`Partial ~diagnostics element
-      in
-      stamp := src.stamp;
-      raised := false;
-      match r with
+      with
       | Ok None ->
+          raised := false;
           finish st;
           Seq.Nil
-      | Ok (Some _) when no_progress st start ~held:!held idle_at ->
-          finish st;
-          Seq.Cons
-            ( Error
-                (error_plain ~last:false st start
-                   (Failed "the parser consumed no input") []
-                ),
-              node (i + 1)
-            )
       | Ok (Some v) ->
-          Seq.Cons (Ok v, node (i + 1))
-      | Error e ->
+          deliver st start (Ok v)
+      | Error _ as e ->
+          deliver st start e
+  and deliver st start result =
+    stamp := src.stamp;
+    raised := false;
+    let result =
+      match result with
+      | Ok _ when no_progress st start ~held:!held idle_at ->
           finish st;
-          Seq.Cons (Error e, node (i + 1))
+          Error
+            (error_plain ~last:false st start
+               (Failed "the parser consumed no input") []
+            )
+      | Ok _ ->
+          result
+      | Error _ ->
+          finish st;
+          result
+    in
+    Seq.Cons (result, node !forced)
   in
   node 0
 
@@ -8656,13 +8667,17 @@ let pause_handler =
   }
 
 let leftover t st c =
-  let buffered = slice st st.pos (st.input_len - st.pos) in
+  let buffered = st.input_len - st.pos in
   let rest = String.length c.pending - c.pending_pos in
   let pending =
     if rest = 0 then
-      buffered
-    else
-      buffered ^ String.sub c.pending c.pending_pos rest
+      slice st st.pos buffered
+    else begin
+      let buf = Bytes.create (buffered + rest) in
+      Bytes.blit st.input (st.pos - st.base) buf 0 buffered;
+      Bytes.blit_string c.pending c.pending_pos buf buffered rest;
+      Bytes.unsafe_to_string buf
+    end
   in
   match t.first with
   | Some chunk ->
@@ -8827,30 +8842,40 @@ let parse_chunks_each ?(max_depth = 128)
     st.far <- far_none;
     let start = st.pos in
     held := false;
-    match run st ~consume:`Partial ~diagnostics element with
-    | Ok None ->
-        Each_step.Ended
-    | Ok (Some _) when no_progress st start ~held:!held idle_at ->
-        Each_step.Error
-          (error_plain ~last:false st start
-             (Failed "the parser consumed no input") []
-          )
-    | Ok (Some v) -> (
-        in_on_value := true;
-        match on_value v with
-        | `Continue ->
-            in_on_value := false;
-            loop ()
-        | `Stop ->
-            in_on_value := false;
-            Each_step.Stopped (leftover t st c)
-        | exception exn ->
-            let bt = Printexc.get_raw_backtrace () in
-            in_on_value := false;
-            Printexc.raise_with_backtrace exn bt
-      )
-    | Error e ->
-        Each_step.Error e
+    if start < st.input_len then
+      match run st ~consume:`Partial ~diagnostics parser with
+      | Ok v ->
+          deliver start v
+      | Error e ->
+          Each_step.Error e
+    else
+      match run st ~consume:`Partial ~diagnostics element with
+      | Ok None ->
+          Each_step.Ended
+      | Ok (Some v) ->
+          deliver start v
+      | Error e ->
+          Each_step.Error e
+  and deliver start v =
+    if no_progress st start ~held:!held idle_at then
+      Each_step.Error
+        (error_plain ~last:false st start
+           (Failed "the parser consumed no input") []
+        )
+    else begin
+      in_on_value := true;
+      match on_value v with
+      | `Continue ->
+          in_on_value := false;
+          loop ()
+      | `Stop ->
+          in_on_value := false;
+          Each_step.Stopped (leftover t st c)
+      | exception exn ->
+          let bt = Printexc.get_raw_backtrace () in
+          in_on_value := false;
+          Printexc.raise_with_backtrace exn bt
+    end
   in
   t.status <- Fresh loop;
   let outside_on_value () =
