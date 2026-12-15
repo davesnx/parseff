@@ -150,11 +150,38 @@ let literals () =
   Bench_report.write_gc_quick_artifacts ~artifact_name:"bench_literals"
     ~bench_name:"Literal matches" [ section ]
 
+let delimiters () =
+  let cases length =
+    let run name prefix term =
+      let input = String.make length prefix ^ term in
+      parser_cases name input
+        (fun () ->
+          Parseff.skip_until term;
+          Parseff.literal term
+        )
+        (Int64.of_int (8_388_608 / length))
+    in
+    let half = length / 512 in
+    let edge = String.make ((2 * half) - 1) 'a' ^ "b" in
+    let middle = String.make half 'a' ^ "b" ^ String.make (half - 1) 'a' in
+    run "newline" 'a' "\n" @ run "CRLF" 'a' "\r\n" @ run "rare" 'x' edge
+    @ run "overlap" 'a' edge @ run "middle" 'a' middle
+  in
+  let title = "Delimiter search" in
+  let section =
+    Bench_report.print_gc_quick ~title
+      (List.concat_map cases [ 8192; 16384; 32768 ])
+  in
+  Bench_report.write_gc_quick_artifacts ~artifact_name:"bench_delimiters"
+    ~bench_name:title [ section ]
+
 let () =
   match Sys.getenv_opt "PARSEFF_STREAM_CASE" with
   | None ->
       retention ()
   | Some "literal" ->
       literals ()
+  | Some "delimiter" ->
+      delimiters ()
   | Some name ->
       invalid_arg ("Unknown PARSEFF_STREAM_CASE: " ^ name)

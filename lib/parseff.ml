@@ -1223,23 +1223,25 @@ let create_line_index () =
     deferred_bytes = 0;
   }
 
-let find_newline s from limit =
+let[@inline always] zero_bytes x =
+  Int64.logand
+    (Int64.logand (Int64.sub x 0x0101010101010101L) (Int64.lognot x))
+    0x8080808080808080L
+
+let[@inline always] find_byte s from limit byte word =
   let i = ref from in
   while
     !i + 8 <= limit
-    &&
-    let x = Int64.logxor (Bytes.get_int64_ne s !i) 0x0A0A0A0A0A0A0A0AL in
-    Int64.logand
-      (Int64.logand (Int64.sub x 0x0101010101010101L) (Int64.lognot x))
-      0x8080808080808080L
-    = 0L
+    && zero_bytes (Int64.logxor (Bytes.get_int64_ne s !i) word) = 0L
   do
     i := !i + 8
   done;
-  while !i < limit && Bytes.unsafe_get s !i <> '\n' do
+  while !i < limit && Bytes.unsafe_get s !i <> byte do
     incr i
   done;
   !i
+
+let find_newline s from limit = find_byte s from limit '\n' 0x0A0A0A0A0A0A0A0AL
 
 let extend_line_index idx ?(base_offset = 0) input up_to =
   let len = Bytes.length input in
@@ -2480,11 +2482,6 @@ module Charset = struct
 
   let[@inline always] mem set c = String.unsafe_get set (Char.code c) <> '\000'
 
-  let[@inline always] zero_bytes x =
-    Int64.logand
-      (Int64.logand (Int64.sub x 0x0101010101010101L) (Int64.lognot x))
-      0x8080808080808080L
-
   let[@inline always] first_mark m =
     let low = Int64.shift_right_logical (Int64.logand m (Int64.neg m)) 7 in
     Int64.to_int
@@ -3355,29 +3352,99 @@ let[@inline never] find_terminator st ~name ~keep_from ~at_most ?label t =
     else
       start + at_most + 1
   in
-  let c0 = String.unsafe_get t 0 in
+  (* Two-Way search: the later of the two maximal suffixes gives a critical
+     split. A mismatch in the right half rules out all intermediate starts.
+     Keep the period and verified overlap across refills, not a prefix table. *)
+  let long = m > 16 in
+  let split = ref 0 and period = ref 1 and overlap = ref 0 in
+  if long then begin
+    for order = 0 to 1 do
+      let left = ref 0 and right = ref 1 and k = ref 0 and step = ref 1 in
+      while !right + !k < m do
+        let a = String.unsafe_get t (!left + !k) in
+        let b = String.unsafe_get t (!right + !k) in
+        if a = b then begin
+          incr k;
+          if !k = !step then begin
+            right := !right + !step;
+            k := 0
+          end
+        end else if
+              if order = 0 then
+                a > b
+              else
+                a < b
+            then begin
+          right := !right + !k + 1;
+          k := 0;
+          step := !right - !left
+        end else begin
+          left := !right;
+          incr right;
+          k := 0;
+          step := 1
+        end
+      done;
+      if !left > !split then begin
+        split := !left;
+        period := !step
+      end
+    done;
+    if equal_bytes t 0 t !period 0 !split then
+      overlap := m - !period
+    else
+      period := imax !split (m - !split + 1)
+  end;
+  let pivot = !split in
+  let byte = String.unsafe_get t pivot in
+  let word = Int64.mul (Int64.of_int (Char.code byte)) 0x0101010101010101L in
+  let known = ref 0 in
   let p = ref start in
   let found = ref (-1) in
   let scanning = ref true in
   while !scanning do
     let base = st.base in
     let inp = st.input in
-    let lim = imin (st.input_len - m + 1) stop - base in
+    let limit = imax start (imin (st.input_len - m + 1) stop) in
+    let lim = limit - base in
     let i = ref (!p - base) in
-    while
-      !i < lim
-      && not (Bytes.unsafe_get inp !i = c0 && literal_at_offset inp !i t m)
-    do
-      incr i
+    while !i < lim && !found < 0 do
+      if !known = 0 then
+        i := find_byte inp (!i + pivot) (lim + pivot) byte word - pivot;
+      if !i < lim && not long then
+        begin if m = 1 || literal_at_offset inp !i t m then
+          found := !i + base
+        else
+          incr i
+        end
+      else if !i < lim then begin
+        let j = ref (imax pivot !known) in
+        while
+          !j < m && Bytes.unsafe_get inp (!i + !j) = String.unsafe_get t !j
+        do
+          incr j
+        done;
+        if !j < m then begin
+          i := !i + !j - pivot + 1;
+          known := 0
+        end else if
+              !known >= pivot
+              || equal_bytes (Bytes.unsafe_to_string inp) !i t 0 !known pivot
+            then
+          found := !i + base
+        else begin
+          i := !i + !period;
+          known := !overlap
+        end
+      end
     done;
     p := !i + base;
-    if !i < lim then begin
-      found := !p;
+    (* A shift may skip beyond the last full candidate. Advance the stream
+       only through bytes the bounded search was allowed to inspect. *)
+    if !found >= 0 || limit >= stop || not (refill_at st keep_from limit) then begin
+      p := limit;
       scanning := false
-    end else if !p >= stop then
-      scanning := false
-    else if not (refill_at st keep_from !p) then
-      scanning := false
+    end
   done;
   if !found >= 0 then
     !found

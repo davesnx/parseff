@@ -155,24 +155,30 @@ let test_literal_success () =
     [ "\r\n"; "let"; "HTTP/"; "Content-Length" ]
 
 let test_skip_until_success () =
-  let input =
-    String.concat ""
-      (List.init (warmup_iterations + iterations) (fun _ -> " a * b **/"))
-  in
-  match
-    Parseff.parse ~consume:`Partial input (fun () ->
-        words_per_call (fun () ->
-            Parseff.skip_until "*/";
-            Parseff.literal "*/"
+  List.iter
+    (fun term ->
+      let text = " a * b *" ^ term in
+      let input =
+        String.concat ""
+          (List.init (warmup_iterations + iterations) (fun _ -> text))
+      in
+      match
+        Parseff.parse ~consume:`Partial input (fun () ->
+            words_per_call (fun () ->
+                Parseff.skip_until term;
+                Parseff.literal term
+            )
         )
+      with
+      | Ok actual ->
+          if actual > 0. then
+            Alcotest.failf
+              "skip_until %S allocated %.6f minor words per call, expected 0"
+              term actual
+      | Error error ->
+          Alcotest.fail (Parseff.render_error error)
     )
-  with
-  | Ok actual ->
-      if actual > 0. then
-        Alcotest.failf
-          "skip_until allocated %.6f minor words per call, expected 0" actual
-  | Error error ->
-      Alcotest.fail (Parseff.render_error error)
+    [ "*/"; String.make 31 'a' ^ "b" ]
 
 let test_scan_success () =
   let check name maximum text parser =
