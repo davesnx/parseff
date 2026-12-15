@@ -1334,47 +1334,60 @@ let last_text_byte s ~floor stop =
   else
     None
 
-let rec count_cut_chars idx s len i stop =
+let[@inline never] cut_width s len i c =
+  let d = Bytes.get_utf_8_uchar s i in
+  if Uchar.utf_decode_is_valid d then
+    Uchar.utf_decode_length d
+  else
+    let need =
+      if c < 0xC2 || c > 0xF4 then
+        1
+      else if c < 0xE0 then
+        2
+      else if c < 0xF0 then
+        3
+      else
+        4
+    in
+    if i + need > len then
+      need
+    else
+      1
+
+let rec count_cut_chars idx s len stop i count =
   if i + 8 <= stop && Int64.logand (bytes_get64u s i) 0x8080808080808080L = 0L
-  then begin
-    idx.cut_chars <- idx.cut_chars + 8;
-    count_cut_chars idx s len (i + 8) stop
-  end else if i >= stop then
+  then
+    count_cut_chars idx s len stop (i + 8) (count + 8)
+  else if i >= stop then begin
+    idx.cut_chars <- count;
     i
-  else begin
+  end else
     let c = Char.code (Bytes.unsafe_get s i) in
     let width =
       if c < 0x80 then
         1
-      else begin
-        let d = Bytes.get_utf_8_uchar s i in
-        if Uchar.utf_decode_is_valid d then
-          Uchar.utf_decode_length d
-        else begin
-          let need =
-            if c < 0xC2 || c > 0xF4 then
-              1
-            else if c < 0xE0 then
-              2
-            else if c < 0xF0 then
-              3
-            else
-              4
-          in
-          if i + need > len then
-            need
-          else
-            1
-        end
-      end
+      else if
+        c >= 0xC2 && c < 0xE0
+        && i + 2 <= stop
+        && Char.code (Bytes.unsafe_get s (i + 1)) land 0xC0 = 0x80
+      then
+        2
+      (* E0 and ED need a tighter second-byte range for overlongs and surrogates. *)
+      else if
+        c > 0xE0 && c < 0xF0 && c <> 0xED
+        && i + 3 <= stop
+        && Bytes.get_uint16_ne s (i + 1) land 0xC0C0 = 0x8080
+      then
+        3
+      else
+        cut_width s len i c
     in
-    if i + width > stop then
-      i
+    if i + width <= stop then
+      count_cut_chars idx s len stop (i + width) (count + 1)
     else begin
-      idx.cut_chars <- idx.cut_chars + 1;
-      count_cut_chars idx s len (i + width) stop
+      idx.cut_chars <- count;
+      i
     end
-  end
 
 let preserve_line_index idx ~input ~base ~input_len up_to =
   if up_to > 0 then begin
@@ -1417,7 +1430,9 @@ let preserve_line_index idx ~input ~base ~input_len up_to =
         let len = input_len - base in
         let stop = imin (up_to - base) len in
         if not known then idx.cut_chars <- 0;
-        let i = count_cut_chars idx input len (from - base) stop in
+        let i =
+          count_cut_chars idx input len stop (from - base) idx.cut_chars
+        in
         idx.cut_line <- line_start;
         idx.cut_at <- i + base;
         if i < stop then
