@@ -5424,17 +5424,60 @@ let integer () =
 let label_number = "number"
 let label_float_range = "number in float range"
 
-let scan_digits st ~keep_from p =
-  let p = ref p in
-  while decimal_value (byte_at st ~keep_from !p) >= 0 do
-    incr p
+let rec scan_digits st ~keep_from p =
+  let input = st.input and base = st.base in
+  let limit = st.input_len - base in
+  let i = ref (p - base) in
+  while
+    !i < limit
+    && (Char.code (Bytes.unsafe_get input !i) - Char.code '0') land 0xff < 10
+  do
+    incr i
   done;
-  !p
+  let p = base + !i in
+  if !i = limit && fill st ~keep_from (p + 1) then
+    scan_digits st ~keep_from p
+  else
+    p
 
-let require_digits st ~keep_from p =
-  if decimal_value (byte_at st ~keep_from p) < 0 then
-    fail_str st p tag_label label_digit;
-  scan_digits st ~keep_from (p + 1)
+(* Both operands of the division must be exact: up to 15 decimal digits
+   fit in binary64. Leave fractions to libc on 32-bit targets where an
+   extended-precision intermediate could introduce double rounding. *)
+let exact_digits =
+  if Sys.int_size >= 54 then
+    15
+  else
+    9
+
+let[@inline never] convert_decimal st start first whole stop =
+  let value = ref 0 in
+  for i = first to whole - 1 do
+    value := (!value * 10) + Char.code (char_at st i) - Char.code '0'
+  done;
+  let scale = ref 1 in
+  for i = whole + 1 to stop - 1 do
+    value := (!value * 10) + Char.code (char_at st i) - Char.code '0';
+    scale := !scale * 10
+  done;
+  st.pos <- stop;
+  let f = float_of_int !value in
+  let f =
+    if start = first then
+      f
+    else
+      -.f
+  in
+  if stop = whole then
+    f
+  else
+    f /. float_of_int !scale
+
+let[@inline never] convert_long_number st start stop =
+  let x = float_of_string (slice st start (stop - start)) in
+  if Float.abs x = Float.infinity then
+    fail_str st start tag_label label_float_range;
+  st.pos <- stop;
+  x
 
 let[@inline never] handle_number st =
   let start = st.pos in
@@ -5445,39 +5488,45 @@ let[@inline never] handle_number st =
     else
       start
   in
-  if first = start && decimal_value (byte_at st ~keep_from start) < 0 then
-    fail_str st start tag_label label_number;
-  let p = require_digits st ~keep_from first in
-  let p =
-    if
-      byte_at st ~keep_from p = Char.code '.'
-      && decimal_value (byte_at st ~keep_from (p + 1)) >= 0
-    then
-      scan_digits st ~keep_from (p + 2)
-    else
-      p
-  in
-  let p =
-    if byte_at st ~keep_from p lor 0x20 = Char.code 'e' then
-      let b = byte_at st ~keep_from (p + 1) in
-      let d =
-        if b = Char.code '+' || b = Char.code '-' then
-          p + 2
+  if decimal_value (byte_at st ~keep_from first) < 0 then
+    fail_str st first tag_label
+      ( if start = first then
+          label_number
         else
-          p + 1
-      in
+          label_digit
+      );
+  let whole = scan_digits st ~keep_from (first + 1) in
+  let stop =
+    if
+      byte_at st ~keep_from whole = Char.code '.'
+      && decimal_value (byte_at st ~keep_from (whole + 1)) >= 0
+    then
+      scan_digits st ~keep_from (whole + 2)
+    else
+      whole
+  in
+  if byte_at st ~keep_from stop lor 0x20 = Char.code 'e' then
+    let b = byte_at st ~keep_from (stop + 1) in
+    let d =
+      if b = Char.code '+' || b = Char.code '-' then
+        stop + 2
+      else
+        stop + 1
+    in
+    let stop =
       if decimal_value (byte_at st ~keep_from d) >= 0 then
         scan_digits st ~keep_from (d + 1)
       else
-        p
-    else
-      p
-  in
-  let x = float_of_string (slice st start (p - start)) in
-  if Float.abs x = Float.infinity then
-    fail_str st start tag_label label_float_range;
-  st.pos <- p;
-  x
+        stop
+    in
+    convert_long_number st start stop
+  else if
+    stop - first <= exact_digits + Bool.to_int (stop > whole)
+    && (Sys.word_size = 64 || stop = whole)
+  then
+    convert_decimal st start first whole stop
+  else
+    convert_long_number st start stop
 
 let number () =
   let st = get_state () in
