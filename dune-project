@@ -19,7 +19,7 @@
 
 (package
  (name parseff)
-  (synopsis "Direct-style parser combinator library for OCaml 5 with zero-copy spans")
+  (synopsis "High-performance direct-style parser combinator library for OCaml")
   (description
    "Parseff is a direct-style parser combinator library for OCaml 5 where parsers are plain functions (unit -> 'a), errors carry the failure position, what was expected and a source excerpt, and the runtime handles control flow, backtracking, and streaming input. Designed for performance with zero-copy span APIs and fused operations.")
  (depends

@@ -2,7 +2,15 @@
 
 # Parseff
 
-Parseff is a direct-style parser combinator library for OCaml 5. Parsers are plain functions (`unit -> 'a`); the runtime handles backtracking, streaming input, and error reporting with source excerpts. Designed for performance with zero-copy slice APIs and fused operations.
+Parseff is a direct-style parser combinator library for OCaml 5. A parser is just a function:
+
+```ocaml
+unit -> 'a
+```
+
+No abstract parser type. No explicit state to thread through. No monadic sequencing. No code generation.
+
+The runtime handles backtracking, streaming input, and error reporting with source excerpts. Zero-copy slices and fused operations keep parsing fast and allocations low.
 
 [Documentation](https://davesnx.github.io/parseff/)
 
