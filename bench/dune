@@ -7,6 +7,7 @@
   bench_utf8
   bench_streaming
   bench_partial
+  bench_runners
   bench_http
   bench_slice)
  (libraries
