@@ -5759,32 +5759,16 @@ module Utf8 = struct
     start
 
   let take_while ?(at_least = 0) ?at_most ?label pred =
-    if at_least < 0 then invalid_at_least "Parseff.Utf8.take_while";
-    let st = get_state () in
-    match at_most with
-    | Some _ ->
+    match (at_least, at_most) with
+    | 0, None ->
+        handle_take_while_uchar (get_state ()) pred
+    | _ ->
         let start =
           scan_uchar_at_least ~name:"Parseff.Utf8.take_while" ~keep:true
             at_least at_most label pred
         in
+        let st = get_state () in
         slice st start (st.pos - start)
-    | None ->
-        let s = handle_take_while_uchar st pred in
-        if at_least > 0 then begin
-          let count = ref 0 in
-          let i = ref 0 in
-          let len = String.length s in
-          while !i < len do
-            let d = String.get_utf_8_uchar s !i in
-            i := !i + Uchar.utf_decode_length d;
-            incr count
-          done;
-          if !count < at_least then
-            fail_too_short st at_least label
-          else
-            s
-        end else
-          s
 
   let[@inline] skip_while ?(at_least = 0) ?at_most ?label pred =
     match (at_least, at_most) with
