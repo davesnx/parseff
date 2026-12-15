@@ -2232,9 +2232,17 @@ let[@inline never] literal_refilling st s =
   let reading = ref true in
   while !reading do
     let avail = imin len (st.input_len - pos) in
-    while !i < avail && char_at st (pos + !i) = String.unsafe_get s !i do
-      incr i
-    done;
+    if
+      avail - !i >= 8
+      && equal_words
+           (Bytes.unsafe_to_string st.input)
+           (pos - st.base) s 0 !i (avail - 8)
+    then
+      i := avail
+    else
+      while !i < avail && char_at st (pos + !i) = String.unsafe_get s !i do
+        incr i
+      done;
     if !i < avail || !i = len || not (have st (!i + 1)) then reading := false
   done;
   if !i = len then
@@ -2293,15 +2301,8 @@ let[@inline always] literal_at_offset input off s len =
   else if len <= 8 then
     Int32.equal (bytes_get32 input off) (string_get32 s 0)
     && Int32.equal (bytes_get32 input (off + len - 4)) (string_get32 s (len - 4))
-  else begin
-    let i = ref 0 in
-    while
-      !i < len && Bytes.unsafe_get input (off + !i) = String.unsafe_get s !i
-    do
-      incr i
-    done;
-    !i = len
-  end
+  else
+    equal_words (Bytes.unsafe_to_string input) off s 0 0 (len - 8)
 
 let[@inline] handle_literal st s case_sensitive =
   let len = String.length s in
