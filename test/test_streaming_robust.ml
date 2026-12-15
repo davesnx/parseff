@@ -254,6 +254,64 @@ let test_utf8_columns_after_compaction () =
       ("broken UTF-8", repeat 2048 "é\x80\xE2\x82a名\xF0\x9F\x98x😀\xED\xA0\x80");
     ]
 
+let test_refill_inside_predicate () =
+  let chunks =
+    [ String.make 4096 'A'; String.make 4096 'B'; "CC"; String.make 4096 'D' ]
+  in
+  let source = Parseff.Source.of_seq (List.to_seq chunks) in
+  let scan () =
+    let _ = Parseff.take 4096 in
+    let _ = Parseff.take 4096 in
+    let _ = Parseff.peek_char () in
+    Parseff.take_while (fun c ->
+        let _ = Parseff.peek_char ~ahead:2 () in
+        c = 'C'
+    )
+  in
+  Alcotest.(check (result string reject))
+    "preserve unread bytes" (Ok "CC")
+    (Parseff.Source.parse ~consume:`Partial source scan)
+
+let test_refill_ownership () =
+  let chunks = List.init 16 (fun i -> String.make 4096 (Char.chr (65 + i))) in
+  let input = String.concat "" chunks in
+  let parser () =
+    let first = Parseff.take 4096 in
+    let second = Parseff.Slice.take 4096 in
+    let pieces = ref [] in
+    Parseff.Iter.take
+      (String.length input - 8192)
+      (fun piece -> pieces := Parseff.Slice.to_string piece :: !pieces);
+    first ^ Parseff.Slice.to_string second ^ String.concat "" (List.rev !pieces)
+  in
+  let check name = function
+    | Ok text ->
+        Alcotest.(check string) name input text
+    | Error e ->
+        Alcotest.fail (Parseff.render_error e)
+  in
+  check "pull"
+    (Parseff.Source.parse (Parseff.Source.of_seq (List.to_seq chunks)) parser);
+  check "read" (Parseff.Source.parse (fn_src input 4096) parser);
+  let t =
+    Parseff.Push.parse (fun () ->
+        let s = parser () in
+        Parseff.end_of_input ();
+        s
+    )
+  in
+  List.iter
+    (fun chunk ->
+      match Parseff.Push.feed t chunk with
+      | Await ->
+          ()
+      | Done _ ->
+          Alcotest.fail "expected to wait for EOF"
+    )
+    chunks;
+  check "push" (Result.map fst (Parseff.Push.finish t));
+  Alcotest.(check string) "producer strings" input (String.concat "" chunks)
+
 let a_run () = Parseff.take_while ~at_least:1 (fun c -> c = 'a')
 let is_alpha c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 
@@ -879,6 +937,9 @@ let () =
             test_location_after_compaction;
           test_case "UTF-8 columns after compaction" `Quick
             test_utf8_columns_after_compaction;
+          test_case "refill ownership" `Quick test_refill_ownership;
+          test_case "refill inside a predicate" `Quick
+            test_refill_inside_predicate;
         ]
       );
       ( "window",

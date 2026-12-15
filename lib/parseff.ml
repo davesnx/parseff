@@ -1519,11 +1519,11 @@ let buffer_room kept n =
 
 let[@inline never] relocate st ~floor ~adopt n =
   let cur_len = st.input_len - st.base in
-  let floor = imax 0 (floor - 1) in
-  let drop = imin (imax 0 (floor - st.base)) cur_len in
+  let up_to = imax 0 (floor - 1) in
+  let drop = imin (imax 0 (up_to - st.base)) cur_len in
   let drop =
     if drop > 0 then
-      drop_through st floor - st.base
+      drop_through st up_to - st.base
     else
       drop
   in
@@ -1533,7 +1533,26 @@ let[@inline never] relocate st ~floor ~adopt n =
     st.input <- Bytes.unsafe_of_string adopt;
     true
   end else begin
-    let buf = Bytes.create (kept + n + buffer_room kept n) in
+    let wanted = kept + n + buffer_room kept n in
+    let buf =
+      if wanted <= max_deferred_bytes then
+        Bytes.create wanted
+      else
+        (* Spare capacity excludes borrowed chunks and whole-buffer results.
+           A predicate may refill while scanning unread bytes at old offsets;
+           small buffers may still be referenced by the deferred line index. *)
+        let capacity = Bytes.length st.input in
+        if
+          floor = st.input_len && st.pos = st.input_len
+          && capacity > max_deferred_bytes
+          && cur_len < capacity
+          && kept + n < capacity
+          && capacity <= wanted + 1
+        then
+          st.input
+        else
+          Bytes.create (wanted + 1)
+    in
     if kept > 0 then Bytes.blit st.input drop buf 0 kept;
     st.base <- st.base + drop;
     st.input <- buf;
