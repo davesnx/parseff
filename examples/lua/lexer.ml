@@ -1,11 +1,13 @@
 type Parseff.custom_error += Lua of { msg : string; eof : bool }
 
-let error ?from ?upto ?notes ?help ?(eof = false) msg : 'a =
-  Parseff.error ?from ?upto ?notes ?help (Lua { msg; eof })
+let error ?from ?upto ?notes ?help ?proposals ?(eof = false) msg : 'a =
+  Parseff.error ?from ?upto ?notes ?help ?proposals (Lua { msg; eof })
 
-let make_error ?from ?upto ?notes ?help ?eof msg =
+let make_error ?from ?upto ?notes ?help ?proposals ?eof msg =
   match
-    Parseff.capture (fun () -> (error ?from ?upto ?notes ?help ?eof msg : unit))
+    Parseff.capture (fun () ->
+        (error ?from ?upto ?notes ?help ?proposals ?eof msg : unit)
+    )
   with
   | Error e ->
       e
