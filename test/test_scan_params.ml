@@ -329,6 +329,26 @@ let test_within () =
      )
     )
 
+let test_predicate_calls () =
+  let input = "abcdefghijklmnop" in
+  for n = 0 to String.length input do
+    let prefix = String.sub input 0 n in
+    let seen = String.sub input 0 (min (n + 1) (String.length input)) in
+    List.iter
+      (fun (mode, { run }) ->
+        let calls = Buffer.create 16 in
+        let pred c =
+          Buffer.add_char calls c;
+          Buffer.length calls <= n
+        in
+        let actual = run input (fun () -> Parseff.take_while pred) in
+        let id = Printf.sprintf "%s, stop at %d" mode n in
+        Alcotest.(check (result string reject)) id (Ok prefix) actual;
+        Alcotest.(check string) (id ^ " calls") seen (Buffer.contents calls)
+      )
+      modes
+  done
+
 let () =
   Alcotest.run "Scan_params"
     [
@@ -336,6 +356,8 @@ let () =
         [
           Alcotest.test_case "match take_while" `Quick
             test_bytes_match_take_while;
+          Alcotest.test_case "predicate called once in order" `Quick
+            test_predicate_calls;
         ]
       );
       ( "utf8 scans",
