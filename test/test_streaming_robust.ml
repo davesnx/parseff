@@ -204,6 +204,114 @@ let fn_src data chunk =
       n
   )
 
+let test_utf8_columns_after_compaction () =
+  let parser () =
+    Parseff.skip_while (fun c -> c <> '!');
+    Parseff.char '?'
+  in
+  let error = function
+    | Ok _ ->
+        Alcotest.fail "expected an error"
+    | Error e ->
+        e
+  in
+  let header e = List.hd (String.split_on_char '\n' (Parseff.render_error e)) in
+  let repeat n s = String.concat "" (List.init n (fun _ -> s)) in
+  let prefix = repeat 512 "abcé世" ^ "\r\n\n" in
+  List.iter
+    (fun (name, line) ->
+      let input = prefix ^ line ^ "!" in
+      let expected = header (error (Parseff.parse input parser)) in
+      let location =
+        Printf.sprintf "%d:3:%d"
+          (String.length input - 1)
+          (String.length line + 1)
+      in
+      List.iter
+        (fun chunk ->
+          let label = Printf.sprintf "%s, chunk %d" name chunk in
+          let e =
+            error
+              (Parseff.Source.parse ~backtrack_window:4096 (fn_src input chunk)
+                 parser
+              )
+          in
+          Alcotest.(check (option string))
+            (label ^ ": byte location")
+            (Some location)
+            (Option.map show_loc e.location);
+          Alcotest.(check string)
+            (label ^ ": code-point column")
+            expected (header e)
+        )
+        [ 1; 17; 2047; 2048; 2049; 4096 ]
+    )
+    [
+      ("mixed", repeat 4096 "abcé世");
+      ("non-ASCII", repeat 4096 "é名😀");
+      ("combining", repeat 4096 "e\xCC\x81名😀abc");
+      ("stray continuations", repeat 8 (repeat 512 "abcé世" ^ "\x80"));
+      ("broken UTF-8", repeat 2048 "é\x80\xE2\x82a名\xF0\x9F\x98x😀\xED\xA0\x80");
+    ]
+
+let test_refill_inside_predicate () =
+  let chunks =
+    [ String.make 4096 'A'; String.make 4096 'B'; "CC"; String.make 4096 'D' ]
+  in
+  let source = Parseff.Source.of_seq (List.to_seq chunks) in
+  let scan () =
+    let _ = Parseff.take 4096 in
+    let _ = Parseff.take 4096 in
+    let _ = Parseff.peek_char () in
+    Parseff.take_while (fun c ->
+        let _ = Parseff.peek_char ~ahead:2 () in
+        c = 'C'
+    )
+  in
+  Alcotest.(check (result string reject))
+    "preserve unread bytes" (Ok "CC")
+    (Parseff.Source.parse ~consume:`Partial source scan)
+
+let test_refill_ownership () =
+  let chunks = List.init 16 (fun i -> String.make 4096 (Char.chr (65 + i))) in
+  let input = String.concat "" chunks in
+  let parser () =
+    let first = Parseff.take 4096 in
+    let second = Parseff.Slice.take 4096 in
+    let pieces = ref [] in
+    Parseff.Iter.take
+      (String.length input - 8192)
+      (fun piece -> pieces := Parseff.Slice.to_string piece :: !pieces);
+    first ^ Parseff.Slice.to_string second ^ String.concat "" (List.rev !pieces)
+  in
+  let check name = function
+    | Ok text ->
+        Alcotest.(check string) name input text
+    | Error e ->
+        Alcotest.fail (Parseff.render_error e)
+  in
+  check "pull"
+    (Parseff.Source.parse (Parseff.Source.of_seq (List.to_seq chunks)) parser);
+  check "read" (Parseff.Source.parse (fn_src input 4096) parser);
+  let t =
+    Parseff.Push.parse (fun () ->
+        let s = parser () in
+        Parseff.end_of_input ();
+        s
+    )
+  in
+  List.iter
+    (fun chunk ->
+      match Parseff.Push.feed t chunk with
+      | Await ->
+          ()
+      | Done _ ->
+          Alcotest.fail "expected to wait for EOF"
+    )
+    chunks;
+  check "push" (Result.map fst (Parseff.Push.finish t));
+  Alcotest.(check string) "producer strings" input (String.concat "" chunks)
+
 let a_run () = Parseff.take_while ~at_least:1 (fun c -> c = 'a')
 let is_alpha c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 
@@ -827,6 +935,11 @@ let () =
           test_case "bounded heap" `Quick test_bounded_heap;
           test_case "location after compaction" `Quick
             test_location_after_compaction;
+          test_case "UTF-8 columns after compaction" `Quick
+            test_utf8_columns_after_compaction;
+          test_case "refill ownership" `Quick test_refill_ownership;
+          test_case "refill inside a predicate" `Quick
+            test_refill_inside_predicate;
         ]
       );
       ( "window",

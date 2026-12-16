@@ -15,14 +15,14 @@ let[@inline always] is_ws = function
       false
 
 module Parseff_JSON = struct
-  let json_array_generic () =
+  let generic_number () =
+    let s = Parseff.take_while ~at_least:1 ~label:"number" is_digit_or_sign in
+    float_of_string s
+
+  let json_array number () =
     Parseff.skip_whitespace ();
     let _ = Parseff.char '[' in
     Parseff.skip_whitespace ();
-    let number () =
-      let s = Parseff.take_while ~at_least:1 ~label:"number" is_digit_or_sign in
-      float_of_string s
-    in
     let comma () =
       Parseff.skip_whitespace ();
       let _ = Parseff.char ',' in
@@ -32,6 +32,9 @@ module Parseff_JSON = struct
     Parseff.skip_whitespace ();
     let _ = Parseff.char ']' in
     elements
+
+  let json_array_generic () = json_array generic_number ()
+  let parse_numbers () = json_array Parseff.number ()
 
   let parse input =
     match Parseff.parse input json_array_generic with
@@ -124,6 +127,9 @@ module Angstrom_JSON_Optimized = struct
 end
 
 let run_section title input iterations benches =
+  for _ = 1 to 1000 do
+    List.iter Bench_case.run benches
+  done;
   Bench_style.print_banner title;
   Bench_style.print_label_value "Input" input;
   print_newline ();
@@ -138,6 +144,16 @@ let run_section title input iterations benches =
   in
   { section with title }
 
+let number_case input =
+  let run () =
+    match Parseff.parse input Parseff_JSON.parse_numbers with
+    | Ok _ ->
+        ()
+    | Error e ->
+        failwith (Parseff.render_error e)
+  in
+  Bench_case.make ~name:"Parseff (sep_by number)" ~iterations:1000000L run
+
 let () =
   let benches =
     [
@@ -147,6 +163,7 @@ let () =
       Bench_case.make ~name:"Parseff (generic)" ~iterations:1000000L (fun () ->
           ignore (Parseff_JSON.parse json_input)
       );
+      number_case json_input;
       Bench_case.make ~name:"Angstrom (generic)" ~iterations:1000000L (fun () ->
           ignore (Angstrom_JSON.parse json_input)
       );
@@ -155,15 +172,27 @@ let () =
       );
     ]
   in
-  for _ = 1 to 1000 do
-    List.iter Bench_case.run benches
-  done;
-
   let section =
     run_section "JSON Benchmark: Parseff vs Angstrom" json_input 1000000L
       benches
   in
+  let numbers title input =
+    run_section title input 1000000L [ number_case input ]
+  in
+  let mixed =
+    numbers "JSON Benchmark: mixed numbers"
+      {|[1, -2, 3.25, 4e5, 0.1, 6, -7.5E-3, 8, 9e+2, 10]|}
+  in
+  let decimals =
+    numbers "JSON Benchmark: decimals and exponents"
+      {|[1.5, -2e2, 3.25, 4e5, 0.1, 6.02e23, -7.5E-3, 8.75, 9e+2, 10.01]|}
+  in
+  let fallback =
+    numbers "JSON Benchmark: long mantissas and exponents"
+      {|[12345678901234567890, 6.02e23, 1.234567890123456789, -7.5E-3, 1e-9]|}
+  in
   Bench_report.write_gc_quick_artifacts ~artifact_name:"bench_json"
-    ~bench_name:"JSON Benchmark: Parseff vs Angstrom" [ section ];
+    ~bench_name:"JSON Benchmark: Parseff vs Angstrom"
+    [ section; mixed; decimals; fallback ];
 
   Bench_style.print_notice "Note" "Higher throughput (N/s) is better."

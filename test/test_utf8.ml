@@ -309,6 +309,79 @@ let test_take_while_at_least_codepoint_count_fail () =
   | Error _ ->
       Alcotest.fail "Unexpected error type"
 
+let check_all_splits input check =
+  check "string" (Parseff.parse ~consume:`Partial input);
+  let len = String.length input in
+  for i = 0 to len do
+    let chunks = [ String.sub input 0 i; String.sub input i (len - i) ] in
+    check (Printf.sprintf "pull %d" i) (fun parser ->
+        let source = Parseff.Source.of_seq (List.to_seq chunks) in
+        Parseff.Source.parse ~consume:`Partial source parser
+    );
+    check (Printf.sprintf "push %d" i) (fun parser ->
+        let t = Parseff.Push.parse parser in
+        let rec feed = function
+          | [] ->
+              Parseff.Push.finish t
+          | chunk :: rest -> (
+              match Parseff.Push.feed t chunk with
+              | Await ->
+                  feed rest
+              | Done result ->
+                  result
+            )
+        in
+        Result.map fst (feed chunks)
+    )
+  done
+
+let test_take_while_minimum_splits () =
+  let check ?frame at_least input calls expected =
+    check_all_splits input (fun mode run ->
+        let id = Printf.sprintf "%s %S min=%d" mode input at_least in
+        let seen = Buffer.create 16 in
+        let scan () =
+          Parseff.Utf8.take_while ~at_least ~label:"word" (fun u ->
+              Buffer.add_utf_8_uchar seen u;
+              Uchar.to_int u <> 0x21
+          )
+        in
+        let parser () =
+          let s =
+            match frame with None -> scan () | Some n -> Parseff.within n scan
+          in
+          (s, Parseff.position ())
+        in
+        let error (e : Parseff.error) =
+          match e.kind with
+          | Expected { items = Label label, []; _ } ->
+              (e.range.start, e.range.stop, label)
+          | _ ->
+              Alcotest.failf "%s: %s" id (Parseff.error_message e)
+        in
+        let actual = Result.map_error error (run parser) in
+        Alcotest.(check string)
+          (id ^ " predicate calls") calls (Buffer.contents seen);
+        Alcotest.(check (result (pair string int) (triple int int string)))
+          id expected actual
+    )
+  in
+  check 1 "" "" (Error (0, 0, "word"));
+  check 1 "abc!x" "abc!" (Ok ("abc", 3));
+  check 2 "😀" "😀" (Error (4, 4, "word"));
+  let mixed = "aé世😀" in
+  List.iter
+    (fun n -> check n (mixed ^ "!x") (mixed ^ "!") (Ok (mixed, 10)))
+    [ 0; 1; 2; 4 ];
+  check 5 (mixed ^ "!") (mixed ^ "!") (Error (10, 11, "word"));
+  check ~frame:3 1 mixed "aé" (Ok ("aé", 3));
+  List.iter
+    (fun n ->
+      check n "é\xFF" "é" (Error (2, 3, "valid UTF-8"));
+      check n "é\xF0\x9F" "é" (Error (2, 3, "valid UTF-8"))
+    )
+    [ 1; 2 ]
+
 let test_take_while_invalid_utf8 () =
   match
     Parseff.parse "a\xFF" (fun () -> Parseff.Utf8.take_while (fun _ -> true))
@@ -451,13 +524,17 @@ let test_whitespace_ascii () =
 
 let test_whitespace_unicode () =
   let input = "\xC2\xA0\xE2\x80\x83 X" in
-  match
-    Parseff.parse ~consume:`Partial input (fun () -> Parseff.Utf8.whitespace ())
-  with
-  | Ok s ->
-      Alcotest.(check string) "unicode whitespace" "\xC2\xA0\xE2\x80\x83 " s
-  | Error _ ->
-      Alcotest.fail "Expected success"
+  check_all_splits input (fun mode run ->
+      let check parser =
+        match run parser with
+        | Ok s ->
+            Alcotest.(check string) mode "\xC2\xA0\xE2\x80\x83 " s
+        | Error e ->
+            Alcotest.failf "%s: %s" mode (Parseff.error_message e)
+      in
+      check (fun () -> Parseff.Utf8.whitespace ());
+      check (fun () -> Parseff.Utf8.whitespace ~at_least:2 ())
+  )
 
 let test_whitespace_empty () =
   match
@@ -612,6 +689,8 @@ let () =
             test_take_while_at_least_counts_codepoints;
           test_case "at_least codepoint count fail" `Quick
             test_take_while_at_least_codepoint_count_fail;
+          test_case "at_least across every byte split" `Quick
+            test_take_while_minimum_splits;
           test_case "invalid UTF-8" `Quick test_take_while_invalid_utf8;
         ]
       );

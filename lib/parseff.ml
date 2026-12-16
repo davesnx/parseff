@@ -2,25 +2,31 @@ type span = { buf : string; off : int; len : int }
 
 let one_char_strings = Array.init 256 (fun i -> String.make 1 (Char.chr i))
 
+external bytes_get16 : bytes -> int -> int = "%caml_bytes_get16u"
+external bytes_get32 : bytes -> int -> int32 = "%caml_bytes_get32u"
+external bytes_get64u : bytes -> int -> int64 = "%caml_bytes_get64u"
+external bytes_set16 : bytes -> int -> int -> unit = "%caml_bytes_set16u"
+external bytes_set32 : bytes -> int -> int32 -> unit = "%caml_bytes_set32u"
+external bytes_set64u : bytes -> int -> int64 -> unit = "%caml_bytes_set64u"
+
+(* For lengths >= 2 the last word can overlap the previous one, keeping both
+   reads and writes inside the slice without a byte-by-byte tail. *)
 let short_sub inp off len =
   let b = Bytes.create len in
-  Bytes.unsafe_set b 0 (Bytes.unsafe_get inp off);
-  Bytes.unsafe_set b 1 (Bytes.unsafe_get inp (off + 1));
-  if len > 2 then begin
-    Bytes.unsafe_set b 2 (Bytes.unsafe_get inp (off + 2));
-    if len > 3 then begin
-      Bytes.unsafe_set b 3 (Bytes.unsafe_get inp (off + 3));
-      if len > 4 then begin
-        Bytes.unsafe_set b 4 (Bytes.unsafe_get inp (off + 4));
-        if len > 5 then begin
-          Bytes.unsafe_set b 5 (Bytes.unsafe_get inp (off + 5));
-          if len > 6 then begin
-            Bytes.unsafe_set b 6 (Bytes.unsafe_get inp (off + 6));
-            if len > 7 then Bytes.unsafe_set b 7 (Bytes.unsafe_get inp (off + 7))
-          end
-        end
-      end
-    end
+  if len >= 8 then begin
+    let last = len - 8 in
+    let i = ref 0 in
+    while !i < last do
+      bytes_set64u b !i (bytes_get64u inp (off + !i));
+      i := !i + 8
+    done;
+    bytes_set64u b last (bytes_get64u inp (off + last))
+  end else if len >= 4 then begin
+    bytes_set32 b 0 (bytes_get32 inp off);
+    bytes_set32 b (len - 4) (bytes_get32 inp (off + len - 4))
+  end else begin
+    bytes_set16 b 0 (bytes_get16 inp off);
+    bytes_set16 b (len - 2) (bytes_get16 inp (off + len - 2))
   end;
   Bytes.unsafe_to_string b
 
@@ -31,7 +37,7 @@ let[@inline always] string_slice inp off len total_len =
     Array.unsafe_get one_char_strings (Char.code (Bytes.unsafe_get inp off))
   else if off = 0 && len = total_len then
     Bytes.unsafe_to_string inp
-  else if len <= 8 then
+  else if len <= 64 then
     short_sub inp off len
   else
     Bytes.sub_string inp off len
@@ -681,24 +687,11 @@ module State = struct
     mutable dls : Obj.t array;
     mutable state : t;
     mutable live : bool;
-    peer : slot;
   }
 
-  let key : slot Domain.DLS.key =
-    Domain.DLS.new_key (fun () ->
-        let rec active =
-          { dls = [| Obj.repr 0 |]; state = none; live = false; peer = idle }
-        and idle =
-          { dls = [| Obj.repr 0 |]; state = none; live = false; peer = active }
-        in
-        active
-    )
-
-  let unset =
-    let rec unset =
-      { dls = [| Obj.repr 0 |]; state = none; live = false; peer = unset }
-    in
-    unset
+  let new_slot () = { dls = [| Obj.repr 0 |]; state = none; live = false }
+  let key : slot Domain.DLS.key = Domain.DLS.new_key new_slot
+  let unset = new_slot ()
 
   (* Shared by all domains, so reads and writes race. This is safe because the
      cache is only a hint: a slot's fields are written only by the domain that
@@ -765,8 +758,6 @@ module State = struct
     let slot = !cache in
     if slot.dls == d then
       slot
-    else if slot.peer.dls == d then
-      slot.peer
     else if !shared then
       shared_slot d
     else
@@ -779,8 +770,7 @@ module State = struct
 
   let deactivate slot =
     slot.state <- none;
-    slot.live <- false;
-    if not !shared then cache := slot.peer
+    slot.live <- false
 
   let install (t : t) = activate (own_slot ()) t
 
@@ -845,7 +835,7 @@ module State = struct
       let grown =
         Array.make (imax (4 * frame_stride) (2 * Array.length t.frames)) 0
       in
-      Array.blit t.frames 0 grown 0 base;
+      if base > 0 then Array.blit t.frames 0 grown 0 base;
       t.frames <- grown
     end;
     let frames = t.frames in
@@ -1228,23 +1218,25 @@ let create_line_index () =
     deferred_bytes = 0;
   }
 
-let find_newline s from limit =
+let[@inline always] zero_bytes x =
+  Int64.logand
+    (Int64.logand (Int64.sub x 0x0101010101010101L) (Int64.lognot x))
+    0x8080808080808080L
+
+let[@inline always] find_byte s from limit byte word =
   let i = ref from in
   while
     !i + 8 <= limit
-    &&
-    let x = Int64.logxor (Bytes.get_int64_ne s !i) 0x0A0A0A0A0A0A0A0AL in
-    Int64.logand
-      (Int64.logand (Int64.sub x 0x0101010101010101L) (Int64.lognot x))
-      0x8080808080808080L
-    = 0L
+    && zero_bytes (Int64.logxor (Bytes.get_int64_ne s !i) word) = 0L
   do
     i := !i + 8
   done;
-  while !i < limit && Bytes.unsafe_get s !i <> '\n' do
+  while !i < limit && Bytes.unsafe_get s !i <> byte do
     incr i
   done;
   !i
+
+let find_newline s from limit = find_byte s from limit '\n' 0x0A0A0A0A0A0A0A0AL
 
 let extend_line_index idx ?(base_offset = 0) input up_to =
   let len = Bytes.length input in
@@ -1282,8 +1274,6 @@ let find_line idx offset =
       hi := mid - 1
   done;
   !lo
-
-external bytes_get64u : bytes -> int -> int64 = "%caml_bytes_get64u"
 
 let count_newlines s from limit =
   let n = ref 0 in
@@ -1337,47 +1327,60 @@ let last_text_byte s ~floor stop =
   else
     None
 
-let rec count_cut_chars idx s len i stop =
+let[@inline never] cut_width s len i c =
+  let d = Bytes.get_utf_8_uchar s i in
+  if Uchar.utf_decode_is_valid d then
+    Uchar.utf_decode_length d
+  else
+    let need =
+      if c < 0xC2 || c > 0xF4 then
+        1
+      else if c < 0xE0 then
+        2
+      else if c < 0xF0 then
+        3
+      else
+        4
+    in
+    if i + need > len then
+      need
+    else
+      1
+
+let rec count_cut_chars idx s len stop i count =
   if i + 8 <= stop && Int64.logand (bytes_get64u s i) 0x8080808080808080L = 0L
-  then begin
-    idx.cut_chars <- idx.cut_chars + 8;
-    count_cut_chars idx s len (i + 8) stop
-  end else if i >= stop then
+  then
+    count_cut_chars idx s len stop (i + 8) (count + 8)
+  else if i >= stop then begin
+    idx.cut_chars <- count;
     i
-  else begin
+  end else
     let c = Char.code (Bytes.unsafe_get s i) in
     let width =
       if c < 0x80 then
         1
-      else begin
-        let d = Bytes.get_utf_8_uchar s i in
-        if Uchar.utf_decode_is_valid d then
-          Uchar.utf_decode_length d
-        else begin
-          let need =
-            if c < 0xC2 || c > 0xF4 then
-              1
-            else if c < 0xE0 then
-              2
-            else if c < 0xF0 then
-              3
-            else
-              4
-          in
-          if i + need > len then
-            need
-          else
-            1
-        end
-      end
+      else if
+        c >= 0xC2 && c < 0xE0
+        && i + 2 <= stop
+        && Char.code (Bytes.unsafe_get s (i + 1)) land 0xC0 = 0x80
+      then
+        2
+      (* E0 and ED need a tighter second-byte range for overlongs and surrogates. *)
+      else if
+        c > 0xE0 && c < 0xF0 && c <> 0xED
+        && i + 3 <= stop
+        && Bytes.get_uint16_ne s (i + 1) land 0xC0C0 = 0x8080
+      then
+        3
+      else
+        cut_width s len i c
     in
-    if i + width > stop then
-      i
+    if i + width <= stop then
+      count_cut_chars idx s len stop (i + width) (count + 1)
     else begin
-      idx.cut_chars <- idx.cut_chars + 1;
-      count_cut_chars idx s len (i + width) stop
+      idx.cut_chars <- count;
+      i
     end
-  end
 
 let preserve_line_index idx ~input ~base ~input_len up_to =
   if up_to > 0 then begin
@@ -1420,7 +1423,9 @@ let preserve_line_index idx ~input ~base ~input_len up_to =
         let len = input_len - base in
         let stop = imin (up_to - base) len in
         if not known then idx.cut_chars <- 0;
-        let i = count_cut_chars idx input len (from - base) stop in
+        let i =
+          count_cut_chars idx input len stop (from - base) idx.cut_chars
+        in
         idx.cut_line <- line_start;
         idx.cut_at <- i + base;
         if i < stop then
@@ -1507,11 +1512,11 @@ let buffer_room kept n =
 
 let[@inline never] relocate st ~floor ~adopt n =
   let cur_len = st.input_len - st.base in
-  let floor = imax 0 (floor - 1) in
-  let drop = imin (imax 0 (floor - st.base)) cur_len in
+  let up_to = imax 0 (floor - 1) in
+  let drop = imin (imax 0 (up_to - st.base)) cur_len in
   let drop =
     if drop > 0 then
-      drop_through st floor - st.base
+      drop_through st up_to - st.base
     else
       drop
   in
@@ -1521,7 +1526,26 @@ let[@inline never] relocate st ~floor ~adopt n =
     st.input <- Bytes.unsafe_of_string adopt;
     true
   end else begin
-    let buf = Bytes.create (kept + n + buffer_room kept n) in
+    let wanted = kept + n + buffer_room kept n in
+    let buf =
+      if wanted <= max_deferred_bytes then
+        Bytes.create wanted
+      else
+        (* Spare capacity excludes borrowed chunks and whole-buffer results.
+           A predicate may refill while scanning unread bytes at old offsets;
+           small buffers may still be referenced by the deferred line index. *)
+        let capacity = Bytes.length st.input in
+        if
+          floor = st.input_len && st.pos = st.input_len
+          && capacity > max_deferred_bytes
+          && cur_len < capacity
+          && kept + n < capacity
+          && capacity <= wanted + 1
+        then
+          st.input
+        else
+          Bytes.create (wanted + 1)
+    in
     if kept > 0 then Bytes.blit st.input drop buf 0 kept;
     st.base <- st.base + drop;
     st.input <- buf;
@@ -1547,8 +1571,6 @@ let append st ~floor ~own chunk off n =
   st.input_len <- st.input_len + n
 
 external bigstring_get64u : bigstring -> int -> int64 = "%caml_bigstring_get64u"
-
-external bytes_set64u : bytes -> int -> int64 -> unit = "%caml_bytes_set64u"
 
 let blit_bigstring src src_off dst dst_off n =
   let i = ref 0 in
@@ -2281,9 +2303,17 @@ let[@inline never] literal_refilling st s =
   let reading = ref true in
   while !reading do
     let avail = imin len (st.input_len - pos) in
-    while !i < avail && char_at st (pos + !i) = String.unsafe_get s !i do
-      incr i
-    done;
+    if
+      avail - !i >= 8
+      && equal_words
+           (Bytes.unsafe_to_string st.input)
+           (pos - st.base) s 0 !i (avail - 8)
+    then
+      i := avail
+    else
+      while !i < avail && char_at st (pos + !i) = String.unsafe_get s !i do
+        incr i
+      done;
     if !i < avail || !i = len || not (have st (!i + 1)) then reading := false
   done;
   if !i = len then
@@ -2326,9 +2356,7 @@ let[@inline never] literal_mismatch st s =
   done;
   fail_literal st pos !i s
 
-external bytes_get16 : bytes -> int -> int = "%caml_bytes_get16u"
 external string_get16 : string -> int -> int = "%caml_string_get16u"
-external bytes_get32 : bytes -> int -> int32 = "%caml_bytes_get32u"
 external string_get32 : string -> int -> int32 = "%caml_string_get32u"
 
 let[@inline always] literal_at_offset input off s len =
@@ -2342,15 +2370,8 @@ let[@inline always] literal_at_offset input off s len =
   else if len <= 8 then
     Int32.equal (bytes_get32 input off) (string_get32 s 0)
     && Int32.equal (bytes_get32 input (off + len - 4)) (string_get32 s (len - 4))
-  else begin
-    let i = ref 0 in
-    while
-      !i < len && Bytes.unsafe_get input (off + !i) = String.unsafe_get s !i
-    do
-      incr i
-    done;
-    !i = len
-  end
+  else
+    equal_words (Bytes.unsafe_to_string input) off s 0 0 (len - 8)
 
 let[@inline] handle_literal st s case_sensitive =
   let len = String.length s in
@@ -2413,52 +2434,39 @@ let[@inline] handle_match_char st c =
   else
     match_char_slow st c
 
-let[@inline never] scan_while_refilling st ~keep_from start pred =
-  let p = ref start in
-  let continue_loop = ref true in
-  while !continue_loop do
-    let base = st.base in
-    let inp = st.input in
-    let len = st.input_len - base in
-    let i = ref (!p - base) in
-    while !i < len && pred (Bytes.unsafe_get inp !i) do
+let[@inline always] scan_pred pred inp start limit =
+  let i = ref start in
+  let more = ref true in
+  (* Amortize the loop and bounds check without calling an effectful
+     predicate twice on the stopping byte. *)
+  while !more && !i <= limit - 4 do
+    let p = !i in
+    let n =
+      if not (pred (Bytes.unsafe_get inp p)) then
+        0
+      else if not (pred (Bytes.unsafe_get inp (p + 1))) then
+        1
+      else if not (pred (Bytes.unsafe_get inp (p + 2))) then
+        2
+      else if not (pred (Bytes.unsafe_get inp (p + 3))) then
+        3
+      else
+        4
+    in
+    i := p + n;
+    more := n = 4
+  done;
+  if !more then
+    while !i < limit && pred (Bytes.unsafe_get inp !i) do
       incr i
     done;
-    p := !i + base;
-    if !i < len || not (refill_at st keep_from !p) then continue_loop := false
-  done;
-  !p
-
-let[@inline always] scan_while st ~keep_from start pred =
-  let base = st.base in
-  let inp = st.input in
-  let len = st.input_len - base in
-  let i = ref (start - base) in
-  while !i < len && pred (Bytes.unsafe_get inp !i) do
-    incr i
-  done;
-  if !i < len then
-    !i + base
-  else
-    match st.source with
-    | None ->
-        !i + base
-    | Some _ ->
-        scan_while_refilling st ~keep_from (!i + base) pred
-
-let[@inline always] handle_take_while_span st pred =
-  let start = st.pos in
-  let end_pos = scan_while st ~keep_from:start start pred in
-  st.pos <- end_pos;
-  span st start (end_pos - start)
-
-let[@inline always] handle_skip_while st pred =
-  st.pos <- scan_while st ~keep_from:no_keep st.pos pred
+  !i
 
 module Charset = struct
   type t = string
 
-  (* After the 256-byte table, byte 256 is ['\001'] when the set has a filter:
+  (* After the 256-byte table, byte 256 selects a filter (0: scalar, 1: at
+     most one extra byte, 2: up to four). The filter is
      a test that is true on every byte outside the set, [b < t] or [b] equal to
      one of four extra bytes. Bytes 264 to 303 hold [t] and the extra bytes,
      each repeated 8 times. Scans test 8 bytes at a time against the filter and
@@ -2506,7 +2514,12 @@ module Charset = struct
     | Some (fp, _, t, extras) when fp <= 16 && (t > 0 || extras <> []) ->
         let pad = match extras with c :: _ -> c | [] -> Char.chr 0 in
         let extras = Array.of_list extras in
-        Bytes.set set filter_flag '\001';
+        Bytes.set set filter_flag
+          ( if Array.length extras <= 1 then
+              '\001'
+            else
+              '\002'
+          );
         let word k c =
           Bytes.set_int64_le set
             (264 + (8 * k))
@@ -2528,17 +2541,12 @@ module Charset = struct
 
   let[@inline always] mem set c = String.unsafe_get set (Char.code c) <> '\000'
 
-  let[@inline always] zero_bytes x =
-    Int64.logand
-      (Int64.logand (Int64.sub x 0x0101010101010101L) (Int64.lognot x))
-      0x8080808080808080L
-
   let[@inline always] first_mark m =
     let low = Int64.shift_right_logical (Int64.logand m (Int64.neg m)) 7 in
     Int64.to_int
       (Int64.shift_right_logical (Int64.mul low 0x0001020304050607L) 56)
 
-  let[@inline always] scan_filtered set inp from limit =
+  let[@inline always] scan_filtered ~single set inp from limit =
     let below = string_get64u set 264 in
     let a = string_get64u set 272 in
     let b = string_get64u set 280 in
@@ -2548,22 +2556,22 @@ module Charset = struct
     let found = ref (-1) in
     while !found < 0 && !i + 8 <= limit do
       let x = bytes_get64u inp !i in
+      let low =
+        Int64.logand
+          (Int64.logand (Int64.sub x below) (Int64.lognot x))
+          0x8080808080808080L
+      in
+      let first = Int64.logor low (zero_bytes (Int64.logxor x a)) in
       let m =
-        Int64.logor
-          (Int64.logand
-             (Int64.logand (Int64.sub x below) (Int64.lognot x))
-             0x8080808080808080L
-          )
-          (Int64.logor
-             (Int64.logor
-                (zero_bytes (Int64.logxor x a))
-                (zero_bytes (Int64.logxor x b))
-             )
-             (Int64.logor
-                (zero_bytes (Int64.logxor x c))
-                (zero_bytes (Int64.logxor x d))
-             )
-          )
+        if single then
+          first
+        else
+          Int64.logor
+            (Int64.logor first (zero_bytes (Int64.logxor x b)))
+            (Int64.logor
+               (zero_bytes (Int64.logxor x c))
+               (zero_bytes (Int64.logxor x d))
+            )
       in
       if m <> 0L then begin
         (* Every byte outside the set is flagged, but a flagged byte may be in
@@ -2588,43 +2596,68 @@ module Charset = struct
       !i
     end
 
+  let[@inline never] scan_single set inp from limit =
+    scan_filtered ~single:true set inp from limit
+
+  let[@inline never] scan_many set inp from limit =
+    scan_filtered ~single:false set inp from limit
+
   let[@inline always] scan set inp from limit =
-    if String.unsafe_get set filter_flag = '\000' || Sys.big_endian then begin
+    let flag = String.unsafe_get set filter_flag in
+    if flag = '\000' || Sys.big_endian || limit - from < 8 then begin
       let i = ref from in
       while !i < limit && mem set (Bytes.unsafe_get inp !i) do
         incr i
       done;
       !i
-    end else
-      scan_filtered set inp from limit
+    end else if flag = '\001' then
+      scan_single set inp from limit
+    else
+      scan_many set inp from limit
 end
 
-let[@inline never] scan_set_refilling st ~keep_from start set =
-  let p = ref start in
-  let continue_loop = ref true in
-  while !continue_loop do
-    let base = st.base in
-    let inp = st.input in
-    let len = st.input_len - base in
-    let i = Charset.scan set inp (!p - base) len in
-    p := i + base;
-    if i < len || not (refill_at st keep_from !p) then continue_loop := false
-  done;
-  !p
+(* Pass the matcher separately so selecting the scanner allocates no wrapper. *)
+type _ byte_scan =
+  | Predicate : (char -> bool) byte_scan
+  | Table : Charset.t byte_scan
 
-let[@inline always] scan_set st ~keep_from start set =
-  let base = st.base in
-  let inp = st.input in
-  let len = st.input_len - base in
-  let i = Charset.scan set inp (start - base) len in
-  if i < len then
-    i + base
+let[@inline always] scan_input (type a) (kind : a byte_scan) (matcher : a) inp
+    from limit =
+  match kind with
+  | Predicate ->
+      scan_pred matcher inp from limit
+  | Table ->
+      Charset.scan matcher inp from limit
+
+let[@inline never] rec scan_refilling st ~keep_from pos stop kind matcher =
+  (* A predicate can have read ahead since the last buffer snapshot. *)
+  if pos < st.input_len || refill_at st keep_from pos then
+    let base = st.base in
+    let len = imin st.input_len stop - base in
+    let i = scan_input kind matcher st.input (pos - base) len in
+    let pos = i + base in
+    if i < len || pos >= stop then
+      pos
+    else
+      scan_refilling st ~keep_from pos stop kind matcher
   else
-    match st.source with
-    | None ->
-        i + base
-    | Some _ ->
-        scan_set_refilling st ~keep_from (i + base) set
+    pos
+
+let[@inline always] scan_bytes st ~keep_from start stop kind matcher =
+  let base = st.base in
+  let limit = imin st.input_len stop - base in
+  let i = scan_input kind matcher st.input (start - base) limit in
+  let pos = i + base in
+  if i < limit || pos >= stop || st.source == None then
+    pos
+  else
+    scan_refilling st ~keep_from pos stop kind matcher
+
+let[@inline always] scan_while st ~keep_from start pred =
+  scan_bytes st ~keep_from start max_int Predicate pred
+
+let[@inline always] scan_while_refilling st ~keep_from start pred =
+  scan_refilling st ~keep_from start max_int Predicate pred
 
 let[@inline always] handle_sep_by_take st ws_pred sep_char take_pred =
   let start = st.pos in
@@ -3263,37 +3296,6 @@ let[@inline never] fail_limit st ~from ~upto limit =
        (limit, { from; upto; notes = []; help = None; proposals = Bounded [] })
     )
 
-let[@inline never] scan_until st ~keep_from start stop pred =
-  let p = ref start in
-  let continue_loop = ref true in
-  while !continue_loop do
-    let base = st.base in
-    let inp = st.input in
-    let len = imin st.input_len stop - base in
-    let i = ref (!p - base) in
-    while !i < len && pred (Bytes.unsafe_get inp !i) do
-      incr i
-    done;
-    p := !i + base;
-    if !i < len || !p >= stop || not (refill_at st keep_from !p) then
-      continue_loop := false
-  done;
-  !p
-
-let[@inline never] scan_set_until st ~keep_from start stop set =
-  let p = ref start in
-  let continue_loop = ref true in
-  while !continue_loop do
-    let base = st.base in
-    let inp = st.input in
-    let len = imin st.input_len stop - base in
-    let i = Charset.scan set inp (!p - base) len in
-    p := i + base;
-    if i < len || !p >= stop || not (refill_at st keep_from !p) then
-      continue_loop := false
-  done;
-  !p
-
 let[@inline never] invalid_at_least name =
   invalid_arg (name ^ ": at_least must be at least 0")
 
@@ -3349,51 +3351,46 @@ let[@inline never] invalid_at_most name =
 let[@inline] check_at_most name at_least at_most =
   if at_most < 0 || at_most < at_least then invalid_at_most name
 
-let[@inline never] take_while_at_most st ~name ~keep_from at_least at_most set
-    pred =
-  check_at_most name at_least at_most;
-  let start = st.pos in
-  let stop =
-    if at_most >= max_int - start then
-      max_int
-    else
-      start + at_most + 1
-  in
-  let end_pos =
-    match set with
-    | None ->
-        scan_until st ~keep_from start stop pred
-    | Some set ->
-        scan_set_until st ~keep_from start stop set
-  in
-  if end_pos - start > at_most then begin
-    st.pos <- imin keep_from end_pos;
-    fail_limit st ~from:start ~upto:end_pos at_most
-  end;
-  end_pos
+type _ scan_result =
+  | Take_string : string scan_result
+  | Take_span : span scan_result
+  | Skip : unit scan_result
 
-let[@inline never] scan_at_least ~name ~keep at_least at_most label set pred =
+let[@inline always] scan_run (type r) (result : r scan_result) ~name at_least
+    at_most label kind matcher : r =
   if at_least < 0 then invalid_at_least name;
   let st = get_state () in
   let start = st.pos in
-  let keep_from =
-    if keep then
-      start
-    else
-      no_keep
+  let keep_from = match result with Skip -> no_keep | _ -> start in
+  let stop =
+    match at_most with
+    | None ->
+        max_int
+    | Some n ->
+        check_at_most name at_least n;
+        if n >= max_int - start then
+          max_int
+        else
+          start + n + 1
   in
-  let end_pos =
-    match (at_most, set) with
-    | None, None ->
-        scan_while st ~keep_from start pred
-    | None, Some set ->
-        scan_set st ~keep_from start set
-    | Some at_most, _ ->
-        take_while_at_most st ~name ~keep_from at_least at_most set pred
-  in
+  let end_pos = scan_bytes st ~keep_from start stop kind matcher in
+  let len = end_pos - start in
+  ( match at_most with
+  | Some limit when len > limit ->
+      st.pos <- imin keep_from end_pos;
+      fail_limit st ~from:start ~upto:end_pos limit
+  | _ ->
+      ()
+  );
   st.pos <- end_pos;
-  if end_pos - start < at_least then fail_too_short st at_least label;
-  start
+  if len < at_least then fail_too_short st at_least label;
+  match result with
+  | Take_string ->
+      slice st start len
+  | Take_span ->
+      span st start len
+  | Skip ->
+      ()
 
 let[@inline never] find_terminator st ~name ~keep_from ~at_most ?label t =
   let m = String.length t in
@@ -3406,29 +3403,99 @@ let[@inline never] find_terminator st ~name ~keep_from ~at_most ?label t =
     else
       start + at_most + 1
   in
-  let c0 = String.unsafe_get t 0 in
+  (* Two-Way search: the later of the two maximal suffixes gives a critical
+     split. A mismatch in the right half rules out all intermediate starts.
+     Keep the period and verified overlap across refills, not a prefix table. *)
+  let long = m > 16 in
+  let split = ref 0 and period = ref 1 and overlap = ref 0 in
+  if long then begin
+    for order = 0 to 1 do
+      let left = ref 0 and right = ref 1 and k = ref 0 and step = ref 1 in
+      while !right + !k < m do
+        let a = String.unsafe_get t (!left + !k) in
+        let b = String.unsafe_get t (!right + !k) in
+        if a = b then begin
+          incr k;
+          if !k = !step then begin
+            right := !right + !step;
+            k := 0
+          end
+        end else if
+              if order = 0 then
+                a > b
+              else
+                a < b
+            then begin
+          right := !right + !k + 1;
+          k := 0;
+          step := !right - !left
+        end else begin
+          left := !right;
+          incr right;
+          k := 0;
+          step := 1
+        end
+      done;
+      if !left > !split then begin
+        split := !left;
+        period := !step
+      end
+    done;
+    if equal_bytes t 0 t !period 0 !split then
+      overlap := m - !period
+    else
+      period := imax !split (m - !split + 1)
+  end;
+  let pivot = !split in
+  let byte = String.unsafe_get t pivot in
+  let word = Int64.mul (Int64.of_int (Char.code byte)) 0x0101010101010101L in
+  let known = ref 0 in
   let p = ref start in
   let found = ref (-1) in
   let scanning = ref true in
   while !scanning do
     let base = st.base in
     let inp = st.input in
-    let lim = imin (st.input_len - m + 1) stop - base in
+    let limit = imax start (imin (st.input_len - m + 1) stop) in
+    let lim = limit - base in
     let i = ref (!p - base) in
-    while
-      !i < lim
-      && not (Bytes.unsafe_get inp !i = c0 && literal_at_offset inp !i t m)
-    do
-      incr i
+    while !i < lim && !found < 0 do
+      if !known = 0 then
+        i := find_byte inp (!i + pivot) (lim + pivot) byte word - pivot;
+      if !i < lim && not long then
+        begin if m = 1 || literal_at_offset inp !i t m then
+          found := !i + base
+        else
+          incr i
+        end
+      else if !i < lim then begin
+        let j = ref (imax pivot !known) in
+        while
+          !j < m && Bytes.unsafe_get inp (!i + !j) = String.unsafe_get t !j
+        do
+          incr j
+        done;
+        if !j < m then begin
+          i := !i + !j - pivot + 1;
+          known := 0
+        end else if
+              !known >= pivot
+              || equal_bytes (Bytes.unsafe_to_string inp) !i t 0 !known pivot
+            then
+          found := !i + base
+        else begin
+          i := !i + !period;
+          known := !overlap
+        end
+      end
     done;
     p := !i + base;
-    if !i < lim then begin
-      found := !p;
+    (* A shift may skip beyond the last full candidate. Advance the stream
+       only through bytes the bounded search was allowed to inspect. *)
+    if !found >= 0 || limit >= stop || not (refill_at st keep_from limit) then begin
+      p := limit;
       scanning := false
-    end else if !p >= stop then
-      scanning := false
-    else if not (refill_at st keep_from !p) then
-      scanning := false
+    end
   done;
   if !found >= 0 then
     !found
@@ -3458,78 +3525,27 @@ let[@inline] end_of_input () =
   let st = get_state () in
   if st.pos <> st.input_len || st.source != None then end_of_input_slow st
 
-(* The internal scans take [set : Charset.t option]; with [Some set] they do
-   not call [pred], so the table versions pass [no_pred]. *)
-let no_pred (_ : char) = false
-
-let[@inline] scan_take ~name at_least at_most label set pred =
-  if at_least < 0 then invalid_at_least name;
-  let st = get_state () in
-  let start = st.pos in
-  let end_pos =
-    match (at_most, set) with
-    | None, None ->
-        scan_while st ~keep_from:start start pred
-    | None, Some set ->
-        scan_set st ~keep_from:start start set
-    | Some n, _ ->
-        take_while_at_most st ~name ~keep_from:start at_least n set pred
-  in
-  st.pos <- end_pos;
-  let n = end_pos - start in
-  if n < at_least then
-    fail_too_short st at_least label
-  else
-    slice st start n
-
 let[@inline] take_while ?(at_least = 0) ?at_most ?label pred =
-  scan_take ~name:"Parseff.take_while" at_least at_most label None pred
+  scan_run Take_string ~name:"Parseff.take_while" at_least at_most label
+    Predicate pred
 
 let[@inline] take_while_in ?(at_least = 0) ?at_most ?label set =
-  scan_take ~name:"Parseff.take_while_in" at_least at_most label (Some set)
-    no_pred
-
-let[@inline] scan_skip ~name at_least at_most label set pred =
-  match (at_least, at_most, set) with
-  | 0, None, None ->
-      handle_skip_while (get_state ()) pred
-  | 0, None, Some set ->
-      let st = get_state () in
-      st.pos <- scan_set st ~keep_from:no_keep st.pos set
-  | _ ->
-      let _ = scan_at_least ~name ~keep:false at_least at_most label set pred in
-      ()
+  scan_run Take_string ~name:"Parseff.take_while_in" at_least at_most label
+    Table set
 
 let[@inline] skip_while ?(at_least = 0) ?at_most ?label pred =
-  scan_skip ~name:"Parseff.skip_while" at_least at_most label None pred
+  scan_run Skip ~name:"Parseff.skip_while" at_least at_most label Predicate pred
 
 let[@inline] skip_while_in ?(at_least = 0) ?at_most ?label set =
-  scan_skip ~name:"Parseff.skip_while_in" at_least at_most label (Some set)
-    no_pred
-
-let[@inline] scan_span ~name at_least at_most label set pred =
-  match (at_least, at_most, set) with
-  | 0, None, None ->
-      handle_take_while_span (get_state ()) pred
-  | 0, None, Some set ->
-      let st = get_state () in
-      let start = st.pos in
-      let end_pos = scan_set st ~keep_from:start start set in
-      st.pos <- end_pos;
-      span st start (end_pos - start)
-  | _ ->
-      let start =
-        scan_at_least ~name ~keep:true at_least at_most label set pred
-      in
-      let st = get_state () in
-      span st start (st.pos - start)
+  scan_run Skip ~name:"Parseff.skip_while_in" at_least at_most label Table set
 
 let[@inline] take_while_span ?(at_least = 0) ?at_most ?label pred =
-  scan_span ~name:"Parseff.Slice.take_while" at_least at_most label None pred
+  scan_run Take_span ~name:"Parseff.Slice.take_while" at_least at_most label
+    Predicate pred
 
 let[@inline] take_while_span_in ?(at_least = 0) ?at_most ?label set =
-  scan_span ~name:"Parseff.Slice.take_while_in" at_least at_most label
-    (Some set) no_pred
+  scan_run Take_span ~name:"Parseff.Slice.take_while_in" at_least at_most label
+    Table set
 
 let take_until ?(at_most = max_int) ?label t =
   let st = get_state () in
@@ -3914,10 +3930,12 @@ let advance_to target =
 let[@inline never] ctx_grow st =
   let old = st.ctx in
   let meta = Array.make (imax 16 (2 * Array.length old)) 0 in
-  Array.blit old 0 meta 0 (Array.length old);
-  st.ctx <- meta;
   let names = Array.make (Array.length meta / ctx_stride) "" in
-  Array.blit st.ctx_names 0 names 0 (Array.length st.ctx_names);
+  if Array.length old > 0 then begin
+    Array.blit old 0 meta 0 (Array.length old);
+    Array.blit st.ctx_names 0 names 0 (Array.length st.ctx_names)
+  end;
+  st.ctx <- meta;
   st.ctx_names <- names
 
 let[@inline never] far_contribute f d name start delimited =
@@ -4347,7 +4365,8 @@ module Iter = struct
 
   (* Scans at most [limit] bytes past [first]. When the limit is reached with
      a byte left to read, that byte decides between stopping and failing. *)
-  let scan ~name ~short at_most set pred (f : span -> unit) =
+  let scan (type a) ~name ~short at_most (kind : a byte_scan) (matcher : a)
+      (f : span -> unit) =
     let limit =
       match at_most with
       | None ->
@@ -4372,39 +4391,35 @@ module Iter = struct
         else
           stop
       in
-      let i = ref start in
-      begin match set with
-      | None ->
-          while !i < lim && pred (Bytes.unsafe_get input !i) do
-            incr i
-          done
-      | Some set ->
-          i := Charset.scan set input start lim
-      end;
-      let n = !i - start in
+      let i = scan_input kind matcher input start lim in
+      let n = i - start in
       if n > 0 then begin
-        st.pos <- !i + base;
+        st.pos <- i + base;
         give st f { buf = Bytes.unsafe_to_string input; off = start; len = n }
       end;
-      if !i < lim then
+      if i < lim then
         more := false
-      else if !i < stop then begin
-        let c = Bytes.unsafe_get input !i in
+      else if i < stop then begin
+        let c = Bytes.unsafe_get input i in
         let matches =
-          match set with None -> pred c | Some set -> Charset.mem set c
+          match kind with
+          | Predicate ->
+              matcher c
+          | Table ->
+              Charset.mem matcher c
         in
-        if matches then fail_limit st ~from:first ~upto:(!i + base + 1) limit;
+        if matches then fail_limit st ~from:first ~upto:(i + base + 1) limit;
         more := false
       end
     done
 
   let take_while ?at_most pred f =
-    scan ~name:"Parseff.Iter.take_while" ~short:"Iter.take_while" at_most None
-      pred f
+    scan ~name:"Parseff.Iter.take_while" ~short:"Iter.take_while" at_most
+      Predicate pred f
 
   let take_while_in ?at_most set f =
     scan ~name:"Parseff.Iter.take_while_in" ~short:"Iter.take_while_in" at_most
-      (Some set) no_pred f
+      Table set f
 end
 
 let[@inline never] fold_left_replay st frame again p op first =
@@ -5381,17 +5396,60 @@ let integer () =
 let label_number = "number"
 let label_float_range = "number in float range"
 
-let scan_digits st ~keep_from p =
-  let p = ref p in
-  while decimal_value (byte_at st ~keep_from !p) >= 0 do
-    incr p
+let rec scan_digits st ~keep_from p =
+  let input = st.input and base = st.base in
+  let limit = st.input_len - base in
+  let i = ref (p - base) in
+  while
+    !i < limit
+    && (Char.code (Bytes.unsafe_get input !i) - Char.code '0') land 0xff < 10
+  do
+    incr i
   done;
-  !p
+  let p = base + !i in
+  if !i = limit && fill st ~keep_from (p + 1) then
+    scan_digits st ~keep_from p
+  else
+    p
 
-let require_digits st ~keep_from p =
-  if decimal_value (byte_at st ~keep_from p) < 0 then
-    fail_str st p tag_label label_digit;
-  scan_digits st ~keep_from (p + 1)
+(* Both operands of the division must be exact: up to 15 decimal digits
+   fit in binary64. Leave fractions to libc on 32-bit targets where an
+   extended-precision intermediate could introduce double rounding. *)
+let exact_digits =
+  if Sys.int_size >= 54 then
+    15
+  else
+    9
+
+let[@inline never] convert_decimal st start first whole stop =
+  let value = ref 0 in
+  for i = first to whole - 1 do
+    value := (!value * 10) + Char.code (char_at st i) - Char.code '0'
+  done;
+  let scale = ref 1 in
+  for i = whole + 1 to stop - 1 do
+    value := (!value * 10) + Char.code (char_at st i) - Char.code '0';
+    scale := !scale * 10
+  done;
+  st.pos <- stop;
+  let f = float_of_int !value in
+  let f =
+    if start = first then
+      f
+    else
+      -.f
+  in
+  if stop = whole then
+    f
+  else
+    f /. float_of_int !scale
+
+let[@inline never] convert_long_number st start stop =
+  let x = float_of_string (slice st start (stop - start)) in
+  if Float.abs x = Float.infinity then
+    fail_str st start tag_label label_float_range;
+  st.pos <- stop;
+  x
 
 let[@inline never] handle_number st =
   let start = st.pos in
@@ -5402,39 +5460,45 @@ let[@inline never] handle_number st =
     else
       start
   in
-  if first = start && decimal_value (byte_at st ~keep_from start) < 0 then
-    fail_str st start tag_label label_number;
-  let p = require_digits st ~keep_from first in
-  let p =
-    if
-      byte_at st ~keep_from p = Char.code '.'
-      && decimal_value (byte_at st ~keep_from (p + 1)) >= 0
-    then
-      scan_digits st ~keep_from (p + 2)
-    else
-      p
-  in
-  let p =
-    if byte_at st ~keep_from p lor 0x20 = Char.code 'e' then
-      let b = byte_at st ~keep_from (p + 1) in
-      let d =
-        if b = Char.code '+' || b = Char.code '-' then
-          p + 2
+  if decimal_value (byte_at st ~keep_from first) < 0 then
+    fail_str st first tag_label
+      ( if start = first then
+          label_number
         else
-          p + 1
-      in
+          label_digit
+      );
+  let whole = scan_digits st ~keep_from (first + 1) in
+  let stop =
+    if
+      byte_at st ~keep_from whole = Char.code '.'
+      && decimal_value (byte_at st ~keep_from (whole + 1)) >= 0
+    then
+      scan_digits st ~keep_from (whole + 2)
+    else
+      whole
+  in
+  if byte_at st ~keep_from stop lor 0x20 = Char.code 'e' then
+    let b = byte_at st ~keep_from (stop + 1) in
+    let d =
+      if b = Char.code '+' || b = Char.code '-' then
+        stop + 2
+      else
+        stop + 1
+    in
+    let stop =
       if decimal_value (byte_at st ~keep_from d) >= 0 then
         scan_digits st ~keep_from (d + 1)
       else
-        p
-    else
-      p
-  in
-  let x = float_of_string (slice st start (p - start)) in
-  if Float.abs x = Float.infinity then
-    fail_str st start tag_label label_float_range;
-  st.pos <- p;
-  x
+        stop
+    in
+    convert_long_number st start stop
+  else if
+    stop - first <= exact_digits + Bool.to_int (stop > whole)
+    && (Sys.word_size = 64 || stop = whole)
+  then
+    convert_decimal st start first whole stop
+  else
+    convert_long_number st start stop
 
 let number () =
   let st = get_state () in
@@ -5750,32 +5814,16 @@ module Utf8 = struct
     start
 
   let take_while ?(at_least = 0) ?at_most ?label pred =
-    if at_least < 0 then invalid_at_least "Parseff.Utf8.take_while";
-    let st = get_state () in
-    match at_most with
-    | Some _ ->
+    match (at_least, at_most) with
+    | 0, None ->
+        handle_take_while_uchar (get_state ()) pred
+    | _ ->
         let start =
           scan_uchar_at_least ~name:"Parseff.Utf8.take_while" ~keep:true
             at_least at_most label pred
         in
+        let st = get_state () in
         slice st start (st.pos - start)
-    | None ->
-        let s = handle_take_while_uchar st pred in
-        if at_least > 0 then begin
-          let count = ref 0 in
-          let i = ref 0 in
-          let len = String.length s in
-          while !i < len do
-            let d = String.get_utf_8_uchar s !i in
-            i := !i + Uchar.utf_decode_length d;
-            incr count
-          done;
-          if !count < at_least then
-            fail_too_short st at_least label
-          else
-            s
-        end else
-          s
 
   let[@inline] skip_while ?(at_least = 0) ?at_most ?label pred =
     match (at_least, at_most) with
@@ -8562,36 +8610,47 @@ let parse_source_each ?(max_depth = 128)
       Option.iter diagnostics_clear diagnostics;
       Seq.Nil
     end else
-      with_source "Source.parse_each" src @@ fun () ->
-      forced := i + 1;
-      let st = state () in
-      st.far <- far_none;
-      let start = st.pos in
-      held := false;
-      raised := true;
-      let r =
+      with_source "Source.parse_each" src next
+  and next () =
+    incr forced;
+    let st = state () in
+    st.far <- far_none;
+    let start = st.pos in
+    held := false;
+    raised := true;
+    if start < st.input_len then
+      deliver st start
+        (run_source ~copy:false st src ~consume:`Partial ~diagnostics parser)
+    else
+      match
         run_source ~copy:false st src ~consume:`Partial ~diagnostics element
-      in
-      stamp := src.stamp;
-      raised := false;
-      match r with
+      with
       | Ok None ->
+          raised := false;
           finish st;
           Seq.Nil
-      | Ok (Some _) when no_progress st start ~held:!held idle_at ->
-          finish st;
-          Seq.Cons
-            ( Error
-                (error_plain ~last:false st start
-                   (Failed "the parser consumed no input") []
-                ),
-              node (i + 1)
-            )
       | Ok (Some v) ->
-          Seq.Cons (Ok v, node (i + 1))
-      | Error e ->
+          deliver st start (Ok v)
+      | Error _ as e ->
+          deliver st start e
+  and deliver st start result =
+    stamp := src.stamp;
+    raised := false;
+    let result =
+      match result with
+      | Ok _ when no_progress st start ~held:!held idle_at ->
           finish st;
-          Seq.Cons (Error e, node (i + 1))
+          Error
+            (error_plain ~last:false st start
+               (Failed "the parser consumed no input") []
+            )
+      | Ok _ ->
+          result
+      | Error _ ->
+          finish st;
+          result
+    in
+    Seq.Cons (result, node !forced)
   in
   node 0
 
@@ -8634,13 +8693,17 @@ let pause_handler =
   }
 
 let leftover t st c =
-  let buffered = slice st st.pos (st.input_len - st.pos) in
+  let buffered = st.input_len - st.pos in
   let rest = String.length c.pending - c.pending_pos in
   let pending =
     if rest = 0 then
-      buffered
-    else
-      buffered ^ String.sub c.pending c.pending_pos rest
+      slice st st.pos buffered
+    else begin
+      let buf = Bytes.create (buffered + rest) in
+      Bytes.blit st.input (st.pos - st.base) buf 0 buffered;
+      Bytes.blit_string c.pending c.pending_pos buf buffered rest;
+      Bytes.unsafe_to_string buf
+    end
   in
   match t.first with
   | Some chunk ->
@@ -8805,30 +8868,40 @@ let parse_chunks_each ?(max_depth = 128)
     st.far <- far_none;
     let start = st.pos in
     held := false;
-    match run st ~consume:`Partial ~diagnostics element with
-    | Ok None ->
-        Each_step.Ended
-    | Ok (Some _) when no_progress st start ~held:!held idle_at ->
-        Each_step.Error
-          (error_plain ~last:false st start
-             (Failed "the parser consumed no input") []
-          )
-    | Ok (Some v) -> (
-        in_on_value := true;
-        match on_value v with
-        | `Continue ->
-            in_on_value := false;
-            loop ()
-        | `Stop ->
-            in_on_value := false;
-            Each_step.Stopped (leftover t st c)
-        | exception exn ->
-            let bt = Printexc.get_raw_backtrace () in
-            in_on_value := false;
-            Printexc.raise_with_backtrace exn bt
-      )
-    | Error e ->
-        Each_step.Error e
+    if start < st.input_len then
+      match run st ~consume:`Partial ~diagnostics parser with
+      | Ok v ->
+          deliver start v
+      | Error e ->
+          Each_step.Error e
+    else
+      match run st ~consume:`Partial ~diagnostics element with
+      | Ok None ->
+          Each_step.Ended
+      | Ok (Some v) ->
+          deliver start v
+      | Error e ->
+          Each_step.Error e
+  and deliver start v =
+    if no_progress st start ~held:!held idle_at then
+      Each_step.Error
+        (error_plain ~last:false st start
+           (Failed "the parser consumed no input") []
+        )
+    else begin
+      in_on_value := true;
+      match on_value v with
+      | `Continue ->
+          in_on_value := false;
+          loop ()
+      | `Stop ->
+          in_on_value := false;
+          Each_step.Stopped (leftover t st c)
+      | exception exn ->
+          let bt = Printexc.get_raw_backtrace () in
+          in_on_value := false;
+          Printexc.raise_with_backtrace exn bt
+    end
   in
   t.status <- Fresh loop;
   let outside_on_value () =

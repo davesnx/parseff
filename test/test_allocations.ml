@@ -166,24 +166,30 @@ let test_literal_success () =
     [ "\r\n"; "let"; "HTTP/"; "Content-Length" ]
 
 let test_skip_until_success () =
-  let input =
-    String.concat ""
-      (List.init (warmup_iterations + iterations) (fun _ -> " a * b **/"))
-  in
-  match
-    Parseff.parse ~consume:`Partial input (fun () ->
-        words_per_call (fun () ->
-            Parseff.skip_until "*/";
-            Parseff.literal "*/"
+  List.iter
+    (fun term ->
+      let text = " a * b *" ^ term in
+      let input =
+        String.concat ""
+          (List.init (warmup_iterations + iterations) (fun _ -> text))
+      in
+      match
+        Parseff.parse ~consume:`Partial input (fun () ->
+            words_per_call (fun () ->
+                Parseff.skip_until term;
+                Parseff.literal term
+            )
         )
+      with
+      | Ok actual ->
+          if actual > 0. then
+            Alcotest.failf
+              "skip_until %S allocated %.6f minor words per call, expected 0"
+              term actual
+      | Error error ->
+          Alcotest.fail (Parseff.render_error error)
     )
-  with
-  | Ok actual ->
-      if actual > 0. then
-        Alcotest.failf
-          "skip_until allocated %.6f minor words per call, expected 0" actual
-  | Error error ->
-      Alcotest.fail (Parseff.render_error error)
+    [ "*/"; String.make 31 'a' ^ "b" ]
 
 let test_scan_success () =
   let check name maximum text parser =
@@ -218,11 +224,11 @@ let test_scan_success () =
   check "Slice.take_while inside within" 4. "abc " (fun () ->
       Parseff.within 3 slice_word
   );
-  check "skip_while_in" 2. "abc " (fun () -> Parseff.skip_while_in set);
+  check "skip_while_in" 0. "abc " (fun () -> Parseff.skip_while_in set);
   check "skip_while ~at_least" 0. "abc " (fun () ->
       Parseff.skip_while ~at_least:2 word
   );
-  check "skip_while_in ~at_least" 2. "abc " (fun () ->
+  check "skip_while_in ~at_least" 0. "abc " (fun () ->
       Parseff.skip_while_in ~at_least:2 set
   );
   check "Slice.take_while" 4. "abc " (fun () -> Parseff.Slice.take_while word);
@@ -246,7 +252,7 @@ let test_scan_success () =
   check "Iter.take_while" 8. "abc " (fun () ->
       Parseff.Iter.take_while word ignore_piece
   );
-  check "Iter.take_while_in" 10. "abc " (fun () ->
+  check "Iter.take_while_in" 8. "abc " (fun () ->
       Parseff.Iter.take_while_in set ignore_piece
   );
   check "take_while ~at_most" 2. "abc " (fun () ->
@@ -255,8 +261,15 @@ let test_scan_success () =
   check "skip_while ~at_most" 0. "abc " (fun () ->
       Parseff.skip_while ~at_most:8 word
   );
-  check "skip_while_in ~at_most" 2. "abc " (fun () ->
+  check "skip_while_in ~at_most" 0. "abc " (fun () ->
       Parseff.skip_while_in ~at_most:8 set
+  );
+  check "take_while_in" 2. "abc " (fun () -> Parseff.take_while_in set);
+  check "take_while_in bounded" 2. "abc " (fun () ->
+      Parseff.take_while_in ~at_least:1 ~at_most:8 set
+  );
+  check "Slice.take_while_in bounded" 4. "abc " (fun () ->
+      Parseff.Slice.take_while_in ~at_least:1 ~at_most:8 set
   );
   check "Slice.take_while ~at_most" 4. "abc " (fun () ->
       Parseff.Slice.take_while ~at_most:8 word

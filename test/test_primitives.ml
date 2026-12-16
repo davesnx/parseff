@@ -26,6 +26,69 @@ let test_literal_failure () =
   | Error _ ->
       Alcotest.fail "Unexpected error type"
 
+let check_literal_error offset suffix = function
+  | Error { Parseff.kind = Expected { items = Literal s, []; _ }; range; _ } ->
+      Alcotest.(check (pair int string))
+        "mismatch offset and suffix" (offset, suffix) (range.start, s)
+  | Error e ->
+      Alcotest.fail (Parseff.error_message e)
+  | Ok _ ->
+      Alcotest.fail "Expected literal mismatch"
+
+let test_literal_alignment () =
+  List.iter
+    (fun len ->
+      let lit = String.init len (fun i -> Char.chr (65 + (i mod 26))) in
+      for off = 0 to 7 do
+        let input = String.make off '.' ^ lit ^ "!" in
+        let parser () =
+          Parseff.advance_to off;
+          Parseff.literal lit
+        in
+        Alcotest.(check (result (pair unit int) reject))
+          (Printf.sprintf "length %d at %d" len off)
+          (Ok ((), off + len))
+          (parse_with_pos input parser);
+        for i = 0 to len - 1 do
+          let changed = Bytes.of_string input in
+          Bytes.set changed (off + i) '?';
+          check_literal_error (off + i)
+            (String.sub lit i (len - i))
+            (Parseff.parse ~consume:`Partial (Bytes.to_string changed) parser)
+        done
+      done
+    )
+    [ 7; 8; 9; 15; 16; 17; 31; 32; 33 ]
+
+let test_literal_short_reads () =
+  let prefix = "abcdefghijklmno" in
+  let suffix = "éqrstuvwxyz" in
+  let lit = prefix ^ suffix in
+  let parser () = Parseff.literal lit in
+  let parse chunks =
+    let unexpected () = Alcotest.fail "read past the decisive chunk" in
+    let source =
+      Parseff.Source.of_seq (Seq.append (List.to_seq chunks) unexpected)
+    in
+    Parseff.Source.parse ~consume:`Partial source parser
+  in
+  let len = String.length lit in
+  for i = 1 to len - 1 do
+    Alcotest.(check (result unit reject))
+      (Printf.sprintf "split at %d" i)
+      (Ok ())
+      (parse [ String.sub lit 0 i; String.sub lit i (len - i) ])
+  done;
+  check_literal_error 0 lit (parse [ "!" ]);
+  check_literal_error 11 ("lmno" ^ suffix) (parse [ "abcdefghijk!mnop" ]);
+  check_literal_error 15 suffix (parse [ prefix ^ "\xc3"; "\xa8" ]);
+  check_literal_error 15 suffix (Parseff.parse (prefix ^ "èqrstuvwxyz") parser);
+  check_literal_error 15 suffix
+    (Parseff.Source.parse
+       (Parseff.Source.of_seq (List.to_seq [ prefix; "\xc3" ]))
+       parser
+    )
+
 let caseless_outcome ?(stream = false) input parser =
   let r =
     if stream then
@@ -2182,6 +2245,10 @@ let () =
         [
           test_case "literal success" `Quick test_literal_success;
           test_case "literal failure" `Quick test_literal_failure;
+          test_case "literal alignment and mismatches" `Quick
+            test_literal_alignment;
+          test_case "literal short reads and UTF-8" `Quick
+            test_literal_short_reads;
           test_case "literal, case insensitive" `Quick test_literal_caseless;
           test_case "literal, case insensitive, in or_" `Quick
             test_literal_caseless_or;

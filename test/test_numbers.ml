@@ -249,6 +249,84 @@ let feed_chunks parser chunks =
   in
   go chunks
 
+let test_number_bits () =
+  let number () =
+    let x = Parseff.number () in
+    (x, Parseff.position ())
+  in
+  let with_rest () =
+    let value = number () in
+    (value, Parseff.take_while (fun _ -> true))
+  in
+  let show ((x, pos), rest) =
+    Printf.sprintf "%016Lx@%d %S" (Int64.bits_of_float x) pos rest
+  in
+  let check_splits input expected =
+    let check name result =
+      Alcotest.(check string)
+        (input ^ " " ^ name)
+        expected (show_result show result)
+    in
+    check "parse" (Parseff.parse input with_rest);
+    let len = String.length input in
+    for i = 1 to len do
+      let chunks =
+        if i = len then
+          [ input ]
+        else
+          [ String.sub input 0 i; String.sub input i (len - i) ]
+      in
+      check
+        (Printf.sprintf "source %d" i)
+        (Parseff.Source.parse (chunks_source chunks) with_rest);
+      check (Printf.sprintf "push %d" i) (feed_chunks number chunks)
+    done
+  in
+  let check token rest =
+    let value = (float_of_string token, String.length token) in
+    check_splits (token ^ rest) ("Ok " ^ show (value, rest))
+  in
+  let signed token =
+    check token "";
+    check ("-" ^ token) ""
+  in
+  let digits = "98765432109876543210" in
+  for len = 1 to String.length digits do
+    let token = String.sub digits 0 len in
+    signed token;
+    for i = 1 to len - 1 do
+      signed (String.sub token 0 i ^ "." ^ String.sub token i (len - i))
+    done
+  done;
+  for delta = -2 to 3 do
+    signed Int64.(to_string (add 9007199254740992L (of_int delta)))
+  done;
+  List.iter signed
+    [
+      "0";
+      "0.00";
+      "0.00000000000001";
+      "99999999999999.9";
+      "999999999999999.9";
+      "00000000000000000000042";
+      "0.1";
+      "2.5E-3";
+      "12e+5";
+      "9007199254740991.5";
+      "1.00000000000000011102230246251565404236316680908203125";
+      "5e-324";
+      "1e-400";
+      "1.7976931348623157e308";
+    ];
+  check "-0" ".x";
+  check "42" "e+";
+  check "9007199254740993" "E-x";
+  check "1.25" ",";
+  check_splits "1e400"
+    "Error@0 Expected expected number in float range, found '1e400'";
+  check_splits "-1e400"
+    "Error@0 Expected expected number in float range, found '-'"
+
 let test_number_split () =
   List.iter
     (fun (chunks, expected) ->
@@ -496,6 +574,7 @@ let () =
           Alcotest.test_case "failures" `Quick test_number_failures;
           Alcotest.test_case "longest prefix" `Quick test_number_prefix;
           Alcotest.test_case "float range" `Quick test_number_range;
+          Alcotest.test_case "float bits across splits" `Quick test_number_bits;
           Alcotest.test_case "split input" `Quick test_number_split;
           Alcotest.test_case "composition" `Quick test_number_composition;
         ]

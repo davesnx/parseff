@@ -25,7 +25,11 @@ let large_head =
   Buffer.add_string b "\r\n";
   Buffer.contents b
 
+let cookie = "session=" ^ String.make 2500 'a'
+let cookie_head =
+  "GET / HTTP/1.1\r\nHost: example.com\r\nCookie: " ^ cookie ^ "\r\n\r\n"
 let chunk_line = "0001a2b;name=\"a \\\"q\\\"\";x=1\r\n"
+let small_chunk_line = "1\r\n"
 
 let halves s =
   let n = String.length s / 2 in
@@ -121,15 +125,23 @@ let () =
 
 let request_halves = halves request_head
 let large_halves = halves large_head
+let cookie_halves = halves cookie_head
 
 let () =
   let one = Parseff_http.parse large_head in
+  let with_cookie = Parseff_http.parse cookie_head in
   if
     one = None
     || Parseff_http.parse_chunks large_halves <> one
+    || Option.map
+         (fun (h : Http.request) -> List.assoc "Cookie" h.headers)
+         with_cookie
+       <> Some cookie
+    || Parseff_http.parse_chunks cookie_halves <> with_cookie
     || Parseff_http.parse_chunks request_halves
        <> Parseff_http.parse request_head
     || Parseff_http.chunk_size chunk_line <> Some 0x1a2b
+    || Parseff_http.chunk_size small_chunk_line <> Some 1
   then
     failwith "the streaming and string parses do not agree"
 
@@ -145,21 +157,34 @@ let cases =
     );
   ]
 
-let head_iterations = 200_000L
+let large_iterations = 200_000L
 
 let head_cases =
   [
-    Bench_case.make ~name:"Parseff 2 reads" ~iterations:head_iterations
-      (fun () -> ignore (Parseff_http.parse_chunks request_halves)
+    Bench_case.make ~name:"Parseff 2 reads" ~iterations (fun () ->
+        ignore (Parseff_http.parse_chunks request_halves)
     );
-    Bench_case.make ~name:"Parseff large" ~iterations:head_iterations (fun () ->
-        ignore (Parseff_http.parse large_head)
+    Bench_case.make ~name:"Parseff large" ~iterations:large_iterations
+      (fun () -> ignore (Parseff_http.parse large_head)
     );
-    Bench_case.make ~name:"Parseff large 2 reads" ~iterations:head_iterations
+    Bench_case.make ~name:"Parseff large 2 reads" ~iterations:large_iterations
       (fun () -> ignore (Parseff_http.parse_chunks large_halves)
     );
-    Bench_case.make ~name:"Parseff chunk line" ~iterations:head_iterations
-      (fun () -> ignore (Parseff_http.chunk_size chunk_line)
+    Bench_case.make ~name:"Parseff cookie" ~iterations (fun () ->
+        let _ = Parseff_http.parse cookie_head in
+        ()
+    );
+    Bench_case.make ~name:"Parseff cookie 2 reads" ~iterations (fun () ->
+        let _ = Parseff_http.parse_chunks cookie_halves in
+        ()
+    );
+    Bench_case.make ~name:"Parseff small chunk line" ~iterations:4_000_000L
+      (fun () ->
+        let _ = Parseff_http.chunk_size small_chunk_line in
+        ()
+    );
+    Bench_case.make ~name:"Parseff chunk line" ~iterations:2_000_000L (fun () ->
+        ignore (Parseff_http.chunk_size chunk_line)
     );
   ]
 
@@ -192,8 +217,9 @@ let () =
       print_newline ();
       Bench_style.print_label_value "Heads"
         (Printf.sprintf
-           "%d bytes in 2 reads; %d bytes, %d headers, in 1 and 2 reads; a \
-            chunk-size line with extensions"
+           "%d bytes in 2 reads; %d bytes, %d headers, and a %d-byte cookie \
+            value in separate heads in 1 and 2 reads; chunk-size lines with \
+            and without extensions"
            (String.length request_head)
            (String.length large_head)
            ( match Parseff_http.parse large_head with
@@ -202,11 +228,17 @@ let () =
            | None ->
                0
            )
+           (String.length cookie)
         );
       print_newline ();
       let head_results =
-        latencyN ~repeat:3 head_iterations
-          (List.map Bench_case.to_benchmark head_cases)
+        List.concat_map
+          (fun case ->
+            latencyN ~repeat:3
+              (Bench_case.iterations case)
+              [ Bench_case.to_benchmark case ]
+          )
+          head_cases
       in
       print_newline ();
       tabulate head_results;

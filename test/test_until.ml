@@ -93,7 +93,7 @@ let stream_results ?backtrack_window input parser =
     ("feed", feed_bytes ?backtrack_window input parser);
   ]
 
-let check name expected input parser =
+let check ?backtrack_window name expected input parser =
   let from_string = of_result (Parseff.parse input parser) in
   Alcotest.check outcome (name ^ " (string)") expected from_string;
   List.iter
@@ -102,7 +102,7 @@ let check name expected input parser =
         (Printf.sprintf "%s (%s, 1-byte chunks)" name source)
         from_string (of_result r)
     )
-    (stream_results input parser)
+    (stream_results ?backtrack_window input parser)
 
 let comment_take ?at_most ?label () =
   Parseff.literal "/*";
@@ -254,6 +254,83 @@ let test_at_most () =
   check_limit "input ends past the limit, long terminator" ~limit:3
     ~range:(2, 6) "/* abcd" (comment_take ~at_most:3)
 
+let test_long_terminators () =
+  let rng = Random.State.make [| 34 |] in
+  let random n = Random.State.int rng n in
+  let binary n = String.init n (fun _ -> "\000\255".[random 2]) in
+  let lengths = [| 17; 31; 32; 33; 63; 64; 65; 128 |] in
+  for case = 0 to 63 do
+    let n = lengths.(case / 2 mod Array.length lengths) in
+    let period =
+      if case mod 2 = 0 then
+        1 + random 7
+      else
+        n - 1 - random (n / 2)
+    in
+    let pattern = binary period in
+    let term = String.init n (fun i -> pattern.[i mod period]) in
+    let miss at =
+      let bytes = Bytes.of_string term in
+      Bytes.set bytes at '\001';
+      Bytes.to_string bytes
+    in
+    let prefix = binary (random 32) ^ miss (n / 2) ^ miss (n - 1) in
+    let body =
+      if case mod 3 = 0 then
+        prefix ^ String.sub term 0 (n - 1)
+      else
+        prefix ^ String.sub term 0 period ^ term ^ term
+    in
+    let len = String.length body in
+    let rec first i =
+      if i + n > len then
+        None
+      else if String.sub body i n = term then
+        Some i
+      else
+        first (i + 1)
+    in
+    let found = first 0 in
+    let stop = Option.value found ~default:len in
+    let input = "!" ^ body in
+    let run name window expected scan =
+      let name =
+        Printf.sprintf "%s case %d (length %d, period %d)" name case n period
+      in
+      let parser at_most () =
+        Parseff.literal "!";
+        let result = scan at_most in
+        Parseff.literal term;
+        Parseff.skip_while (fun _ -> true);
+        result
+      in
+      let expected =
+        match found with
+        | Some _ ->
+            Value expected
+        | None ->
+            Failed (len + 1, "expected delimiter, found end of input")
+      in
+      check ~backtrack_window:window name expected input (parser None);
+      check ~backtrack_window:window (name ^ " at limit") expected input
+        (parser (Some stop));
+      if stop > 0 then
+        check_limit (name ^ " over limit") ~limit:(stop - 1)
+          ~range:(1, stop + 1)
+          input
+          (parser (Some (stop - 1)))
+    in
+    run "take_until" (stop + n) (String.sub body 0 stop) (fun at_most ->
+        Parseff.take_until ?at_most ~label:"delimiter" term
+    );
+    run "skip_until" n
+      (string_of_int (stop + 1))
+      (fun at_most ->
+        Parseff.skip_until ?at_most ~label:"delimiter" term;
+        string_of_int (Parseff.position ())
+      )
+  done
+
 let test_inside_or () =
   let parser () =
     Parseff.literal "/*";
@@ -342,6 +419,7 @@ let () =
           test_case "terminator at start" `Quick test_terminator_at_start;
           test_case "invalid arguments" `Quick test_invalid_arguments;
           test_case "at_most" `Quick test_at_most;
+          test_case "long overlapping terminators" `Quick test_long_terminators;
           test_case "inside or_" `Quick test_inside_or;
           test_case "long comment in a small window" `Quick
             test_long_comment_window;

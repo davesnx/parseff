@@ -69,6 +69,27 @@ let bench_utf8_take_while_mixed () =
   | Error _ ->
       failwith "bench_utf8_take_while_mixed failed"
 
+let long_scan_cases =
+  let not_newline u = Uchar.to_int u <> 0x0A in
+  let cases kind input =
+    let case minimum parser =
+      let name = Printf.sprintf "%s min=%d" kind minimum in
+      Bench_case.make ~name ~iterations:10000L (fun () ->
+          match Parseff.parse input parser with
+          | Ok _ ->
+              ()
+          | Error e ->
+              failwith (Parseff.error_message e)
+      )
+    in
+    [
+      case 0 (fun () -> Parseff.Utf8.take_while not_newline);
+      case 1 (fun () -> Parseff.Utf8.take_while ~at_least:1 not_newline);
+    ]
+  in
+  cases "ASCII" (String.make 32768 'x')
+  @ cases "mixed" (String.concat "" (List.init 4096 (fun _ -> "abcé世")))
+
 let bench_utf8_skip_while_ascii () =
   match
     Parseff.parse ascii_for_take (fun () ->
@@ -132,7 +153,7 @@ let () =
         bench_byte_skip_while_ascii;
     ]
   in
-  let all_cases = codepoint_cases @ scanning_cases in
+  let all_cases = codepoint_cases @ scanning_cases @ long_scan_cases in
   for _ = 1 to 1000 do
     List.iter Bench_case.run all_cases
   done;
@@ -142,6 +163,7 @@ let () =
   let codepoint_section = run_section "Codepoint checks" codepoint_cases in
 
   let scanning_section = run_section "Scanning" scanning_cases in
+  let long_section = run_section "Utf8.take_while (32 KiB)" long_scan_cases in
   Bench_report.write_gc_quick_artifacts ~artifact_name:"bench_utf8"
     ~bench_name:"UTF-8 Parsing Benchmarks"
-    [ codepoint_section; scanning_section ]
+    [ codepoint_section; scanning_section; long_section ]
