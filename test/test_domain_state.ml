@@ -32,10 +32,11 @@ let check_ok what expected = function
       Alcotest.fail (what ^ ": parse failed")
 
 let raises_outside_parse () =
-  match Parseff.char 'a' with _ -> false | exception _ -> true
+  match Parseff.position () with _ -> false | exception _ -> true
 
 let test_switch_during_parse () =
   check_ok "before any domain" ("a", "1") (Parseff.parse "a;1\n" fields);
+  Alcotest.(check bool) "idle on the first domain" true (raises_outside_parse ());
   let result =
     Parseff.parse "x;1\ny;2\n" (fun () ->
         let first = fields () in

@@ -213,11 +213,11 @@ let test_scan_success () =
   check "Slice.take_while inside within" 4. "abc " (fun () ->
       Parseff.within 3 slice_word
   );
-  check "skip_while_in" 2. "abc " (fun () -> Parseff.skip_while_in set);
+  check "skip_while_in" 0. "abc " (fun () -> Parseff.skip_while_in set);
   check "skip_while ~at_least" 0. "abc " (fun () ->
       Parseff.skip_while ~at_least:2 word
   );
-  check "skip_while_in ~at_least" 2. "abc " (fun () ->
+  check "skip_while_in ~at_least" 0. "abc " (fun () ->
       Parseff.skip_while_in ~at_least:2 set
   );
   check "Slice.take_while" 4. "abc " (fun () -> Parseff.Slice.take_while word);
@@ -241,7 +241,7 @@ let test_scan_success () =
   check "Iter.take_while" 8. "abc " (fun () ->
       Parseff.Iter.take_while word ignore_piece
   );
-  check "Iter.take_while_in" 10. "abc " (fun () ->
+  check "Iter.take_while_in" 8. "abc " (fun () ->
       Parseff.Iter.take_while_in set ignore_piece
   );
   check "take_while ~at_most" 2. "abc " (fun () ->
@@ -250,8 +250,15 @@ let test_scan_success () =
   check "skip_while ~at_most" 0. "abc " (fun () ->
       Parseff.skip_while ~at_most:8 word
   );
-  check "skip_while_in ~at_most" 2. "abc " (fun () ->
+  check "skip_while_in ~at_most" 0. "abc " (fun () ->
       Parseff.skip_while_in ~at_most:8 set
+  );
+  check "take_while_in" 2. "abc " (fun () -> Parseff.take_while_in set);
+  check "take_while_in bounded" 2. "abc " (fun () ->
+      Parseff.take_while_in ~at_least:1 ~at_most:8 set
+  );
+  check "Slice.take_while_in bounded" 4. "abc " (fun () ->
+      Parseff.Slice.take_while_in ~at_least:1 ~at_most:8 set
   );
   check "Slice.take_while ~at_most" 4. "abc " (fun () ->
       Parseff.Slice.take_while ~at_most:8 word

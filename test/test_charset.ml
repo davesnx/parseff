@@ -79,6 +79,38 @@ let test_at_most () =
   let got = run (fun () -> Parseff.take_while_in ~at_most:4 field) exact in
   Alcotest.(check string) "at the limit" "Ok \"aaaa\" at 4" (show got)
 
+let test_split_limit () =
+  let value = "abcdefg\t\128ijklmno" in
+  let n = String.length value in
+  let parse last =
+    let t =
+      Parseff.Push.parse (fun () -> Parseff.take_while_in ~at_most:n field)
+    in
+    ( match Parseff.Push.feed t value with
+    | Await ->
+        ()
+    | Done _ ->
+        Alcotest.fail "the next byte decides the limit"
+    );
+    match Parseff.Push.feed t last with
+    | Done r ->
+        r
+    | Await ->
+        Alcotest.fail "read beyond the deciding byte"
+  in
+  Alcotest.(check (result (pair string string) string))
+    "DEL terminates the value"
+    (Ok (value, "\127rest"))
+    (Result.map_error Parseff.error_message (parse "\127rest"));
+  match parse "xrest" with
+  | Error e ->
+      Alcotest.(check (pair int int))
+        "overflow"
+        (0, n + 1)
+        (e.range.start, e.range.stop)
+  | Ok _ ->
+      Alcotest.fail "accepted an overlong value"
+
 let test_invalid_at_most () =
   let message =
     "Parseff.take_while_in: at_most must be at least 0 and at least at_least"
@@ -447,6 +479,7 @@ let () =
             test_matches_take_while;
           test_case "at_least" `Quick test_at_least;
           test_case "at_most" `Quick test_at_most;
+          test_case "split at the limit" `Quick test_split_limit;
           test_case "invalid at_most" `Quick test_invalid_at_most;
           test_case "skip and span" `Quick test_skip_and_span;
           test_case "iter" `Quick test_iter_pieces;

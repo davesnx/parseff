@@ -36,6 +36,25 @@ let test_of_string () =
     )
     lengths
 
+let test_to_string_at_offset () =
+  for offset = 0 to 7 do
+    for n = 0 to 65 do
+      let input =
+        String.init (offset + n) (fun i -> Char.chr (i * 131 land 255))
+      in
+      let parsed =
+        Parseff.parse input (fun () ->
+            let _ = Parseff.take offset in
+            Slice.to_string (Slice.take n)
+        )
+      in
+      Alcotest.(check (result string string))
+        (Printf.sprintf "%d bytes at %d" n offset)
+        (Ok (String.sub input offset n))
+        (Result.map_error Parseff.error_message parsed)
+    done
+  done
+
 let test_blit () =
   List.iter
     (fun offset ->
@@ -177,6 +196,8 @@ let () =
       ( "keys",
         [
           Alcotest.test_case "of_string" `Quick test_of_string;
+          Alcotest.test_case "to_string at offset" `Quick
+            test_to_string_at_offset;
           Alcotest.test_case "blit" `Quick test_blit;
           Alcotest.test_case "equal" `Quick test_equal;
           Alcotest.test_case "equal matches String.equal" `Quick
