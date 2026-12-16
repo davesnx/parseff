@@ -53,22 +53,36 @@ let report ?word ?region (error : Parseff.error) =
 
 let found (view : Lexer.view) = Lexer.found_tok view.tok
 
-let fail_at ?notes ?help (view : Lexer.view) msg : 'a =
+let edit start stop replacement =
+  { Parseff.target = { start; stop }; replacement }
+let insert p text = edit p p text
+
+let comparison (view : Lexer.view) =
+  match view.tok with
+  | Lexer.Sym Lexer.Assign ->
+      [ edit view.start view.stop "==" ]
+  | _ ->
+      []
+
+let fail_at ?notes ?help ?proposals (view : Lexer.view) msg : 'a =
   match view.tok with
   | Lexer.Eof ->
-      Lexer.error ~from:(Lexer.prev_stop ()) ?notes ?help ~eof:true msg
+      Lexer.error ~from:(Lexer.prev_stop ()) ?notes ?help ?proposals ~eof:true
+        msg
   | _ ->
-      Lexer.error ~from:view.start ~upto:view.stop ?notes ?help msg
+      Lexer.error ~from:view.start ~upto:view.stop ?notes ?help ?proposals msg
 
-let error_at_view ?notes ?help (view : Lexer.view) msg =
+let error_at_view ?notes ?help ?proposals (view : Lexer.view) msg =
   match view.tok with
   | Lexer.Eof ->
-      Lexer.make_error ~from:(Lexer.prev_stop ()) ?notes ?help ~eof:true msg
+      Lexer.make_error ~from:(Lexer.prev_stop ()) ?notes ?help ?proposals
+        ~eof:true msg
   | _ ->
-      Lexer.make_error ~from:view.start ~upto:view.stop ?notes ?help msg
+      Lexer.make_error ~from:view.start ~upto:view.stop ?notes ?help ?proposals
+        msg
 
-let soft_at ?word ?region ?notes ?help view msg =
-  report ?word ?region (error_at_view ?notes ?help view msg)
+let soft_at ?word ?region ?notes ?help ?proposals view msg =
+  report ?word ?region (error_at_view ?notes ?help ?proposals view msg)
 
 (* [Parseff.expected_token] fails at the position and quotes the token's
    bytes, but [found] names an invalid token, shows a string by its value, and
@@ -89,15 +103,17 @@ let quoted_as_written (view : Lexer.view) =
 
 (* An expected item merges with the others at the token. At end of input,
    [fail_at] points after the token before, so the excerpt shows its line. *)
-let expected ?notes ?help (view : Lexer.view) label : 'a =
+let expected ?notes ?help ?proposals (view : Lexer.view) label : 'a =
   if quoted_as_written view then
-    Parseff.expected_token ?notes ?help ~upto:view.stop label
+    Parseff.expected_token ?notes ?help ?proposals ~upto:view.stop label
   else
-    fail_at ?notes ?help view
+    fail_at ?notes ?help ?proposals view
       (Printf.sprintf "expected %s, found %s" label (found view))
 
-let soft_expected ?region ?help view label =
-  match Parseff.capture (fun () -> (expected ?help view label : unit)) with
+let soft_expected ?region ?help ?proposals view label =
+  match
+    Parseff.capture (fun () -> (expected ?help ?proposals view label : unit))
+  with
   | Error error ->
       report ?region error
   | Ok () ->
@@ -465,7 +481,9 @@ let missing_end opener =
         ([ base ], None)
   in
   let view = Lexer.view () in
-  soft_at ~word:`End ~region:opener.at.start ~notes ?help view
+  soft_at ~word:`End ~region:opener.at.start ~notes ?help
+    ~proposals:[ insert (Lexer.prev_stop ()) " end" ]
+    view
     (Printf.sprintf "expected \"end\" to close the \"%s\" at %s, found %s"
        opener.kind (loc opener.at.start) (found view)
     )
@@ -490,11 +508,26 @@ let one_of_text = function
 
 let line_of offset = Lexer.line_index offset
 
-let unclosed ~(opener : range) ~what what_expected =
+let quote_char char = Lexer.quote (String.make 1 char)
+
+let unclosed ~(opener : range) ~what chars =
   let view = Lexer.view () in
   let caret =
     match view.tok with Lexer.Eof -> Lexer.prev_stop () | _ -> view.start
   in
+  let proposals =
+    List.concat_map
+      (fun c ->
+        let text = String.make 1 c in
+        match view.tok with
+        | Lexer.Eof ->
+            [ insert caret text ]
+        | _ ->
+            [ insert caret text; edit caret view.stop text ]
+      )
+      chars
+  in
+  let what_expected = one_of_text (List.map quote_char chars) in
   let notes =
     let on_later_line = line_of caret > line_of opener.start in
     if on_later_line then
@@ -507,12 +540,10 @@ let unclosed ~(opener : range) ~what what_expected =
     else
       []
   in
-  expected ~notes view
+  expected ~notes ~proposals view
     (Printf.sprintf "%s in the %s that starts at %s" what_expected what
        (loc opener.start)
     )
-
-let quote_char char = Lexer.quote (String.make 1 char)
 
 let close_sym ~opener ~what closer =
   match peek () with
@@ -521,7 +552,7 @@ let close_sym ~opener ~what closer =
       Lexer.sym1 ();
       { start; stop = start + 1 }
   | _ ->
-      unclosed ~opener ~what (quote_char closer)
+      unclosed ~opener ~what [ closer ]
 
 (* A separator ([sep1] or [sep2]) gives [-1], the closer gives its stop. *)
 let sep_or_close ~opener ~what sep1 sep2 closer =
@@ -540,8 +571,7 @@ let sep_or_close ~opener ~what sep1 sep2 closer =
         else
           [ sep1; sep2 ]
       in
-      let expected_chars = List.map quote_char (seps @ [ closer ]) in
-      unclosed ~opener ~what (one_of_text expected_chars)
+      unclosed ~opener ~what (seps @ [ closer ])
 
 let unary_priority = 12
 
@@ -1353,6 +1383,7 @@ and expect_lead kw opener =
   let missing ~from ~upto =
     report ~region:opener.at.start
       (Lexer.make_error ~from ~upto
+         ~proposals:[ insert from (" " ^ name) ]
          ~help:
            (Printf.sprintf "add \"%s\" at the end of %s" name
               (what_header opener.kind)
@@ -1363,6 +1394,7 @@ and expect_lead kw opener =
   in
   let unexpected view =
     soft_expected ~region:opener.at.start ?help:(token_hint view) view
+      ~proposals:(insert view.start (name ^ " ") :: comparison view)
       (Printf.sprintf "\"%s\" after %s" name (what_header opener.kind))
   in
   match peek () with
@@ -1498,7 +1530,8 @@ and simple_sym () =
       | Lexer.Sym Lexer.Dcolon ->
           label_stat start view
       | _ ->
-          expected ?help:(statement_help view) view "a statement"
+          expected ?help:(statement_help view) ~proposals:(comparison view) view
+            "a statement"
     )
 
 and stray word start stop opener =

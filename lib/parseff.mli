@@ -75,6 +75,10 @@ type range = { start : int; stop : int }
 (** Half-open byte range from [start] (inclusive) to [stop] (exclusive), with
     [start <= stop]. *)
 
+type proposal = { target : range; replacement : string }
+(** An unverified edit in original input bytes. The target can differ from the
+    error range. An empty target inserts; an empty replacement deletes. *)
+
 type expected = private
   | Char of Uchar.t  (** A specific character, printed as ['x']. *)
   | Literal of string  (** A literal string, printed as ["abc"]. *)
@@ -171,6 +175,11 @@ type error = private {
   contexts : context list;  (** Open constructs, outermost first. *)
   notes : note list;
   help : string option;  (** Text passed via [~help]. *)
+  proposals : proposal list;
+      (** Distinct edits from the retained failure in merge order, not ranked.
+          Tied [Expected] failures combine edits. More than eight distinct edits
+          suppress the whole list. Neither parsing nor rendering tries an edit.
+          Check bounds against the original input before replay. *)
   excerpt : excerpt;
 }
 (** Structured parse error or diagnostic. Match on [kind] to inspect it, or
@@ -554,8 +563,14 @@ val sep_by_take : ws:(char -> bool) -> sep:char -> (char -> bool) -> string list
     its leading whitespace without consuming them. *)
 
 val fail :
-  ?from:int -> ?upto:int -> ?notes:note list -> ?help:string -> string -> 'a
-(** [fail ?from ?upto ?notes ?help msg] fails with [Failed msg].
+  ?from:int ->
+  ?upto:int ->
+  ?notes:note list ->
+  ?help:string ->
+  ?proposals:proposal list ->
+  string ->
+  'a
+(** [fail ?from ?upto ?notes ?help ?proposals msg] fails with [Failed msg].
 
     - [~from] and [~upto] set the error byte range (both default to the current
       position; swapped if [from > upto]). Raises [Invalid_argument] if
@@ -563,6 +578,8 @@ val fail :
     - [~notes] attaches {!type:note} annotations; [~help] appends a [* help:]
       line in {!render_error}. Raises [Invalid_argument] if a note's [at] has a
       negative [start] or [stop]; swaps them if [start > stop].
+    - [~proposals] attaches unverified edits. Negative or reversed targets raise
+      [Invalid_argument].
     - Participates in backtracking like any primitive: {!or_}, {!many},
       {!optional}, and folds rewind and try the next option. Call {!cut} before
       [fail] to make the failure final for the enclosing construct.
@@ -592,11 +609,12 @@ val error :
   ?upto:int ->
   ?notes:note list ->
   ?help:string ->
+  ?proposals:proposal list ->
   custom_error ->
   'a
-(** [error ?from ?upto ?notes ?help e] fails with [Custom e]. Parameters,
-    backtracking, precedence over [Expected], and {!expect} pass-through follow
-    the same rules as {!fail}.
+(** [error ?from ?upto ?notes ?help ?proposals e] fails with [Custom e].
+    Parameters, backtracking, precedence over [Expected], and {!expect}
+    pass-through follow the same rules as {!fail}.
 
     {@ocaml[
     type custom_error += Out_of_range of int | Negative of int
@@ -612,10 +630,15 @@ val error :
     ]} *)
 
 val expected_token :
-  ?help:string -> ?notes:note list -> upto:int -> string -> 'a
-(** [expected_token ?help ?notes ~upto label] fails at the current position with
-    [expected <label>] over the bytes up to [upto]: a token that a separate
-    lexer found, or any range the parser scanned.
+  ?help:string ->
+  ?notes:note list ->
+  ?proposals:proposal list ->
+  upto:int ->
+  string ->
+  'a
+(** [expected_token ?help ?notes ?proposals ~upto label] fails at the current
+    position with [expected <label>] over the bytes up to [upto]: a token that a
+    separate lexer found, or any range the parser scanned.
 
     - [found] quotes those bytes (cut at 32 bytes with [...]) and the error
       range covers them. Both stop at the end of the input, or on a stream after
@@ -627,6 +650,9 @@ val expected_token :
       decides [found].
     - [~help] and [~notes] work like {!fail}. When several failures at the error
       position pass them, the first ones are kept.
+    - [~proposals] works like {!fail}. {!expect} preserves these edits when
+      relabeling. Each edit keeps its own target, even when the widest token
+      sets the error range.
     - Raises [Invalid_argument] if [upto < position ()].
 
     {@ocaml[

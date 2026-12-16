@@ -287,9 +287,246 @@ let test_stream () =
     "stops before a character not read in full" "2-3 expected 'in', found 'y'"
     (stream [ "x "; "y\xc3"; "\xa9z" ] (after_take 2 6))
 
+let edit start stop replacement = { target = { start; stop }; replacement }
+let a = edit 0 0 "a"
+let b = edit 0 3 "b"
+let proposed p () =
+  expected_token ~proposals:[ p ] ~upto:p.target.stop p.replacement
+
+let edits label expected (e : error) =
+  let show p = (p.target.start, p.target.stop, p.replacement) in
+  Alcotest.(check (list (triple int int string)))
+    label (List.map show expected)
+    (List.map show e.proposals)
+
+let failure p = Result.get_error (parse "xyz" p)
+
+let test_proposal_ties () =
+  let e =
+    failure (fun () ->
+        expect "word" (fun () ->
+            one_of
+              [
+                proposed a;
+                (fun () -> look_ahead (proposed b));
+                (fun () ->
+                  expected_token ~help:"first" ~proposals:[ a ] ~upto:1 "other"
+                );
+                (fun () -> expected_token ~help:"second" ~upto:1 "other");
+              ]
+        )
+    )
+  in
+  edits "independent widths, deduplicated" [ a; b ] e;
+  Alcotest.(check (option string)) "first hint" (Some "first") e.help;
+  Alcotest.(check string)
+    "relabel" "expected word, found 'xyz'" (error_message e);
+  let literals = List.init 70 (fun i () -> literal (string_of_int i)) in
+  edits "relabel overflow without hints" [ a ]
+    (failure (fun () ->
+         expect "word" (fun () -> one_of (literals @ [ proposed a ]))
+     )
+    );
+  let eight = List.init 8 (fun i -> edit 0 0 (string_of_int i)) in
+  let tied () = one_of (List.map proposed (eight @ eight)) in
+  edits "eight distinct" eight (failure tied);
+  edits "overflow survives relabel and merge" []
+    (failure (fun () ->
+         or_ (proposed b) (fun () ->
+             look_ahead (fun () ->
+                 expect "word" (fun () ->
+                     one_of [ tied; proposed a; proposed b ]
+                 )
+             )
+         )
+     )
+    )
+
+type custom_error += Test_proposal
+
+let test_proposal_priority () =
+  edits "custom failure beats expectation" [ b ]
+    (failure (fun () ->
+         or_ (proposed a) (fun () -> error ~proposals:[ b ] Test_proposal)
+     )
+    );
+  edits "first explicit failure wins" [ a ]
+    (failure (fun () ->
+         one_of
+           [
+             (fun () -> fail ~proposals:[ a ] "first");
+             (fun () -> fail ~proposals:[ b ] "second");
+             proposed b;
+           ]
+     )
+    );
+  edits "no inheritance by fail" []
+    (failure (fun () -> or_ (proposed a) (fun () -> fail "stop")));
+  edits "deeper failure wins" []
+    (failure (fun () ->
+         or_ (proposed a) (fun () ->
+             literal "x";
+             literal "z"
+         )
+     )
+    );
+  edits "shallower failure cannot add edits" []
+    (failure (fun () ->
+         or_
+           (fun () ->
+             literal "x";
+             literal "z"
+           )
+           (proposed a)
+     )
+    );
+  List.iter
+    (fun p ->
+      Alcotest.check_raises "invalid target"
+        (Invalid_argument "Parseff.expected_token: invalid proposal target")
+        (fun () ->
+          let _ = failure (proposed p) in
+          ()
+      )
+    )
+    [ edit (-1) 0 "x"; edit 2 1 "x" ]
+
+let test_proposal_scopes () =
+  edits "captured failure stays separate" [ b ]
+    (failure (fun () ->
+         edits "captured" [ a ] (Result.get_error (capture (proposed a)));
+         proposed b ()
+     )
+    );
+  edits "negative lookahead" [ b ]
+    (failure (fun () ->
+         not_followed_by (proposed a);
+         proposed b ()
+     )
+    );
+  edits "successful lookahead" [ b ]
+    (failure (fun () ->
+         let _ = look_ahead (fun () -> optional (proposed a)) in
+         proposed b ()
+     )
+    );
+  let branch seal () =
+    or_ (proposed a) (fun () ->
+        seal ();
+        proposed b ()
+    )
+  in
+  edits "commit discards sibling" [ b ] (failure (branch commit));
+  edits "cut keeps sibling" [ a; b ] (failure (branch cut));
+  edits "outside a choice commit is inert" [ a; b ]
+    (failure (fun () ->
+         let _ = optional (proposed a) in
+         commit ();
+         proposed b ()
+     )
+    )
+
+let test_proposal_recovery () =
+  let diagnostics = Diagnostics.create () in
+  let missing p = require (proposed p) (fun _ -> ()) in
+  let p () =
+    missing a;
+    missing b;
+    advance_to 3
+  in
+  let () = Result.get_ok (parse ~diagnostics "xyz" p) in
+  ( match Diagnostics.to_list diagnostics with
+  | [ first; second ] ->
+      edits "first at same byte" [ a ] first;
+      edits "second at same byte" [ b ] second
+  | _ ->
+      Alcotest.fail "expected two diagnostics"
+  );
+  let p () =
+    or_
+      (fun () ->
+        missing a;
+        literal "z"
+      )
+      (fun () -> literal "xyz")
+  in
+  let () = Result.get_ok (parse ~diagnostics "xyz" p) in
+  Alcotest.(check int)
+    "clean alternative" 0
+    (List.length (Diagnostics.to_list diagnostics));
+  let attempts = ref 0 and recoveries = ref 0 in
+  let item () =
+    incr attempts;
+    require (proposed a) (fun _ -> incr recoveries);
+    literal "z"
+  in
+  let replay () =
+    let _ = many item in
+    literal "xyz"
+  in
+  let () = Result.get_ok (parse ~diagnostics "xyz" replay) in
+  Alcotest.(check (triple int int int))
+    "retry without recovery discards the recorded diagnostic" (2, 1, 0)
+    (!attempts, !recoveries, List.length (Diagnostics.to_list diagnostics));
+  let tied () =
+    let _ = optional (proposed a) in
+    missing b;
+    advance_to 3
+  in
+  let () = Result.get_ok (parse ~diagnostics "xyz" tied) in
+  ( match Diagnostics.to_list diagnostics with
+  | [ e ] ->
+      edits "require merges its own failure before saved failures" [ b; a ] e
+  | _ ->
+      Alcotest.fail "expected one diagnostic"
+  );
+  edits "commit clears held error" [ b ]
+    (Result.get_error
+       (parse ~diagnostics "xyz" (fun () ->
+            or_ (proposed a) (fun () ->
+                commit ();
+                proposed b ()
+            )
+        )
+       )
+    )
+
+let test_proposal_stream () =
+  let p () =
+    let _ = optional (proposed b) in
+    let _ = look_ahead (fun () -> literal "xy") in
+    proposed a ()
+  in
+  edits "source" [ b; a ]
+    (Result.get_error
+       (Source.parse (Source.of_seq (List.to_seq [ "x"; "y" ])) p)
+    );
+  let t = Push.parse p in
+  ( match Push.feed t "x" with
+  | Await ->
+      ()
+  | Done _ ->
+      Alcotest.fail "expected suspension"
+  );
+  edits "independent parse" [] (failure (token 1 "plain"));
+  match Push.feed t "y" with
+  | Done (Error e) ->
+      edits "resumed" [ b; a ] e
+  | _ ->
+      Alcotest.fail "expected failure"
+
 let () =
   Alcotest.run "expected_token"
     [
+      ( "proposals",
+        [
+          Alcotest.test_case "ties" `Quick test_proposal_ties;
+          Alcotest.test_case "priority" `Quick test_proposal_priority;
+          Alcotest.test_case "scopes" `Quick test_proposal_scopes;
+          Alcotest.test_case "recovery" `Quick test_proposal_recovery;
+          Alcotest.test_case "streaming" `Quick test_proposal_stream;
+        ]
+      );
       ( "expected_token",
         [
           Alcotest.test_case "merges with other expected items" `Quick

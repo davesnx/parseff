@@ -137,6 +137,8 @@ let span_equal a b =
 type location = { offset : int; line : int; byte_col : int }
 type range_data = { start : int; stop : int }
 type note_data = { at : range_data option; text : string }
+type proposal = { target : range_data; replacement : string }
+type proposal_set = Bounded of proposal list | Overflow
 
 type endian = Big | Little
 
@@ -153,6 +155,7 @@ type fail_extra = {
   upto : int;
   notes : note_data list;
   help : string option;
+  proposals : proposal_set;
 }
 
 let no_end = max_int
@@ -166,6 +169,7 @@ type over = {
   mutable oclip : int;
   mutable ohelp : string option;
   mutable onotes : note_data list;
+  mutable oproposals : proposal_set;
 }
 
 type far_extra =
@@ -374,6 +378,7 @@ type error = {
   contexts : context list;
   notes : note list;
   help : string option;
+  proposals : proposal list;
   excerpt : excerpt;
 }
 
@@ -1917,6 +1922,7 @@ let[@inline never] far_overflow f k s =
               oclip = 0;
               ohelp = None;
               onotes = [];
+              oproposals = Bounded [];
             }
           in
           f.extra <- Over o;
@@ -2009,11 +2015,47 @@ let far_clip f =
   | _ ->
       no_end
 
-(* The help and notes of an [Expected] failure live in its [Over] record, so
-   that failures without them cost nothing. The first ones at a position win. *)
-let far_has_hint o = o.ohelp != None || o.onotes != []
+(* Overflow must survive merges: a later tie cannot turn an incomplete
+   set into an apparently unique proposal. *)
+let add_proposal acc edit =
+  match acc with
+  | Overflow ->
+      Overflow
+  | Bounded edits ->
+      if List.mem edit edits then
+        acc
+      else if List.length edits = 8 then
+        Overflow
+      else
+        Bounded (edits @ [ edit ])
 
-let hint_over pos help notes =
+let merge_proposals left right =
+  match (left, right) with
+  | Overflow, _ | _, Overflow ->
+      Overflow
+  | Bounded [], _ ->
+      right
+  | _, Bounded edits ->
+      List.fold_left add_proposal left edits
+
+let rec check_targets name = function
+  | [] ->
+      ()
+  | edit :: rest ->
+      if edit.target.start < 0 || edit.target.stop < edit.target.start then
+        invalid_arg (name ^ ": invalid proposal target");
+      check_targets name rest
+
+let check_proposals name edits =
+  check_targets name edits;
+  List.fold_left add_proposal (Bounded []) edits
+
+let proposal_list = function Bounded edits -> edits | Overflow -> []
+
+let far_has_hint o = o.ohelp != None || o.onotes != []
+let far_has_metadata o = far_has_hint o || o.oproposals <> Bounded []
+
+let hint_over pos help notes proposals =
   {
     opos = pos;
     oitems = [];
@@ -2023,18 +2065,21 @@ let hint_over pos help notes =
     oclip = 0;
     ohelp = help;
     onotes = notes;
+    oproposals = proposals;
   }
 
 let[@inline never] far_add_hint f help notes =
-  if f.special = 0 then
-    match f.extra with
-    | Over o when o.opos = f.pos ->
-        if not (far_has_hint o) then begin
-          o.ohelp <- help;
-          o.onotes <- notes
-        end
-    | _ ->
-        f.extra <- Over (hint_over f.pos help notes)
+  match f.extra with
+  | Over o when o.opos = f.pos ->
+      if not (far_has_hint o) then begin
+        o.ohelp <- help;
+        o.onotes <- notes
+      end;
+      o
+  | _ ->
+      let o = hint_over f.pos help notes (Bounded []) in
+      f.extra <- Over o;
+      o
 
 let[@inline] token_width w k =
   if is_token_kind k then
@@ -2080,8 +2125,8 @@ let far_relabel f n0 o0 label =
   | Some o ->
       if n0 < far_total_capacity then
         f.extra <-
-          ( if far_has_hint o then
-              Over (hint_over f.pos o.ohelp o.onotes)
+          ( if far_has_metadata o then
+              Over (hint_over f.pos o.ohelp o.onotes o.oproposals)
             else
               No_extra
           )
@@ -2133,11 +2178,15 @@ let[@inline always] fail_str st p k s =
 
 let[@inline never] fail_str_cold st p k s = fail_str st p k s
 
-let[@inline never] fail_str_hint st p k s help notes =
+let[@inline never] fail_str_hint st p k s help notes proposals =
+  check_targets "Parseff.expected_token" proposals;
   try fail_str st p k s
   with Fail ->
     let f = st.far in
-    if f.pos = p then far_add_hint f help notes;
+    if f.pos = p && f.special = 0 then begin
+      let o = far_add_hint f help notes in
+      o.oproposals <- List.fold_left add_proposal o.oproposals proposals
+    end;
     raise_notrace Fail
 
 let special_user = 2
@@ -3081,6 +3130,7 @@ let[@inline never] clip_far st start limit =
               oclip = 0;
               ohelp = None;
               onotes = [];
+              oproposals = Bounded [];
             }
 
 let[@inline never] reclip_far st limit n0 p0 =
@@ -3209,7 +3259,9 @@ let[@inline never] fail_limit st ~from ~upto limit =
   cut_state st;
   st.pos <- pos;
   fail_user st upto
-    (Payload_limit (limit, { from; upto; notes = []; help = None }))
+    (Payload_limit
+       (limit, { from; upto; notes = []; help = None; proposals = Bounded [] })
+    )
 
 let[@inline never] scan_until st ~keep_from start stop pred =
   let p = ref start in
@@ -3503,27 +3555,30 @@ let[@inline] sep_by_take_span ~ws:ws_pred ~sep:sep_char take_pred =
   let st = get_state () in
   handle_sep_by_take_span st ws_pred sep_char take_pred
 
-let[@inline] fail ?from ?upto ?(notes = []) ?help msg =
+let[@inline] fail ?from ?upto ?(notes = []) ?help ?(proposals = []) msg =
   let from = range_bound "Parseff.fail" "from" from in
   let upto = range_bound "Parseff.fail" "upto" upto in
   let notes = check_notes "Parseff.fail" notes in
+  let proposals = check_proposals "Parseff.fail" proposals in
   let st = get_state () in
-  fail_user st st.pos (Payload_failure (msg, { from; upto; notes; help }))
+  fail_user st st.pos
+    (Payload_failure (msg, { from; upto; notes; help; proposals }))
 
-let[@inline] error ?from ?upto ?(notes = []) ?help e =
+let[@inline] error ?from ?upto ?(notes = []) ?help ?(proposals = []) e =
   let from = range_bound "Parseff.error" "from" from in
   let upto = range_bound "Parseff.error" "upto" upto in
   let notes = check_notes "Parseff.error" notes in
   let st = get_state () in
-  if from < 0 && upto < 0 && notes == [] && help == None then
+  if from < 0 && upto < 0 && notes == [] && help == None && proposals == [] then
     fail_user st st.pos (Payload e)
   else
-    fail_user st st.pos (Payload_ext (e, { from; upto; notes; help }))
+    let proposals = check_proposals "Parseff.error" proposals in
+    fail_user st st.pos (Payload_ext (e, { from; upto; notes; help; proposals }))
 
 let[@inline never] invalid_token_upto () =
   invalid_arg "Parseff.expected_token: upto precedes the position"
 
-let expected_token ?help ?(notes = []) ~upto label =
+let expected_token ?help ?(notes = []) ?(proposals = []) ~upto label =
   let st = get_state () in
   let p = st.pos in
   if upto < p then invalid_token_upto ();
@@ -3533,11 +3588,12 @@ let expected_token ?help ?(notes = []) ~upto label =
     else
       token_kind (imin (upto - p) (max_small_count - big_token_payload))
   in
-  if help == None && notes == [] then
+  if help == None && notes == [] && proposals == [] then
     fail_str_cold st p kind label
   else
     fail_str_hint st p kind label help
       (check_notes "Parseff.expected_token" notes)
+      proposals
 
 let[@inline always] record_diagnostic c st value =
   if st.diag == c.self then begin
@@ -3754,7 +3810,10 @@ let[@inline never] far_merge st saved =
       match far_over t with
       | Some o ->
           List.iter (fun (k, s) -> far_overflow saved k s) o.oitems;
-          if far_has_hint o then far_add_hint saved o.ohelp o.onotes
+          if far_has_metadata o then begin
+            let dst = far_add_hint saved o.ohelp o.onotes in
+            dst.oproposals <- merge_proposals dst.oproposals o.oproposals
+          end
       | None ->
           ()
     end;
@@ -7581,8 +7640,9 @@ let memory_location st pos =
     | None ->
         scan_location st.input ~from:0 ~lines:0 ~start:0 pos
 
-let build st ~last ~pos ?(notes = []) ?help ?(stack_limit = false) kind span
-    frames =
+let build st ~last ~pos ?(notes = []) ?help ?(proposals = Bounded [])
+    ?(stack_limit = false) kind span frames =
+  let proposals = proposal_list proposals in
   let contexts =
     List.map (fun (name, start, delimited) -> { name; start; delimited }) frames
   in
@@ -7629,6 +7689,7 @@ let build st ~last ~pos ?(notes = []) ?help ?(stack_limit = false) kind span
         contexts;
         notes;
         help;
+        proposals;
         excerpt =
           {
             shown = pending;
@@ -7672,6 +7733,7 @@ let build st ~last ~pos ?(notes = []) ?help ?(stack_limit = false) kind span
         contexts;
         notes;
         help;
+        proposals;
         excerpt =
           {
             shown;
@@ -7712,12 +7774,12 @@ let error_of_far ~last st outer =
       build st ~last ~pos (Custom e) { start = pos; stop = pos } frames
   | Payload_ext (e, x) when f.special = special_user ->
       let span = extras_span pos x in
-      build st ~last ~pos:span.start ~notes:x.notes ?help:x.help (Custom e) span
-        frames
+      build st ~last ~pos:span.start ~notes:x.notes ?help:x.help
+        ~proposals:x.proposals (Custom e) span frames
   | Payload_failure (m, x) when f.special = special_user ->
       let span = extras_span pos x in
-      build st ~last ~pos:span.start ~notes:x.notes ?help:x.help (Failed m) span
-        frames
+      build st ~last ~pos:span.start ~notes:x.notes ?help:x.help
+        ~proposals:x.proposals (Failed m) span frames
   | Payload_limit (limit, x) when f.special = special_user ->
       let span = extras_span pos x in
       build st ~last ~pos:span.start (Limit_exceeded { limit }) span frames
@@ -7729,14 +7791,14 @@ let error_of_far ~last st outer =
             frames
       | x :: xs, more ->
           let found, span = found_of_far st f pos in
-          let help, notes =
+          let help, notes, proposals =
             match far_over f with
             | Some o ->
-                (o.ohelp, o.onotes)
+                (o.ohelp, o.onotes, o.oproposals)
             | None ->
-                (None, [])
+                (None, [], Bounded [])
           in
-          build st ~last ~pos ~notes ?help
+          build st ~last ~pos ~notes ?help ~proposals
             (Expected { items = (x, xs); found; more })
             span frames
       end
@@ -7769,7 +7831,9 @@ let warn ?from ?upto ?(notes = []) ?help e =
   | No_sink ->
       ()
   | Sink c ->
-      let span = extras_span st.pos { from; upto; notes; help } in
+      let span =
+        extras_span st.pos { from; upto; notes; help; proposals = Bounded [] }
+      in
       let e =
         build st ~last:false ~pos:span.start ~notes ?help (Custom e) span
           (outer_contexts st span.start)

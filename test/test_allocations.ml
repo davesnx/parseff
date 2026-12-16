@@ -130,6 +130,17 @@ let test_stopping_failures () =
       Parseff.or_
         (fun () -> Parseff.expected_token ~help:"help" ~upto:3 "token")
         (fun () -> 'y')
+  );
+  check_words "or_ expected_token ~proposals, again at one position" 0.
+    (fun () ->
+      Parseff.or_
+        (fun () ->
+          Parseff.expected_token
+            ~proposals:
+              [ { target = { start = 0; stop = 0 }; replacement = "x" } ]
+            ~upto:3 "token"
+        )
+        (fun () -> 'y')
   )
 
 let test_literal_success () =
