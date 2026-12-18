@@ -27,12 +27,21 @@ let chunked input =
   )
 
 let test_mem_matches_predicate () =
+  let calls = Array.make 256 0 in
+  let set =
+    Parseff.Charset.of_predicate (fun c ->
+        let i = Char.code c in
+        calls.(i) <- calls.(i) + 1;
+        is_field_char c
+    )
+  in
   for i = 0 to 255 do
     let c = Char.chr i in
+    Alcotest.(check int) (Printf.sprintf "calls for byte %d" i) 1 calls.(i);
     Alcotest.(check bool)
       (Printf.sprintf "byte %d" i)
       (is_field_char c)
-      (Parseff.Charset.mem field c)
+      (Parseff.Charset.mem set c)
   done
 
 let test_matches_take_while () =
@@ -284,7 +293,16 @@ let check_scans ~name ~off set pred input =
         (stream size (fun () -> Parseff.take_while pred))
         (stream size (fun () -> Parseff.take_while_in set))
     )
-    [ 1; 5; 13 ]
+    [ 1; 5; 13; 19 ]
+
+let test_sparse_set () =
+  let pred = function 'a' | '-' | '\255' -> true | _ -> false in
+  let set = Parseff.Charset.of_predicate pred in
+  for len = 0 to 24 do
+    let prefix = "!" ^ String.init len (fun i -> "a-\255".[i mod 3]) in
+    check_scans ~name:"sparse EOF" ~off:1 set pred prefix;
+    check_scans ~name:"sparse stop" ~off:1 set pred (prefix ^ ":aaaaaaaa")
+  done
 
 let neighbours excluded =
   List.concat_map
@@ -441,6 +459,36 @@ let test_dense_false_matches () =
     check_scans ~name:"dense false matches" ~off set pred input
   done
 
+let test_repeated_exceptions () =
+  let pred c = c = '\000' || c = '\t' || (c >= ' ' && c <> '\127') in
+  let set = Parseff.Charset.of_predicate pred in
+  let run = "\t\000\128\255\000\t x" in
+  for lane = 0 to 15 do
+    let prefix = String.make (16 + lane) 'x' in
+    List.iter
+      (fun stop ->
+        let input =
+          prefix ^ String.make 32 '\t' ^ run ^ run ^ String.make 16 '\000'
+          ^ stop ^ run ^ run
+        in
+        check_scans ~name:"repeated exceptions" ~off:0 set pred input
+      )
+      [ ""; "\001"; "\r"; "\127" ]
+  done
+
+let test_bounds_carry () =
+  let check = check_scans ~name:"bounds carry" ~off:0 field is_field_char in
+  for lane = 0 to 15 do
+    let gap = String.make lane 'x' in
+    let prefix = "\255~" ^ gap ^ String.make 32 '\t' in
+    List.iter
+      (fun suffix -> check (prefix ^ suffix))
+      [ ""; "\r\n"; "\127"; "\255~\t\000" ];
+    List.iter
+      (fun next -> check ("\255~" ^ next ^ gap ^ "\r" ^ String.make 32 '\t'))
+      [ "\t"; "\128"; "\255" ]
+  done
+
 (* A byte below the threshold borrows from the next byte of the word. That
    byte must still be flagged when it is ['\000'] and the threshold is high. *)
 let test_threshold_borrow () =
@@ -467,6 +515,25 @@ let test_threshold_borrow () =
     )
     sets
 
+let test_ascii_bounds () =
+  for upper = 124 to 128 do
+    let pred c = c = '\t' || c >= '\128' || (c >= ' ' && Char.code c < upper) in
+    let set = Parseff.Charset.of_predicate pred in
+    let name = Printf.sprintf "ASCII upper bound %d" upper in
+    let last = Char.chr (upper - 1) in
+    for off = 0 to 15 do
+      for byte = 0 to 255 do
+        let input =
+          "\t \255\128\255\t\128\255\255\255\255" ^ String.make 1 last
+          ^ "\t \255"
+          ^ String.make 1 (Char.chr byte)
+          ^ "\128\255\255\255\255\255\255\255\000\255\255\255\255\255\255\255"
+        in
+        check_scans ~name ~off set pred input
+      done
+    done
+  done
+
 let () =
   let open Alcotest in
   run "Charset"
@@ -484,12 +551,16 @@ let () =
           test_case "skip and span" `Quick test_skip_and_span;
           test_case "iter" `Quick test_iter_pieces;
           test_case "stream" `Quick test_stream;
+          test_case "sparse set" `Quick test_sparse_set;
           test_case "one excluded byte" `Quick test_one_excluded;
           test_case "two excluded bytes" `Quick test_two_excluded;
           test_case "random inputs" `Quick test_random_inputs;
           test_case "threshold sets" `Quick test_threshold_sets;
           test_case "dense false matches" `Quick test_dense_false_matches;
+          test_case "repeated exceptions" `Quick test_repeated_exceptions;
+          test_case "bounds carry" `Quick test_bounds_carry;
           test_case "threshold borrow" `Quick test_threshold_borrow;
+          test_case "ASCII bounds" `Quick test_ascii_bounds;
         ]
       );
     ]

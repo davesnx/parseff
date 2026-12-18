@@ -673,6 +673,24 @@ let test_inside_optional_seals () =
     "result" "error 4 expected digit or '!', found 'x'" (show r);
   Alcotest.(check int) "values" 2 !got
 
+let test_emit_after_recovery () =
+  let d = Parseff.Diagnostics.create () in
+  let emitted = ref 0 in
+  let result =
+    Parseff.parse ~diagnostics:d "xa" (fun () ->
+        Parseff.many (fun () ->
+            Parseff.recover ~sync:ignore
+              (fun () -> Parseff.fail "missing prefix")
+              (fun _ -> ());
+            Parseff.Iter.take 1 (fun _ -> incr emitted);
+            Parseff.fail "after output"
+        )
+    )
+  in
+  Alcotest.(check string) "failure" "error 2 after output" (show result);
+  Alcotest.(check int) "emitted once" 1 !emitted;
+  Alcotest.(check int) "recovery retained" 1 (Parseff.Diagnostics.length d)
+
 let raises_invalid name run =
   match run () with
   | _ ->
@@ -960,6 +978,8 @@ let () =
         [
           test_case "or_ is sealed" `Quick test_inside_or_seals;
           test_case "optional is sealed" `Quick test_inside_optional_seals;
+          test_case "output seals a recovered repetition" `Quick
+            test_emit_after_recovery;
           test_case "take_while_in in look_ahead raises" `Quick
             test_take_while_in_barrier;
           test_case "barriers raise" `Quick test_barriers_raise;

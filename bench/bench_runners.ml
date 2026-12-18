@@ -136,9 +136,14 @@ let http () =
   );
   bench "of_string" len 5000 request (source (fun () -> Source.of_string head));
   let buf = Bigstringaf.of_string ~off:0 ~len head in
-  let slices = [| (buf, 0, len) |] in
-  bench "of_bigstring_chunks" len 5000 request
-    (source (fun () -> Source.of_bigstring_chunks (reader slices)));
+  let bigstring size slices =
+    bench "of_bigstring_chunks" size 5000 request
+      (source (fun () -> Source.of_bigstring_chunks (reader slices)))
+  in
+  bigstring len [| (buf, 0, len) |];
+  List.iter
+    (fun size -> bigstring size [| (buf, 0, size); (buf, size, len - size) |])
+    [ len / 2; len - 1 ];
   bench "of_function" 4096 5000 request
     (source (fun () ->
          let pos = ref 0 in
@@ -233,6 +238,19 @@ let bulk name input =
     !n
   in
   let all = full take in
+  let size = 4096 in
+  let buf = Bigstringaf.of_string ~off:0 ~len input in
+  let slices =
+    Array.init
+      ((len + size - 1) / size)
+      (fun i ->
+        let off = i * size in
+        (buf, off, min size (len - off))
+      )
+  in
+  measure name "of_bigstring_chunks" input size 1 20 len (fun () ->
+      get (Source.parse (Source.of_bigstring_chunks (reader slices)) take)
+  );
   List.iter
     (fun size ->
       let chunks = split input size in
@@ -280,6 +298,21 @@ let pipeline count =
   )
 
 let () =
+  let after_domain = ref false in
+  Arg.parse
+    [
+      ( "--after-domain",
+        Arg.Set after_domain,
+        "Measure one worker after a second domain has parsed and exited"
+      );
+    ]
+    (fun arg -> raise (Arg.Bad ("unexpected argument: " ^ arg)))
+    "bench_runners [--after-domain]";
+  if !after_domain then begin
+    let other = Domain.spawn (fun () -> get (parse head Http.request_head)) in
+    if Domain.join other <> request then
+      failwith "HTTP request on second domain"
+  end;
   print_endline
     "case,runner,input_bytes,chunk_bytes,values_per_iteration,iterations,samples,median_ns_per_value,min_ns_per_value,max_ns_per_value,allocated_bytes_per_value,minor_words_per_value,MB_per_s";
   http ();

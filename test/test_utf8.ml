@@ -336,12 +336,12 @@ let check_all_splits input check =
   done
 
 let test_take_while_minimum_splits () =
-  let check ?frame at_least input calls expected =
+  let check ?frame ?at_most at_least input calls expected =
     check_all_splits input (fun mode run ->
         let id = Printf.sprintf "%s %S min=%d" mode input at_least in
         let seen = Buffer.create 16 in
         let scan () =
-          Parseff.Utf8.take_while ~at_least ~label:"word" (fun u ->
+          Parseff.Utf8.take_while ~at_least ?at_most ~label:"word" (fun u ->
               Buffer.add_utf_8_uchar seen u;
               Uchar.to_int u <> 0x21
           )
@@ -368,6 +368,13 @@ let test_take_while_minimum_splits () =
   in
   check 1 "" "" (Error (0, 0, "word"));
   check 1 "abc!x" "abc!" (Ok ("abc", 3));
+  for i = 0 to 7 do
+    let prefix = String.make i 'a' in
+    let word = prefix ^ "é世😀" in
+    check 0 (prefix ^ "!\xFFabcde") (prefix ^ "!") (Ok (prefix, i));
+    check 0 (word ^ "!abcde") (word ^ "!") (Ok (word, String.length word));
+    check 0 (prefix ^ "\xFFabcde") prefix (Error (i, i + 1, "valid UTF-8"))
+  done;
   check 2 "😀" "😀" (Error (4, 4, "word"));
   let mixed = "aé世😀" in
   List.iter
@@ -380,7 +387,44 @@ let test_take_while_minimum_splits () =
       check n "é\xFF" "é" (Error (2, 3, "valid UTF-8"));
       check n "é\xF0\x9F" "é" (Error (2, 3, "valid UTF-8"))
     )
-    [ 1; 2 ]
+    [ 1; 2 ];
+  let edges =
+    "\u{80}\u{7FF}\u{800}\u{D7FF}\u{E000}\u{FFFF}\u{10000}\u{3FFFF}\u{40000}\u{FFFFF}\u{100000}\u{10FFFF}"
+  in
+  List.iter
+    (fun at_most ->
+      check ?at_most 0 (edges ^ "!") (edges ^ "!") (Ok (edges, 40))
+    )
+    [ None; Some 12 ];
+  let invalid = Error (1, 2, "valid UTF-8") in
+  List.iter
+    (fun bytes ->
+      let input = "a" ^ bytes in
+      check 0 input "a" invalid;
+      check ~at_most:1 0 input "a" invalid
+    )
+    [
+      "\x80";
+      "\xC1\xBF";
+      "\xC2!";
+      "\xE0\x9F\xBF";
+      "\xED\xA0\x80";
+      "\xE1\x80!";
+      "\xF0\x8F\xBF\xBF";
+      "\xF4\x90\x80\x80";
+      "\xF5\x80\x80\x80";
+      "\xF0!\x80\x80";
+      "\xF1\x80!\x80";
+      "\xF1\x80\x80!";
+    ];
+  List.iter
+    (fun input ->
+      for frame = 2 to String.length input - 1 do
+        check ~frame 0 input "a" invalid;
+        check ~frame ~at_most:1 0 input "a" invalid
+      done
+    )
+    [ "aé"; "a世"; "a😀" ]
 
 let test_take_while_invalid_utf8 () =
   match

@@ -3,6 +3,7 @@ open Parseff
 type program =
   | Set of int * int
   | Fresh of int
+  | Warn
   | Check
   | Char of char
   | Fail
@@ -22,6 +23,8 @@ let rec show = function
       Printf.sprintf "Set (%d, %d)" i v
   | Fresh v ->
       Printf.sprintf "Fresh %d" v
+  | Warn ->
+      "Warn"
   | Check ->
       "Check"
   | Char c ->
@@ -57,11 +60,17 @@ type env = {
   initial : int array;
   mutable size : int;
   errors : Diagnostics.t;
+  mutable warnings : string list;
+  mutable emitted : int;
   mutable checks : int;
   mutable mismatch : string option;
 }
 
-type snapshot = { values : int array; count : int }
+type snapshot = {
+  values : int array;
+  count : int;
+  saved_warnings : string list;
+}
 
 let shared = Array.init 2 (fun _ -> Ref.create 0)
 
@@ -73,13 +82,21 @@ let make_env () =
     initial = Array.make capacity 0;
     size = 2;
     errors = Diagnostics.create ();
+    warnings = [];
+    emitted = 0;
     checks = 0;
     mismatch = None;
   }
 
-let save env = { values = Array.sub env.model 0 env.size; count = env.size }
+let save env =
+  {
+    values = Array.sub env.model 0 env.size;
+    count = env.size;
+    saved_warnings = env.warnings;
+  }
 
 let restore env s =
+  env.warnings <- s.saved_warnings;
   Array.blit s.values 0 env.model 0 s.count;
   Array.blit env.initial s.count env.model s.count (env.size - s.count)
 
@@ -109,6 +126,11 @@ let rec run env = function
         env.initial.(i) <- v;
         env.size <- i + 1
       end
+  | Warn ->
+      env.emitted <- env.emitted + 1;
+      let message = string_of_int env.emitted in
+      env.warnings <- message :: env.warnings;
+      warn (Warning.W message)
   | Check ->
       check env "Check"
   | Char c ->
@@ -199,7 +221,7 @@ let rec run env = function
 let generate rs =
   let int n = Random.State.int rs n in
   let leaf () =
-    match int 12 with
+    match int 14 with
     | 0 | 1 | 2 | 3 | 4 ->
         Set (int capacity, 1 + int 1000)
     | 5 ->
@@ -217,8 +239,10 @@ let generate rs =
         Fail
     | 10 ->
         Commit
-    | _ ->
+    | 11 ->
         Cut
+    | _ ->
+        Warn
   in
   let rec go depth =
     if depth = 0 then
@@ -290,6 +314,23 @@ let run_program ~streaming program input =
       parse ~consume:`Partial ~diagnostics:env.errors input top
   in
   check env "after the parse";
+  let count = Diagnostics.length env.errors in
+  let warnings = List.map Warning.text (Diagnostics.to_list env.errors) in
+  let entries = List.length warnings in
+  if count <> entries && env.mismatch = None then
+    env.mismatch <-
+      Some
+        (Printf.sprintf "collector reports %d diagnostics but has %d" count
+           entries
+        );
+  let expected = List.rev env.warnings in
+  if warnings <> expected && env.mismatch = None then
+    env.mismatch <-
+      Some
+        (Printf.sprintf "collector has [%s], the model has [%s]"
+           (String.concat "; " warnings)
+           (String.concat "; " expected)
+        );
   ( match result with
   | Ok () ->
       ()
@@ -304,11 +345,14 @@ let programs = 20_000
 let test_seed seed () =
   let rs = Random.State.make [| seed |] in
   let checks = ref 0 in
+  let retained = ref false and discarded = ref false in
   for n = 1 to programs do
     let program, input = generate rs in
     let streaming = n land 1 = 0 in
     let env = run_program ~streaming program input in
     checks := !checks + env.checks;
+    if env.warnings <> [] then retained := true;
+    if env.emitted > List.length env.warnings then discarded := true;
     match env.mismatch with
     | None ->
         ()
@@ -316,7 +360,9 @@ let test_seed seed () =
         Alcotest.failf "seed %d, program %d, streaming %b, input %S: %s\n%s"
           seed n streaming input message (show program)
   done;
-  Alcotest.(check bool) "the programs compared cells" true (!checks > programs)
+  Alcotest.(check bool) "the programs compared cells" true (!checks > programs);
+  Alcotest.(check bool) "retained warnings" true !retained;
+  Alcotest.(check bool) "discarded warnings" true !discarded
 
 let () =
   Alcotest.run "Ref model"

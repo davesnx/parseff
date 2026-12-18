@@ -329,6 +329,25 @@ let test_within () =
      )
     )
 
+let test_skip_whitespace () =
+  List.iter
+    (fun (mode, run) ->
+      List.iter
+        (fun (input, stop) ->
+          Alcotest.check (pos_in mode)
+            (Printf.sprintf "%s %S" mode input)
+            (Ok stop)
+            (outcome run input (fun () ->
+                 let _ = Parseff.char 'x' in
+                 Parseff.skip_whitespace ();
+                 Parseff.position ()
+             )
+            )
+        )
+        [ ("x", 1); ("x!", 1); ("x ", 2); ("x \t\r\n!", 5); ("x\t\012 ", 2) ]
+    )
+    modes
+
 let test_predicate_calls () =
   let input = "abcdefghijklmnop" in
   for n = 0 to String.length input do
@@ -358,6 +377,8 @@ let () =
             test_bytes_match_take_while;
           Alcotest.test_case "predicate called once in order" `Quick
             test_predicate_calls;
+          Alcotest.test_case "skip whitespace across refills" `Quick
+            test_skip_whitespace;
         ]
       );
       ( "utf8 scans",

@@ -67,6 +67,10 @@ let request_line () =
 let test_dropped_failures () =
   check_failed_parse "request line cut after 21 bytes" 120.
     "GET /index.html HTTP/" request_line;
+  let literal = String.make 1024 'x' in
+  check_failed_parse "literal mismatch at first byte" 120. "y" (fun () ->
+      Parseff.literal literal
+  );
   let line = String.make 39 'a' ^ "\n" in
   let input =
     String.concat "" (List.init 50 (fun _ -> line))
@@ -142,6 +146,43 @@ let test_stopping_failures () =
         )
         (fun () -> 'y')
   )
+
+let test_fresh_parse () =
+  let actual = words_per_call (fun () -> Parseff.parse "" Parseff.position) in
+  if actual > 20. then
+    Alcotest.failf "fresh parse allocated %.6f minor words, expected at most 20"
+      actual
+
+let test_choice_depth () =
+  let rec nest depth p =
+    if depth = 0 then
+      p
+    else
+      nest (depth - 1) (fun () -> Parseff.or_ p Parseff.position)
+  in
+  let check depth limit =
+    let parser = nest depth Parseff.position in
+    let words = words_per_call (fun () -> Parseff.parse "" parser) in
+    if words > limit then
+      Alcotest.failf
+        "choice depth %d allocated %.1f words, expected at most %.0f" depth
+        words limit
+  in
+  check 4 29.;
+  check 8 46.
+
+let test_context_reuse () =
+  let parser () =
+    for _ = 1 to 8 do
+      let _ = Parseff.context "field" Parseff.position in
+      let _ = Parseff.context ~delimited:true "value" Parseff.position in
+      ()
+    done
+  in
+  let actual = words_per_call (fun () -> Parseff.parse "" parser) in
+  if actual > 33. then
+    Alcotest.failf
+      "sibling contexts allocated %.6f minor words, expected at most 33" actual
 
 let test_literal_success () =
   List.iter
@@ -225,6 +266,12 @@ let test_scan_success () =
       Parseff.within 3 slice_word
   );
   check "skip_while_in" 0. "abc " (fun () -> Parseff.skip_while_in set);
+  let with_tabs =
+    Parseff.Charset.of_predicate (fun c -> c = '\t' || (c > ' ' && c <> '\127'))
+  in
+  check "skip_while_in repeated tabs" 0.
+    ("x" ^ String.make 96 '\t' ^ " ")
+    (fun () -> Parseff.skip_while_in with_tabs);
   check "skip_while ~at_least" 0. "abc " (fun () ->
       Parseff.skip_while ~at_least:2 word
   );
@@ -319,26 +366,117 @@ let one_byte_source () =
       end
   )
 
-let skip_source () =
-  Parseff.Source.parse ~consume:`Partial (one_byte_source ()) (fun () ->
-      Parseff.skip_while (fun _ -> true)
+let one_byte_chunks () =
+  let sent = ref 0 in
+  Parseff.Source.of_chunks (fun () ->
+      if !sent = reads then
+        None
+      else begin
+        incr sent;
+        Some "a"
+      end
   )
 
-let test_source_reads () =
-  ignore (skip_source ());
+let skip_source source =
+  Parseff.Source.parse ~consume:`Partial (source ()) (fun () ->
+      Parseff.skip_while (fun _ -> true);
+      Parseff.position ()
+  )
+
+let check_source_reads source =
+  let _ = skip_source source in
   Gc.full_major ();
   let before = Gc.minor_words () in
-  ( match skip_source () with
-  | Ok () ->
-      ()
+  let result = skip_source source in
+  let actual = (Gc.minor_words () -. before) /. Float.of_int reads in
+  ( match result with
+  | Ok consumed ->
+      Alcotest.(check int) "consumed bytes" reads consumed
   | Error error ->
       Alcotest.fail (Parseff.render_error error)
   );
-  let actual = (Gc.minor_words () -. before) /. Float.of_int reads in
   if actual > 3. then
     Alcotest.failf
       "Source.parse allocated %.6f minor words per read, expected at most 3"
       actual
+
+let test_source_reads () =
+  check_source_reads one_byte_source;
+  check_source_reads one_byte_chunks
+
+let test_indexed_refills () =
+  let reads = 4096 in
+  let chunk = Some (String.make 64 'a') in
+  let remaining = ref reads in
+  let source =
+    Parseff.Source.of_chunks (fun () ->
+        if !remaining = 0 then
+          None
+        else begin
+          decr remaining;
+          chunk
+        end
+    )
+  in
+  let parser () =
+    let _ = Parseff.location () in
+    let before = Gc.allocated_bytes () in
+    Parseff.skip_while (fun _ -> true);
+    let bytes = Gc.allocated_bytes () -. before in
+    ((Parseff.location ()).byte_col, bytes /. Float.of_int reads)
+  in
+  match Parseff.Source.parse source parser with
+  | Ok (column, bytes) ->
+      Alcotest.(check int) "column" ((64 * reads) + 1) column;
+      if bytes > 80. then
+        Alcotest.failf "indexed 64-byte refills allocated %.1f bytes per read"
+          bytes
+  | Error error ->
+      Alcotest.fail (Parseff.render_error error)
+
+let test_source_eof () =
+  let chunk = String.make 8192 'x' in
+  let src = Parseff.Source.of_seq (List.to_seq [ chunk; chunk ]) in
+  let result =
+    Parseff.Source.parse src (fun () ->
+        let _ = Parseff.take (2 * String.length chunk) in
+        let before = Gc.allocated_bytes () in
+        Parseff.end_of_input ();
+        Gc.allocated_bytes () -. before
+    )
+  in
+  match result with
+  | Ok bytes ->
+      if bytes > 1024. then
+        Alcotest.failf "end_of_input allocated %.0f bytes" bytes
+  | Error error ->
+      Alcotest.fail (Parseff.render_error error)
+
+let test_utf8_in_frame () =
+  let check ?at_most sample =
+    let text = String.concat "" (List.init 256 (fun _ -> sample)) in
+    let scan () =
+      let before = Gc.minor_words () in
+      Parseff.Utf8.skip_while ?at_most (fun _ -> true);
+      Gc.minor_words () -. before
+    in
+    let parser () =
+      let words = Parseff.within (String.length text) scan in
+      Parseff.literal "end";
+      words
+    in
+    match Parseff.parse (text ^ "end") parser with
+    | Ok words ->
+        if words > 4. then
+          Alcotest.failf
+            "UTF-8 scan of %s inside a frame allocated %.0f minor words" sample
+            words
+    | Error error ->
+        Alcotest.fail (Parseff.render_error error)
+  in
+  check "😀";
+  check "aé世😀";
+  check ~at_most:1024 "aé世😀"
 
 let head =
   "GET /api/v1/items?page=2&limit=50 HTTP/1.1\r\n\
@@ -394,6 +532,33 @@ let head_function ?initial_buffer_size () =
       n
   )
 
+let test_source_choice () =
+  let chunk = Seq.return "GET " in
+  let get () = Parseff.literal "GET " in
+  let post () = Parseff.literal "POST " in
+  let method_ () = Parseff.or_ get post in
+  let nested () = Parseff.or_ method_ (fun () -> Parseff.literal "PUT ") in
+  let check name source parser limit =
+    let words =
+      words_per_head (fun () ->
+          let src = source () in
+          match Parseff.Source.parse ~consume:`Partial src parser with
+          | Ok () ->
+              ()
+          | Error e ->
+              Alcotest.fail (Parseff.render_error e)
+      )
+    in
+    if words > limit then
+      Alcotest.failf "%s allocated %.1f minor words, expected at most %.0f" name
+        words limit
+  in
+  let seq () = Parseff.Source.of_seq chunk in
+  check "string literal" (fun () -> Parseff.Source.of_string "GET ") get 32.;
+  check "literal" seq get 57.;
+  check "choice" seq method_ 70.;
+  check "nested choice" seq nested 70.
+
 let test_one_chunk_head () =
   let fn = words_per_head (fun () -> parse_head (head_function ())) in
   let seq =
@@ -406,6 +571,61 @@ let test_one_chunk_head () =
       "of_seq with the %d-byte head as one chunk allocated %.1f minor words \
        per parse, of_function %.1f; expected at most 250 and at most half"
       (String.length head) seq fn
+
+let test_split_head () =
+  let first = String.sub head 0 200 in
+  let rest = String.sub head 200 (String.length head - 200) in
+  let chunks = List.to_seq [ first; rest ] in
+  let words =
+    words_per_head (fun () -> parse_head (Parseff.Source.of_seq chunks))
+  in
+  if words > 205. then
+    Alcotest.failf "two-read head allocated %.1f minor words" words
+
+let test_bigstring_inputs () =
+  let slice input =
+    let len = String.length input in
+    let buf = Bigarray.(Array1.create char c_layout len) in
+    String.iteri (Bigarray.Array1.set buf) input;
+    Some (buf, 0, len)
+  in
+  let chunk = slice head in
+  let words =
+    words_per_head (fun () ->
+        parse_head (Parseff.Source.of_bigstring_chunks (fun () -> chunk))
+    )
+  in
+  let budget =
+    100.
+    +. (Float.of_int (String.length head * 16) /. Float.of_int Sys.word_size)
+  in
+  if words > budget then
+    Alcotest.failf "bigstring head: %.1f minor words, expected at most %.1f"
+      words budget;
+  let chunk = slice (String.make 4096 'x') in
+  let remaining = ref 256 in
+  let src =
+    Parseff.Source.of_bigstring_chunks (fun () ->
+        if !remaining = 0 then
+          None
+        else begin
+          decr remaining;
+          chunk
+        end
+    )
+  in
+  Gc.full_major ();
+  let before = Gc.allocated_bytes () in
+  let result =
+    Parseff.Source.parse src (fun () ->
+        Parseff.skip_while (fun c -> c = 'x');
+        Parseff.position ()
+    )
+  in
+  let bytes = Gc.allocated_bytes () -. before in
+  Alcotest.(check (result int reject)) "consumed" (Ok (1 lsl 20)) result;
+  if bytes > 131072. then
+    Alcotest.failf "1 MiB of bigstring slices allocated %.0f bytes" bytes
 
 let feed_head chunks =
   let t = Parseff.Push.parse (fun () -> head_lines 0) in
@@ -449,6 +669,58 @@ let test_partial_head () =
   in
   check "in one chunk" 160. [ head ];
   check "in 64-byte chunks" 400. chunks
+
+let test_push_unconsumed_chunk () =
+  let chunk = String.make 262_144 'x' in
+  let check name parser =
+    let t = Parseff.Push.parse parser in
+    let before = Gc.allocated_bytes () in
+    let result = Parseff.Push.feed t chunk in
+    let bytes = Gc.allocated_bytes () -. before in
+    match result with
+    | Done (Ok ((), rest)) when rest = chunk ->
+        if bytes > 4096. then
+          Alcotest.failf "%s allocated %.0f bytes for an unconsumed chunk" name
+            bytes
+    | _ ->
+        Alcotest.failf "%s did not return the whole chunk" name
+  in
+  check "no read" (fun () -> ());
+  check "lookahead" (fun () ->
+      Parseff.look_ahead (fun () -> Parseff.literal "xx")
+  )
+
+let test_push_waits () =
+  let parser () =
+    Parseff.skip_while (fun c -> c = 'x');
+    Parseff.any_char ()
+  in
+  let run chunk n =
+    let t = Parseff.Push.parse parser in
+    for _ = 1 to n do
+      match Parseff.Push.feed t chunk with
+      | Await ->
+          ()
+      | Done _ ->
+          Alcotest.fail "expected Await before the terminator"
+    done;
+    match Parseff.Push.feed t "a" with
+    | Done (Ok ('a', "")) ->
+        ()
+    | _ ->
+        Alcotest.fail "expected the next byte"
+  in
+  let check chunk limit =
+    let cost n = words_per_head (fun () -> run chunk n) in
+    let per_wait = (cost 96 -. cost 32) /. 64. in
+    if per_wait > limit then
+      Alcotest.failf
+        "Push.feed %S allocated %.2f minor words per wait, expected at most \
+         %.0f"
+        chunk per_wait limit
+  in
+  check "" 0.;
+  check "x" 6.
 
 let pipelined = 100
 
@@ -511,10 +783,10 @@ let test_head_in_large_chunk () =
     parse ()
   done;
   let actual = (Gc.allocated_bytes () -. before) /. Float.of_int parses in
-  if actual > 30_000. then
+  if actual > 6_500. then
     Alcotest.failf
       "the head in a %d-byte chunk allocated %.0f bytes per parse, expected at \
-       most 30000"
+       most 6500"
       (String.length chunk) actual
 
 let first_read_source data first =
@@ -802,6 +1074,18 @@ let test_slice_keys () =
     )
     [ 0; 3; 7; 8; 17 ]
 
+let test_charset_setup () =
+  let check name pred =
+    let before = Gc.minor_words () in
+    let _ = Sys.opaque_identity (Parseff.Charset.of_predicate pred) in
+    let words = Gc.minor_words () -. before in
+    if words > 160. then
+      Alcotest.failf "%s allocated %.0f minor words, expected at most 160" name
+        words
+  in
+  check "digits" (fun c -> c >= '0' && c <= '9');
+  check "field bytes" (fun c -> c = '\t' || (c >= ' ' && c <> '\127'))
+
 let test_peek_ahead () =
   let check name f =
     match
@@ -831,9 +1115,14 @@ let () =
       );
       ( "success paths",
         [
+          Alcotest.test_case "fresh parse" `Quick test_fresh_parse;
+          Alcotest.test_case "nested choices" `Quick test_choice_depth;
+          Alcotest.test_case "sibling contexts" `Quick test_context_reuse;
           Alcotest.test_case "literal" `Quick test_literal_success;
           Alcotest.test_case "skip_until" `Quick test_skip_until_success;
           Alcotest.test_case "scans" `Quick test_scan_success;
+          Alcotest.test_case "Charset.of_predicate" `Quick test_charset_setup;
+          Alcotest.test_case "UTF-8 inside a frame" `Quick test_utf8_in_frame;
           Alcotest.test_case "Slice.hash and Slice.equal" `Quick test_slice_keys;
           Alcotest.test_case "peek_char ~ahead" `Quick test_peek_ahead;
         ]
@@ -844,8 +1133,16 @@ let () =
       ( "source reads",
         [
           Alcotest.test_case "one byte per read" `Quick test_source_reads;
+          Alcotest.test_case "indexed refills" `Quick test_indexed_refills;
+          Alcotest.test_case "end of input" `Quick test_source_eof;
+          Alcotest.test_case "source choice" `Quick test_source_choice;
           Alcotest.test_case "head as one chunk" `Quick test_one_chunk_head;
+          Alcotest.test_case "head in two chunks" `Quick test_split_head;
+          Alcotest.test_case "bigstring inputs" `Quick test_bigstring_inputs;
           Alcotest.test_case "head with Push.parse" `Quick test_partial_head;
+          Alcotest.test_case "unconsumed push chunk" `Quick
+            test_push_unconsumed_chunk;
+          Alcotest.test_case "Push.feed waits" `Quick test_push_waits;
           Alcotest.test_case "pipelined heads with Push.parse_each" `Quick
             test_chunks_each_heads;
           Alcotest.test_case "head in a large chunk" `Quick

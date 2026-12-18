@@ -104,11 +104,13 @@ let span_hash s =
   Int64.to_int h land max_int
 
 let rec equal_words a ao b bo i last =
-  if i < last then
-    (string_get64u a (ao + i) : int64) = string_get64u b (bo + i)
-    && equal_words a ao b bo (i + 8) last
+  if i + 8 < last then
+    string_get64u a (ao + i) = string_get64u b (bo + i)
+    && string_get64u a (ao + i + 8) = string_get64u b (bo + i + 8)
+    && equal_words a ao b bo (i + 16) last
   else
-    (string_get64u a (ao + last) : int64) = string_get64u b (bo + last)
+    (i >= last || string_get64u a (ao + i) = string_get64u b (bo + i))
+    && string_get64u a (ao + last) = string_get64u b (bo + last)
 
 let rec equal_bytes a ao b bo i len =
   i = len
@@ -201,9 +203,18 @@ type line_index = {
   mutable cut_at : int;
   mutable cut_chars : int;
   mutable hint : int;
-  mutable deferred : (bytes * int * int * int) list;
-  mutable deferred_bytes : int;
 }
+
+type line_tracking =
+  | Unindexed
+  | Indexed of line_index
+  | First_buffer of bytes
+  | Deferred of {
+      previous : line_tracking;
+      input : bytes;
+      base : int;
+      size : int;
+    }
 
 let frame_choice = 0
 let frame_repeat = 1
@@ -223,7 +234,7 @@ let frame_held_bit = 512
 let frame_step_bit = 1024
 let frame_alternative = frame_choice
 let frame_step = frame_choice lor frame_step_bit
-let frame_stride = 3
+let frame_stride = 2
 let frame_trail_shift = 11
 
 type backtrack_window_error = { limit : int; oldest : int }
@@ -242,11 +253,12 @@ type source = {
   mutable offset : int;
   feed : feed;
   mutable eof : bool;
+  (* A valid backtrack window is at least two, so zero denotes an idle source. *)
   mutable window : int;
-  mutable busy : bool;
 }
 
 and feed =
+  | Complete
   | Read of {
       read : bytes -> int -> int -> int;
       mutable tmp : bytes;
@@ -254,23 +266,21 @@ and feed =
       mutable grow : bool;
       mutable held : int;
     }
-  | Chunks of chunks
+  | Chunks of chunks * (unit -> string option)
+  | Pushed of chunks * bool ref
   | Bigstrings of bigstrings
   | Frame of frame
 
 and frame = { outer : source option; limit : int; mutable outer_len : int }
 
-and chunks = {
-  next : unit -> string option;
-  mutable pending : string;
-  mutable pending_pos : int;
-}
+and chunks = { mutable pending : string; mutable pending_pos : int }
 
 and bigstrings = {
   next_slice : unit -> (bigstring * int * int) option;
   mutable slice : bigstring;
   mutable slice_pos : int;
   mutable slice_stop : int;
+  mutable first_room : int;
 }
 
 type far = {
@@ -391,30 +401,32 @@ type error = {
 type diagnostics = {
   busy : bool Atomic.t;
   mutable rev : error list;
-  mutable self : diag_sink;
+  mutable diag_len : int;
+  mutable recovery_off : int;
 }
 
-and diag_sink = No_sink | Sink of diagnostics
-
 let diagnostics_create () =
-  let t = { busy = Atomic.make false; rev = []; self = No_sink } in
-  t.self <- Sink t;
-  t
+  { busy = Atomic.make false; rev = []; diag_len = 0; recovery_off = 0 }
+
 let in_source_order entries =
   List.stable_sort
     (fun (a : error) (b : error) -> Int.compare a.range.start b.range.start)
     entries
 
 let diagnostics_to_list t = in_source_order (List.rev t.rev)
-let diagnostics_length t = List.length t.rev
+let diagnostics_length t = t.diag_len
 let diagnostics_is_empty t = t.rev = []
 
-let diagnostics_reset t = t.rev <- []
+let diagnostics_reset t =
+  t.rev <- [];
+  t.diag_len <- 0;
+  t.recovery_off <- 0
 
 let diagnostics_clear t =
-  if Atomic.get t.busy then
+  if not (Atomic.compare_and_set t.busy false true) then
     invalid_arg "Parseff.Diagnostics.clear: a parse is using these diagnostics";
-  diagnostics_reset t
+  diagnostics_reset t;
+  Atomic.set t.busy false
 
 let rec drop_entries l k =
   if k = 0 then
@@ -481,31 +493,49 @@ let rec running_empty =
       next = running_empty;
     }
 
+type frame_extras = {
+  floor_prefix : int array;
+  replay_far : far array;
+  held_far : far array;
+}
+
+let no_frame_extras =
+  { floor_prefix = [||]; replay_far = [||]; held_far = [||] }
+
+type config = {
+  max_depth : int;
+  trace : (trace_event -> unit) option;
+  diag : diagnostics option;
+}
+
+let default_config = { max_depth = 128; trace = None; diag = None }
+
+type scope = {
+  mutable scope_floor : int;
+  mutable scope_flags : int;
+  mutable scope_name : string;
+}
+
+let empty_scope = { scope_floor = 0; scope_flags = 0; scope_name = "" }
+
 type state = {
   mutable input : bytes;
   mutable pos : int;
   mutable input_len : int;
   mutable in_frame : bool;
   mutable base : int;
-  max_depth : int;
   mutable current_depth : int;
-  mutable diag : diag_sink;
-  mutable diag_len : int;
   mutable far : far;
   mutable ctx_top : int;
-  mutable ctx : int array;
-  mutable ctx_names : string array;
-  mutable line_index : line_index option;
+  mutable ctx : scope array;
+  mutable line_index : line_tracking;
   mutable source : source option;
   mutable frames : int array;
   mutable frames_top : int;
   mutable floor_clean : int;
-  mutable floor_prefix : int array;
-  mutable recovery_off : int;
-  mutable replay_far : far array;
-  mutable held_far : far array;
+  mutable frame_extras : frame_extras;
   mutable trail : trail;
-  trace : (trace_event -> unit) option;
+  config : config;
 }
 
 let[@inline always] imin (a : int) b =
@@ -536,7 +566,7 @@ module Byte_source = struct
   type t = source
   type nonrec bigstring = bigstring
 
-  let make ~initial ~eof feed : t =
+  let make ~initial ~window feed : t =
     {
       unread = Bytes.unsafe_of_string initial;
       unread_off = 0;
@@ -545,27 +575,16 @@ module Byte_source = struct
       origin = 0;
       offset = 0;
       feed;
-      eof;
-      window = default_backtrack_window;
-      busy = false;
+      eof = feed == Complete;
+      window;
     }
 
-  let of_string s =
-    make ~initial:s ~eof:true
-      (Read
-         {
-           read = (fun _ _ _ -> 0);
-           tmp = Bytes.empty;
-           tmp_cap = 0;
-           grow = false;
-           held = 0;
-         }
-      )
+  let of_string s = make ~initial:s ~window:0 Complete
 
   let of_channel ?(buffer_size = default_buffer_size) ic =
     if buffer_size < 1 then
       invalid_arg "Parseff.Source.of_channel: buffer_size must be at least 1";
-    make ~initial:"" ~eof:false
+    make ~initial:"" ~window:0
       (Read
          {
            read = (fun buf off len -> input ic buf off len);
@@ -580,7 +599,7 @@ module Byte_source = struct
     if initial_buffer_size < 1 then
       invalid_arg
         "Parseff.Source.of_function: initial_buffer_size must be at least 1";
-    make ~initial:"" ~eof:false
+    make ~initial:"" ~window:0
       (Read
          {
            read;
@@ -592,14 +611,20 @@ module Byte_source = struct
       )
 
   let of_chunks next =
-    make ~initial:"" ~eof:false (Chunks { next; pending = ""; pending_pos = 0 })
+    make ~initial:"" ~window:0 (Chunks ({ pending = ""; pending_pos = 0 }, next))
 
   let empty_bigstring = Bigarray.Array1.create Bigarray.char Bigarray.c_layout 0
 
   let of_bigstring_chunks next_slice =
-    make ~initial:"" ~eof:false
+    make ~initial:"" ~window:0
       (Bigstrings
-         { next_slice; slice = empty_bigstring; slice_pos = 0; slice_stop = 0 }
+         {
+           next_slice;
+           slice = empty_bigstring;
+           slice_pos = 0;
+           slice_stop = 0;
+           first_room = 0;
+         }
       )
 
   let of_seq seq =
@@ -617,36 +642,34 @@ end
 module State = struct
   type t = state
 
-  let make ~input ~max_depth ~source ~trace : t =
+  let make ~input ~max_depth ~source ~trace ~diagnostics ~trail : t =
     {
+      config =
+        ( if max_depth = 128 && trace == None && diagnostics == None then
+            default_config
+          else
+            { max_depth; trace; diag = diagnostics }
+        );
       input = Bytes.unsafe_of_string input;
       pos = 0;
       input_len = String.length input;
       in_frame = false;
       base = 0;
-      max_depth;
       current_depth = 0;
-      diag = No_sink;
-      diag_len = 0;
       far = far_none;
       ctx_top = 0;
       ctx = [||];
-      ctx_names = [||];
-      line_index = None;
+      line_index = Unindexed;
       source;
       frames = [||];
       frames_top = 0;
       floor_clean = 0;
-      floor_prefix = [||];
-      recovery_off = 0;
-      replay_far = [||];
-      held_far = [||];
-      trail = not_running;
-      trace;
+      frame_extras = no_frame_extras;
+      trail;
     }
 
-  let for_input ~input ~max_depth ~trace =
-    make ~input ~max_depth ~source:None ~trace
+  let for_input ~input ~max_depth ~trace ~diagnostics =
+    make ~input ~max_depth ~source:None ~trace ~diagnostics ~trail:running_empty
 
   let set_unread (src : source) buf off len =
     src.unread <- buf;
@@ -654,32 +677,22 @@ module State = struct
     src.unread_len <- len;
     src.stamp <- src.stamp + 1
 
-  let keep_unread ~copy (t : t) (src : source) =
-    let off = t.pos - t.base in
-    let len = imax 0 (t.input_len - t.pos) in
-    if len = 0 then
-      set_unread src Bytes.empty 0 0
-    else
-      set_unread src t.input off len;
-    src.offset <- src.origin + t.pos;
-    if copy && len > 0 && 2 * len < Bytes.length t.input then
-      set_unread src (Bytes.sub t.input off len) 0 len
-
-  let for_source ~(src : source) ~max_depth ~backtrack_window ~trace =
-    src.window <- backtrack_window;
+  let for_source ~(src : source) ~max_depth ~trace ~diagnostics =
     let buf = src.unread and off = src.unread_off and len = src.unread_len in
     set_unread src Bytes.empty 0 0;
     src.origin <- src.offset;
     let t =
       make
         ~input:(Bytes.unsafe_to_string buf)
-        ~max_depth ~source:(Some src) ~trace
+        ~max_depth ~source:(Some src) ~trace ~diagnostics ~trail:running_empty
     in
     t.base <- -off;
     t.input_len <- len;
     t
 
-  let none = for_input ~input:"" ~max_depth:0 ~trace:None
+  let none =
+    make ~input:"" ~max_depth:0 ~source:None ~trace:None ~diagnostics:None
+      ~trail:not_running
 
   external dls_state : unit -> Obj.t array = "%dls_get"
 
@@ -689,7 +702,8 @@ module State = struct
     mutable live : bool;
   }
 
-  let new_slot () = { dls = [| Obj.repr 0 |]; state = none; live = false }
+  let no_dls = [| Obj.repr 0 |]
+  let new_slot () = { dls = no_dls; state = none; live = false }
   let key : slot Domain.DLS.key = Domain.DLS.new_key new_slot
   let unset = new_slot ()
 
@@ -783,9 +797,8 @@ module State = struct
 
   let suspend () = (own_slot ()).live <- false
 
-  let release () =
-    let slot = own_slot () in
-    if not slot.live then slot.state <- none
+  let release () = deactivate (own_slot ())
+
   let resume (t : t) = install t
 
   let leave (t : t) (previous : t) =
@@ -807,11 +820,29 @@ module State = struct
         none
     in
     activate slot t;
-    t.trail <- running_empty;
+    if t.trail == not_running then t.trail <- running_empty;
     previous
 
-  let[@inline always] diag_len (t : t) = t.diag_len
-  let[@inline always] diag (t : t) = t.diag
+  let[@inline always] diag_len (t : t) =
+    match t.config.diag with None -> 0 | Some c -> c.diag_len
+
+  (* Positions and flags grow from the front. Only a diagnostics collector
+     needs saved counts, which grow from the other end. *)
+  let[@inline always] diag_slot frames frame = Array.length frames - 1 - frame
+
+  let[@inline always] save_diags t frame =
+    match t.config.diag with
+    | None ->
+        ()
+    | Some c ->
+        t.frames.(diag_slot t.frames frame) <- c.diag_len
+
+  let[@inline always] frame_diag_len t frame =
+    match t.config.diag with
+    | None ->
+        0
+    | Some _ ->
+        t.frames.(diag_slot t.frames frame)
 
   let[@inline always] trail_depth (t : t) =
     let (Undo u) = t.trail in
@@ -828,21 +859,42 @@ module State = struct
     in
     go t.trail
 
+  let[@inline never] grow_frames t index =
+    let old = t.frames in
+    let frames = Array.make (2 * Array.length old) 0 in
+    Array.blit old 0 frames 0 (index * frame_stride);
+    if t.config.diag != None then
+      Array.blit old
+        (Array.length old - index)
+        frames
+        (Array.length frames - index)
+        index;
+    t.frames <- frames
+
   let push_rewind_frame (t : t) kind =
     let index = t.frames_top in
-    let base = index * frame_stride in
-    if base + frame_stride > Array.length t.frames then begin
-      let grown =
-        Array.make (imax (4 * frame_stride) (2 * Array.length t.frames)) 0
-      in
-      if base > 0 then Array.blit t.frames 0 grown 0 base;
-      t.frames <- grown
+    let flags = kind lor (trail_depth t lsl frame_trail_shift) in
+    if Array.length t.frames = 0 then
+      t.frames <-
+        ( match t.config.diag with
+        | None ->
+            [| t.pos; flags; 0; 0; 0; 0; 0; 0 |]
+        | Some c ->
+            [| t.pos; flags; 0; 0; 0; 0; 0; 0; 0; 0; 0; c.diag_len |]
+        )
+    else begin
+      let base = index * frame_stride in
+      ( match t.config.diag with
+      | None ->
+          if base = Array.length t.frames then grow_frames t index
+      | Some c ->
+          if base + index = Array.length t.frames then grow_frames t index;
+          t.frames.(diag_slot t.frames index) <- c.diag_len
+      );
+      let frames = t.frames in
+      Array.unsafe_set frames base t.pos;
+      Array.unsafe_set frames (base + 1) flags
     end;
-    let frames = t.frames in
-    Array.unsafe_set frames base t.pos;
-    Array.unsafe_set frames (base + 1)
-      (kind lor (trail_depth t lsl frame_trail_shift));
-    Array.unsafe_set frames (base + 2) (diag_len t);
     t.frames_top <- index + 1;
     index
 
@@ -874,7 +926,7 @@ module State = struct
     Array.unsafe_set frames base pos;
     Array.unsafe_set frames (base + 1)
       (frame_repeat lor (trail_depth t lsl frame_trail_shift));
-    Array.unsafe_set frames (base + 2) t.diag_len
+    save_diags t frame
 
   let[@inline always] reset_frame (t : t) frame kind =
     touch_frame t frame;
@@ -883,13 +935,9 @@ module State = struct
     Array.unsafe_set frames base t.pos;
     Array.unsafe_set frames (base + 1)
       (kind lor (trail_depth t lsl frame_trail_shift));
-    Array.unsafe_set frames (base + 2) t.diag_len
+    save_diags t frame
 
-  let[@inline always] frame_diag_len (t : t) frame =
-    Array.unsafe_get t.frames ((frame * frame_stride) + 2)
-
-  let keep_frame_diags (t : t) frame =
-    Array.unsafe_set t.frames ((frame * frame_stride) + 2) t.diag_len
+  let keep_frame_diags (t : t) frame = save_diags t frame
 
   let[@inline always] frame_trail_depth (t : t) frame =
     Array.unsafe_get t.frames ((frame * frame_stride) + 1) lsr frame_trail_shift
@@ -908,13 +956,12 @@ module State = struct
   let[@inline never] clamp_below (t : t) frame =
     let frames = t.frames in
     let base = frame * frame_stride in
-    let diag = Array.unsafe_get frames (base + 2) in
+    let diag = frame_diag_len t frame in
     let depth = Array.unsafe_get frames (base + 1) lsr frame_trail_shift in
     let mask = (1 lsl frame_trail_shift) - 1 in
     for i = frame - 1 downto 0 do
       let b = i * frame_stride in
-      if Array.unsafe_get frames (b + 2) > diag then
-        Array.unsafe_set frames (b + 2) diag;
+      if frame_diag_len t i > diag then frames.(diag_slot frames i) <- diag;
       let flags = Array.unsafe_get frames (b + 1) in
       if flags lsr frame_trail_shift > depth then
         Array.unsafe_set frames (b + 1)
@@ -930,14 +977,9 @@ module State = struct
     then
       clamp_below t frame
 
-  let[@inline never] drop_frame_diags (t : t) frame saved =
-    ( match diag t with
-    | Sink c ->
-        c.rev <- drop_entries c.rev (t.diag_len - saved)
-    | No_sink ->
-        ()
-    );
-    t.diag_len <- saved;
+  let[@inline never] drop_frame_diags (t : t) frame c saved =
+    c.rev <- drop_entries c.rev (c.diag_len - saved);
+    c.diag_len <- saved;
     if
       Array.unsafe_get t.frames ((frame * frame_stride) + 1)
       land frame_clamp_bit
@@ -945,14 +987,23 @@ module State = struct
     then
       clamp_below t frame
 
+  let[@inline never] restore_effects (t : t) frame frames base =
+    ( match t.config.diag with
+    | None ->
+        ()
+    | Some c ->
+        let saved = frames.(diag_slot frames frame) in
+        if c.diag_len > saved then drop_frame_diags t frame c saved
+    );
+    let trail = Array.unsafe_get frames (base + 1) lsr frame_trail_shift in
+    if trail_depth t > trail then undo_frame_trail t frame trail
+
   let restore_rewind_frame (t : t) frame =
     let base = frame * frame_stride in
     let frames = t.frames in
     t.pos <- Array.unsafe_get frames base;
-    let diag = Array.unsafe_get frames (base + 2) in
-    let trail = Array.unsafe_get frames (base + 1) lsr frame_trail_shift in
-    if t.diag_len > diag then drop_frame_diags t frame diag;
-    if trail_depth t > trail then undo_frame_trail t frame trail
+    if diag_len t > 0 || t.trail != running_empty then
+      restore_effects t frame frames base
 
   let[@inline never] advance_capture_frame (t : t) i =
     touch_frame t i;
@@ -966,7 +1017,7 @@ module State = struct
           )
       lor (trail_depth t lsl frame_trail_shift)
       );
-    Array.unsafe_set frames (base + 2) t.diag_len
+    save_diags t i
 
   let[@inline never] keep_before_advance (t : t) advanced =
     let frames = t.frames in
@@ -976,7 +1027,7 @@ module State = struct
       let base = i * frame_stride in
       let flags = Array.unsafe_get frames (base + 1) in
       let d = flags lsr frame_trail_shift in
-      if d < depth || Array.unsafe_get frames (base + 2) < t.diag_len then begin
+      if d < depth || frame_diag_len t i < diag_len t then begin
         Array.unsafe_set frames (base + 1) (flags lor frame_clamp_bit);
         if d < !low then low := d
       end
@@ -1054,18 +1105,18 @@ module State = struct
     if !lowest >= 0 then keep_before_advance t !lowest;
     !reached
 
-  let grown a n =
-    if Array.length a >= n then
-      a
-    else begin
-      let b = Array.make (imax 8 (2 * n)) far_none in
-      Array.blit a 0 b 0 (Array.length a);
-      b
-    end
+  let grow_far a n =
+    let b = Array.make (imax 8 (2 * n)) far_none in
+    Array.blit a 0 b 0 (Array.length a);
+    b
 
   let[@inline never] hold_far (t : t) frame far =
-    t.held_far <- grown t.held_far (frame + 1);
-    t.held_far.(frame) <- far;
+    let extras = t.frame_extras in
+    if frame >= Array.length extras.held_far then begin
+      let held_far = grow_far extras.held_far (frame + 1) in
+      t.frame_extras <- { extras with held_far }
+    end;
+    t.frame_extras.held_far.(frame) <- far;
     let slot = (frame * frame_stride) + 1 in
     Array.unsafe_set t.frames slot
       (Array.unsafe_get t.frames slot lor frame_held_bit)
@@ -1075,7 +1126,7 @@ module State = struct
       Array.unsafe_get t.frames ((frame * frame_stride) + 1) land frame_held_bit
       <> 0
     then
-      t.held_far.(frame)
+      t.frame_extras.held_far.(frame)
     else
       far_none
 
@@ -1089,7 +1140,7 @@ module State = struct
     let flags = Array.unsafe_get t.frames slot in
     if flags land frame_recovered_bit <> 0 then begin
       Array.unsafe_set t.frames slot (flags land lnot frame_recovered_bit);
-      t.far <- far_copy t.replay_far.(frame)
+      t.far <- far_copy t.frame_extras.replay_far.(frame)
     end
 
   let[@inline always] frame_recovered (t : t) frame =
@@ -1118,29 +1169,59 @@ module State = struct
     in
     go 0
 
-  let keep_effects_so_far (t : t) =
-    let depth = trail_depth t lsl frame_trail_shift in
+  let[@inline always] keep_effects (t : t) i flags depth =
     let mask =
       ((1 lsl frame_trail_shift) - 1)
       land lnot (frame_clamp_bit lor frame_kept_bit)
     in
-    for i = 0 to t.frames_top - 1 do
-      let slot = (i * frame_stride) + 1 in
-      Array.unsafe_set t.frames slot
-        (Array.unsafe_get t.frames slot land mask lor depth);
-      Array.unsafe_set t.frames (slot + 1) t.diag_len
-    done
+    Array.unsafe_set t.frames
+      ((i * frame_stride) + 1)
+      (flags land mask lor depth);
+    save_diags t i
 
-  let reclaim_floor (t : t) ~keep_from =
+  let seal_output (t : t) =
+    if
+      t.frames_top = 1
+      && Array.unsafe_get t.frames 1 land frame_kind_mask <> frame_barrier
+    then begin
+      touch_frame t 0;
+      let flags = Array.unsafe_get t.frames 1 in
+      keep_effects t 0
+        (flags land lnot frame_recovered_bit lor frame_committed_bit)
+        (trail_depth t lsl frame_trail_shift)
+    end else if t.frames_top > 0 then begin
+      let _ = seal_frames ~force:true t ~captures:true ~floor:0 in
+      let depth = trail_depth t lsl frame_trail_shift in
+      for i = 0 to t.frames_top - 1 do
+        keep_effects t i
+          (Array.unsafe_get t.frames ((i * frame_stride) + 1))
+          depth
+      done
+    end
+
+  let[@inline always] frame_floor frames base floor =
+    let flags = Array.unsafe_get frames (base + 1) in
+    let kind = flags land frame_kind_mask in
+    if
+      kind = frame_barrier
+      || (kind <> frame_last_branch && flags land frame_committed_bit = 0)
+      || flags land frame_pin_bit <> 0
+    then
+      imin floor (Array.unsafe_get frames base)
+    else
+      floor
+
+  let cached_floor (t : t) ~keep_from =
     let frames = t.frames in
     let top = t.frames_top in
     let clean = t.floor_clean in
-    if Array.length t.floor_prefix < top then begin
-      let grown = Array.make (imax 8 (2 * top)) max_int in
-      Array.blit t.floor_prefix 0 grown 0 clean;
-      t.floor_prefix <- grown
+    let extras = t.frame_extras in
+    if Array.length extras.floor_prefix < top then begin
+      let floor_prefix = Array.make (imax 8 (2 * top)) max_int in
+      Array.blit extras.floor_prefix 0 floor_prefix 0 clean;
+      t.frame_extras <- { extras with floor_prefix }
     end;
-    let prefix = t.floor_prefix in
+    let prefix = t.frame_extras.floor_prefix in
     let floor =
       ref
         ( if clean = 0 then
@@ -1150,22 +1231,20 @@ module State = struct
         )
     in
     for i = clean to top - 1 do
-      let base = i * frame_stride in
-      let flags = Array.unsafe_get frames (base + 1) in
-      let kind = flags land frame_kind_mask in
-      let start = Array.unsafe_get frames base in
-      if
-        (kind = frame_barrier
-        || (kind <> frame_last_branch && flags land frame_committed_bit = 0)
-        || flags land frame_pin_bit <> 0
-        )
-        && start < !floor
-      then
-        floor := start;
+      floor := frame_floor frames (i * frame_stride) !floor;
       Array.unsafe_set prefix i !floor
     done;
     t.floor_clean <- top;
     imin keep_from !floor
+
+  let reclaim_floor (t : t) ~keep_from =
+    match t.frames_top with
+    | 1 ->
+        frame_floor t.frames 0 keep_from
+    | 2 ->
+        frame_floor t.frames frame_stride (frame_floor t.frames 0 keep_from)
+    | _ ->
+        cached_floor t ~keep_from
 end
 
 exception Not_in_parse_context
@@ -1214,14 +1293,13 @@ let create_line_index () =
     cut_at = 0;
     cut_chars = 0;
     hint = 0;
-    deferred = [];
-    deferred_bytes = 0;
   }
 
+let[@inline always] zero_candidates x =
+  Int64.logand (Int64.sub x 0x0101010101010101L) (Int64.lognot x)
+
 let[@inline always] zero_bytes x =
-  Int64.logand
-    (Int64.logand (Int64.sub x 0x0101010101010101L) (Int64.lognot x))
-    0x8080808080808080L
+  Int64.logand (zero_candidates x) 0x8080808080808080L
 
 let[@inline always] find_byte s from limit byte word =
   let i = ref from in
@@ -1275,25 +1353,39 @@ let find_line idx offset =
   done;
   !lo
 
+let[@inline always] newline_lanes s i =
+  let x = Int64.logxor (bytes_get64u s i) 0x0A0A0A0A0A0A0A0AL in
+  let y =
+    Int64.logor
+      (Int64.add (Int64.logand x 0x7F7F7F7F7F7F7F7FL) 0x7F7F7F7F7F7F7F7FL)
+      x
+  in
+  Int64.shift_right_logical
+    (Int64.logand (Int64.lognot y) 0x8080808080808080L)
+    7
+
+let[@inline always] newline_lanes32 s i =
+  Int64.add
+    (Int64.add (newline_lanes s i) (newline_lanes s (i + 8)))
+    (Int64.add (newline_lanes s (i + 16)) (newline_lanes s (i + 24)))
+
+(* Each byte holds at most eight matches, so neither the lane sums nor
+   the final total can carry into the next byte. *)
+let[@inline always] sum_lanes z =
+  Int64.to_int (Int64.shift_right_logical (Int64.mul z 0x0101010101010101L) 56)
+
 let count_newlines s from limit =
   let n = ref 0 in
   let i = ref from in
+  while !i + 64 <= limit do
+    let lanes =
+      Int64.add (newline_lanes32 s !i) (newline_lanes32 s (!i + 32))
+    in
+    n := !n + sum_lanes lanes;
+    i := !i + 64
+  done;
   while !i + 8 <= limit do
-    let x = Int64.logxor (bytes_get64u s !i) 0x0A0A0A0A0A0A0A0AL in
-    let y =
-      Int64.logor
-        (Int64.add (Int64.logand x 0x7F7F7F7F7F7F7F7FL) 0x7F7F7F7F7F7F7F7FL)
-        x
-    in
-    let z =
-      Int64.shift_right_logical
-        (Int64.logand (Int64.lognot y) 0x8080808080808080L)
-        7
-    in
-    n :=
-      !n
-      + Int64.to_int
-          (Int64.shift_right_logical (Int64.mul z 0x0101010101010101L) 56);
+    n := !n + sum_lanes (newline_lanes s !i);
     i := !i + 8
   done;
   while !i < limit do
@@ -1328,53 +1420,82 @@ let last_text_byte s ~floor stop =
     None
 
 let[@inline never] cut_width s len i c =
-  let d = Bytes.get_utf_8_uchar s i in
-  if Uchar.utf_decode_is_valid d then
-    Uchar.utf_decode_length d
+  if c < 0xC2 || c > 0xF4 then
+    1
   else
-    let need =
-      if c < 0xC2 || c > 0xF4 then
-        1
-      else if c < 0xE0 then
-        2
-      else if c < 0xF0 then
-        3
-      else
-        4
-    in
-    if i + need > len then
-      need
+    let d = Bytes.get_utf_8_uchar s i in
+    if Uchar.utf_decode_is_valid d then
+      Uchar.utf_decode_length d
     else
-      1
+      let need =
+        if c < 0xE0 then
+          2
+        else if c < 0xF0 then
+          3
+        else
+          4
+      in
+      if i + need > len then
+        need
+      else
+        1
+
+let rec ascii_stop s i stop =
+  if i < stop && Bytes.unsafe_get s i < '\x80' then
+    ascii_stop s (i + 1) stop
+  else
+    i
 
 let rec count_cut_chars idx s len stop i count =
   if i + 8 <= stop && Int64.logand (bytes_get64u s i) 0x8080808080808080L = 0L
   then
     count_cut_chars idx s len stop (i + 8) (count + 8)
+  else if i + 4 <= stop then
+    let c = Char.code (Bytes.unsafe_get s i) in
+    if c < 0x80 then
+      let next = ascii_stop s (i + 1) stop in
+      count_cut_chars idx s len stop next (count + next - i)
+    else
+      let width =
+        if c < 0xC2 then
+          1
+        else if c < 0xE0 then
+          if Char.code (Bytes.unsafe_get s (i + 1)) land 0xC0 = 0x80 then
+            2
+          else
+            1
+        else if c < 0xF0 then
+          let pair = Bytes.get_uint16_le s (i + 1) in
+          let b = pair land 0xFF in
+          if
+            pair land 0xC0C0 = 0x8080
+            && (c <> 0xE0 || b >= 0xA0)
+            && (c <> 0xED || b < 0xA0)
+          then
+            3
+          else
+            1
+        else if c <= 0xF4 then
+          let b = Char.code (Bytes.unsafe_get s (i + 1)) in
+          if
+            b land 0xC0 = 0x80
+            && (c <> 0xF0 || b >= 0x90)
+            && (c <> 0xF4 || b < 0x90)
+            && Bytes.get_uint16_ne s (i + 2) land 0xC0C0 = 0x8080
+          then
+            4
+          else
+            1
+        else
+          1
+      in
+      count_cut_chars idx s len stop (i + width) (count + 1)
   else if i >= stop then begin
     idx.cut_chars <- count;
     i
   end else
-    let c = Char.code (Bytes.unsafe_get s i) in
-    let width =
-      if c < 0x80 then
-        1
-      else if
-        c >= 0xC2 && c < 0xE0
-        && i + 2 <= stop
-        && Char.code (Bytes.unsafe_get s (i + 1)) land 0xC0 = 0x80
-      then
-        2
-      (* E0 and ED need a tighter second-byte range for overlongs and surrogates. *)
-      else if
-        c > 0xE0 && c < 0xF0 && c <> 0xED
-        && i + 3 <= stop
-        && Bytes.get_uint16_ne s (i + 1) land 0xC0C0 = 0x8080
-      then
-        3
-      else
-        cut_width s len i c
-    in
+    (* A cut through a scalar must retain its lead byte for the next refill. *)
+    let width = cut_width s len i (Char.code (Bytes.unsafe_get s i)) in
     if i + width <= stop then
       count_cut_chars idx s len stop (i + width) (count + 1)
     else begin
@@ -1437,35 +1558,37 @@ let preserve_line_index idx ~input ~base ~input_len up_to =
   end else
     up_to
 
+let max_deferred_bytes = 1 lsl 12
+
+(* Each cut ends at the next buffer's base. Replay oldest first so a cut
+   continues the preceding column. [ascii_before] rules out a split scalar
+   and bounds the chain to at most one entry per three retained bytes. *)
+let rec replay_lines up_to = function
+  | Unindexed ->
+      create_line_index ()
+  | Indexed idx ->
+      idx
+  | First_buffer input ->
+      let idx = create_line_index () in
+      let _ = preserve_line_index idx ~input ~base:0 ~input_len:up_to up_to in
+      idx
+  | Deferred { previous; input; base; _ } ->
+      let idx = replay_lines base previous in
+      let _ = preserve_line_index idx ~input ~base ~input_len:up_to up_to in
+      idx
+
 let line_index_of st =
   match st.line_index with
-  | Some idx ->
+  | Indexed idx ->
       idx
-  | None ->
-      let idx = create_line_index () in
-      st.line_index <- Some idx;
+  | pending ->
+      let idx = replay_lines st.base pending in
+      st.line_index <- Indexed idx;
       idx
 
-let flush_line_index st =
-  match st.line_index with
-  | Some ({ deferred = _ :: _; _ } as idx) ->
-      let pending = List.rev idx.deferred in
-      idx.deferred <- [];
-      idx.deferred_bytes <- 0;
-      List.iter
-        (fun (input, base, input_len, up_to) ->
-          ignore (preserve_line_index idx ~input ~base ~input_len up_to : int)
-        )
-        pending
-  | _ ->
-      ()
-
-let ensure_line_index_preserved_through st up_to =
-  flush_line_index st;
+let[@inline never] ensure_line_index_preserved_through st up_to =
   preserve_line_index (line_index_of st) ~input:st.input ~base:st.base
     ~input_len:st.input_len up_to
-
-let max_deferred_bytes = 1 lsl 12
 
 let ascii_before input rel =
   rel >= 3
@@ -1475,21 +1598,33 @@ let ascii_before input rel =
 
 let drop_through st up_to =
   let rel = up_to - st.base in
-  let idx = line_index_of st in
-  let size = Bytes.length st.input in
+  let previous = st.line_index in
+  let pending =
+    match previous with
+    | First_buffer input ->
+        Bytes.length input
+    | Deferred d ->
+        d.size
+    | Unindexed | Indexed _ ->
+        0
+  in
+  let size = pending + Bytes.length st.input in
   if
-    rel <= st.input_len - st.base
+    size <= max_deferred_bytes
+    && rel <= st.input_len - st.base
     && ascii_before st.input rel
-    && idx.deferred_bytes + size <= max_deferred_bytes
   then begin
-    idx.deferred <- (st.input, st.base, st.input_len, up_to) :: idx.deferred;
-    idx.deferred_bytes <- idx.deferred_bytes + size;
+    st.line_index <-
+      ( if previous == Unindexed && st.base = 0 then
+          First_buffer st.input
+        else
+          Deferred { previous; input = st.input; base = st.base; size }
+      );
     up_to
   end else
     ensure_line_index_preserved_through st up_to
 
 let[@inline never] handle_location st =
-  flush_line_index st;
   let idx = line_index_of st in
   let up_to = min st.pos st.input_len in
   if up_to > idx.scanned_up_to then
@@ -1501,100 +1636,215 @@ let[@inline never] handle_location st =
     byte_col = st.pos - idx.starts.(line_idx) + 1;
   }
 
-let buffer_room kept n =
-  if
-    kept + n + imax kept n > young_buffer_size
-    && (2 * kept) + n <= young_buffer_size
-  then
-    young_buffer_size - kept - n
-  else
-    imax kept n
+module Input_window : sig
+  val append_bytes : state -> source -> floor:int -> bytes -> int -> unit
+  val append_chunk : state -> source -> chunks -> floor:int -> int -> int
+  val append_bigstring :
+    state -> source -> floor:int -> bigstrings -> int -> int -> unit
+  val detach_pending_prefix : state -> source -> unit
+  val keep_unread : copy:bool -> state -> source -> unit
+end = struct
+  let[@inline] should_copy_unread ~capacity len = 2 * len < capacity
 
-let[@inline never] relocate st ~floor ~adopt n =
-  let cur_len = st.input_len - st.base in
-  let up_to = imax 0 (floor - 1) in
-  let drop = imin (imax 0 (up_to - st.base)) cur_len in
-  let drop =
-    if drop > 0 then
-      drop_through st up_to - st.base
+  let keep_unread ~copy st src =
+    let off = st.pos - st.base in
+    let len = imax 0 (st.input_len - st.pos) in
+    if len = 0 then
+      State.set_unread src Bytes.empty 0 0
     else
-      drop
-  in
-  let kept = cur_len - drop in
-  if kept = 0 && String.length adopt = n then begin
-    st.base <- st.base + drop;
-    st.input <- Bytes.unsafe_of_string adopt;
-    true
-  end else begin
+      State.set_unread src st.input off len;
+    src.offset <- src.origin + st.pos;
+    if copy && len > 0 then begin
+      let capacity = Bytes.length st.input in
+      if should_copy_unread ~capacity len || (src.eof && off + len < capacity)
+      then
+        State.set_unread src (Bytes.sub st.input off len) 0 len
+    end
+
+  let buffer_room kept n =
+    if
+      kept + n + imax kept n > young_buffer_size
+      && (2 * kept) + n <= young_buffer_size
+    then
+      young_buffer_size - kept - n
+    else
+      imax kept n
+
+  (* An extra byte on the initial buffer can delay the first compaction,
+     changing which lines a streamed error displays. After compaction,
+     reserve it so a full medium refill can still reuse the buffer. *)
+  let[@inline] buffer_capacity ~kept wanted =
+    if wanted <= young_buffer_size || (kept = 0 && wanted <= max_deferred_bytes)
+    then
+      wanted
+    else
+      wanted + 1
+
+  let[@inline] initial_capacity n = buffer_capacity ~kept:0 (n + buffer_room 0 n)
+
+  let can_borrow_prefix src n =
+    match src.feed with
+    | Pushed _ ->
+        true
+    | Chunks (c, _) ->
+        should_copy_unread ~capacity:(String.length c.pending) n
+        && should_copy_unread ~capacity:(initial_capacity n) n
+    | _ ->
+        false
+
+  type space = Needs_growth | Borrowed_prefix | Writable
+
+  let[@inline always] space st len n ~borrowed =
+    if borrowed then
+      Borrowed_prefix
+    else if Bytes.length st.input - len < n then
+      Needs_growth
+    else
+      Writable
+
+  let[@inline always] borrows_prefix st chunk off =
+    off > 0
+    && st.input == Bytes.unsafe_of_string chunk
+    && off < String.length chunk
+
+  let detach_prefix st len =
+    let buf = Bytes.create (initial_capacity len) in
+    Bytes.blit st.input 0 buf 0 len;
+    st.input <- buf
+
+  let detach_pending_prefix st src =
+    match src.feed with
+    | Chunks (c, _) when borrows_prefix st c.pending c.pending_pos ->
+        detach_prefix st c.pending_pos
+    | _ ->
+        ()
+
+  let[@inline never] relocate st ~floor n =
+    let cur_len = st.input_len - st.base in
+    let capacity = Bytes.length st.input in
+    (* A predicate can refill while still scanning unread bytes at old offsets. *)
+    let reusable =
+      cur_len < capacity
+      && capacity > young_buffer_size
+      && floor = st.input_len && st.pos = st.input_len
+    in
+    let up_to = imax 0 (floor - 1) in
+    let drop = imin (imax 0 (up_to - st.base)) cur_len in
+    let drop =
+      if drop = 0 then
+        0
+      else if
+        reusable || match st.line_index with Indexed _ -> true | _ -> false
+      then
+        (* Deferral cannot survive an overwrite and only saves the initial
+           index allocation while the stream is still unindexed. *)
+        ensure_line_index_preserved_through st up_to - st.base
+      else
+        drop_through st up_to - st.base
+    in
+    let kept = cur_len - drop in
     let wanted = kept + n + buffer_room kept n in
     let buf =
-      if wanted <= max_deferred_bytes then
-        Bytes.create wanted
+      if
+        reusable
+        && kept + n < capacity
+        && capacity <= imax max_deferred_bytes (wanted + 1)
+      then
+        st.input
       else
-        (* Spare capacity excludes borrowed chunks and whole-buffer results.
-           A predicate may refill while scanning unread bytes at old offsets;
-           small buffers may still be referenced by the deferred line index. *)
-        let capacity = Bytes.length st.input in
-        if
-          floor = st.input_len && st.pos = st.input_len
-          && capacity > max_deferred_bytes
-          && cur_len < capacity
-          && kept + n < capacity
-          && capacity <= wanted + 1
-        then
-          st.input
-        else
-          Bytes.create (wanted + 1)
+        Bytes.create (buffer_capacity ~kept wanted)
     in
-    if kept > 0 then Bytes.blit st.input drop buf 0 kept;
+    Bytes.blit st.input drop buf 0 kept;
     st.base <- st.base + drop;
-    st.input <- buf;
-    false
-  end
+    st.input <- buf
 
-let append st ~floor ~own chunk off n =
-  let adopted =
-    Bytes.length st.input - (st.input_len - st.base) < n
-    && begin
-      relocate st ~floor
-        ~adopt:
-          ( if own && off = 0 then
-              chunk
-            else
-              ""
-          )
-        n
+  let grow st src ~floor len n =
+    match src.feed with
+    | Bigstrings b when len = 0 ->
+        b.first_room <- buffer_room 0 n;
+        st.input <- Bytes.create n
+    | Bigstrings b when b.first_room > 0 ->
+        (* Delay the spare allocation until the second slice, without dropping
+           the first slice's error context earlier than a Read source would. *)
+        if n <= b.first_room then begin
+          let buf = Bytes.create (len + b.first_room) in
+          Bytes.blit st.input 0 buf 0 len;
+          st.input <- buf
+        end else
+          relocate st ~floor n;
+        b.first_room <- 0
+    | _ when len = 0 ->
+        st.input <- Bytes.create (initial_capacity n)
+    | _ ->
+        relocate st ~floor n
+
+  let[@inline always] reserve st src ~floor ~borrowed n =
+    let len = st.input_len - st.base in
+    match space st len n ~borrowed with
+    | Writable ->
+        ()
+    | Needs_growth ->
+        grow st src ~floor len n
+    | Borrowed_prefix ->
+        detach_prefix st len;
+        if space st len n ~borrowed:false = Needs_growth then
+          grow st src ~floor len n
+
+  let[@inline always] append st src ~floor chunk off n =
+    reserve st src ~floor ~borrowed:(borrows_prefix st chunk off) n;
+    let pos = st.input_len - st.base in
+    if n = 1 then
+      Bytes.set st.input pos chunk.[off]
+    else
+      Bytes.blit_string chunk off st.input pos n;
+    st.input_len <- st.input_len + n
+
+  let append_bytes st src ~floor buf n =
+    append st src ~floor (Bytes.unsafe_to_string buf) 0 n
+
+  let[@inline always] borrow st c n =
+    st.input <- Bytes.unsafe_of_string c.pending;
+    st.input_len <- st.input_len + n
+
+  let[@inline always] append_chunk st src c ~floor avail =
+    let off = c.pending_pos in
+    let initial = st.input_len = st.base && off = 0 in
+    if avail > 0 && initial && avail = String.length c.pending then begin
+      borrow st c avail;
+      c.pending_pos <- avail;
+      avail
+    end else begin
+      let n = imin avail default_buffer_size in
+      if n > 0 then begin
+        if initial && can_borrow_prefix src n then
+          borrow st c n
+        else
+          append st src ~floor c.pending off n;
+        c.pending_pos <- off + n
+      end;
+      n
     end
-  in
-  if not adopted then
-    Bytes.blit_string chunk off st.input (st.input_len - st.base) n;
-  st.input_len <- st.input_len + n
 
-external bigstring_get64u : bigstring -> int -> int64 = "%caml_bigstring_get64u"
+  external bigstring_get64u : bigstring -> int -> int64
+    = "%caml_bigstring_get64u"
 
-let blit_bigstring src src_off dst dst_off n =
-  let i = ref 0 in
-  while !i <= n - 8 do
-    bytes_set64u dst (dst_off + !i) (bigstring_get64u src (src_off + !i));
-    i := !i + 8
-  done;
-  while !i < n do
-    Bytes.unsafe_set dst (dst_off + !i)
-      (Bigarray.Array1.unsafe_get src (src_off + !i));
-    incr i
-  done
+  let blit_bigstring src src_off dst dst_off n =
+    let i = ref 0 in
+    while !i <= n - 8 do
+      bytes_set64u dst (dst_off + !i) (bigstring_get64u src (src_off + !i));
+      i := !i + 8
+    done;
+    while !i < n do
+      Bytes.unsafe_set dst (dst_off + !i)
+        (Bigarray.Array1.unsafe_get src (src_off + !i));
+      incr i
+    done
 
-let append_bigstring st ~floor src off n =
-  if st.input_len = st.base then
-    st.input <- Bytes.create (n + buffer_room 0 n)
-  else if Bytes.length st.input - (st.input_len - st.base) < n then
-    ignore (relocate st ~floor ~adopt:"" n : bool);
-  blit_bigstring src off st.input (st.input_len - st.base) n;
-  st.input_len <- st.input_len + n
-
-let trim_input st =
-  let len = st.input_len - st.base in
-  if Bytes.length st.input > len then st.input <- Bytes.sub st.input 0 len
+  let[@inline always] append_bigstring st src ~floor b off n =
+    reserve st src ~floor ~borrowed:false n;
+    blit_bigstring b.slice off st.input (st.input_len - st.base) n;
+    st.input_len <- st.input_len + n
+end
 
 let[@inline never] read_source st read buf off len =
   State.suspend ();
@@ -1613,33 +1863,59 @@ let[@inline never] read_source st read buf off len =
       (Printf.sprintf "Parseff.Source: read returned %d, expected 0 to %d" n len);
   n
 
-let[@inline never] next_chunk st c =
-  State.suspend ();
-  let rec next () = match c.next () with Some "" -> next () | r -> r in
-  let r =
-    match next () with
-    | r ->
-        r
-    | exception exn ->
-        let bt = Printexc.get_raw_backtrace () in
-        State.resume st;
-        Printexc.raise_with_backtrace exn bt
-  in
-  State.resume st;
-  match r with
-  | Some s ->
-      c.pending <- s;
-      c.pending_pos <- 0
+(* Pull skips empty chunks and Push never resumes a wait with an empty
+   feed, so the internal reader can use the empty string for EOF. *)
+let rec nonempty_chunk next =
+  match next () with
+  | Some "" ->
+      nonempty_chunk next
+  | Some chunk ->
+      chunk
   | None ->
-      ()
+      ""
+
+type _ Effect.t += Need : string Effect.t
+
+let pushed_next closed =
+  if !closed then
+    ""
+  else begin
+    State.release ();
+    Effect.perform Need
+  end
+
+let[@inline always] accept_chunk c chunk =
+  if String.length chunk <> 0 then begin
+    c.pending <- chunk;
+    c.pending_pos <- 0
+  end
+
+let read_chunk = function
+  | Chunks (_, next) ->
+      State.suspend ();
+      nonempty_chunk next
+  | Pushed (_, closed) ->
+      pushed_next closed
+  | _ ->
+      assert false
+
+let[@inline never] next_chunk st src c =
+  match read_chunk src.feed with
+  | chunk ->
+      State.resume st;
+      accept_chunk c chunk
+  | exception exn ->
+      let bt = Printexc.get_raw_backtrace () in
+      State.resume st;
+      Printexc.raise_with_backtrace exn bt
+
+let rec nonempty_slice b =
+  match b.next_slice () with Some (_, _, 0) -> nonempty_slice b | r -> r
 
 let[@inline never] next_slice st b =
   State.suspend ();
-  let rec next () =
-    match b.next_slice () with Some (_, _, 0) -> next () | r -> r
-  in
   let r =
-    match next () with
+    match nonempty_slice b with
     | r ->
         r
     | exception exn ->
@@ -1664,8 +1940,8 @@ let[@inline never] next_slice st b =
   | None ->
       ()
 
-let chunk_avail st c len =
-  if c.pending_pos = String.length c.pending then next_chunk st c;
+let chunk_avail st src c len =
+  if c.pending_pos = String.length c.pending then next_chunk st src c;
   imin len (String.length c.pending - c.pending_pos)
 
 let[@inline never] rec fill st ~keep_from need =
@@ -1678,7 +1954,12 @@ let[@inline never] rec fill st ~keep_from need =
       else if src.eof then
         false
       else
-        let floor = State.reclaim_floor st ~keep_from in
+        let floor =
+          if st.frames_top = 0 then
+            keep_from
+          else
+            State.reclaim_floor st ~keep_from
+        in
         let limit = src.window in
         let room = limit - (st.input_len - floor) in
         if room <= 0 then
@@ -1702,31 +1983,15 @@ let[@inline never] rec fill st ~keep_from need =
                 let tmp = r.tmp in
                 let n = imin r.held room in
                 if n > 0 then begin
-                  append st ~floor ~own:false (Bytes.unsafe_to_string tmp) 0 n;
+                  Input_window.append_bytes st src ~floor tmp n;
                   r.held <- r.held - n;
                   if r.held > 0 then Bytes.blit tmp n tmp 0 r.held;
                   if n = Bytes.length tmp && n < r.tmp_cap then r.grow <- true
                 end;
                 n
-            | Chunks c ->
-                let avail = chunk_avail st c room in
-                let off = c.pending_pos in
-                if
-                  avail > 0 && st.input_len = st.base && off = 0
-                  && avail = String.length c.pending
-                then begin
-                  c.pending_pos <- avail;
-                  st.input <- Bytes.unsafe_of_string c.pending;
-                  st.input_len <- st.input_len + avail;
-                  avail
-                end else begin
-                  let n = imin avail default_buffer_size in
-                  if n > 0 then begin
-                    append st ~floor ~own:true c.pending off n;
-                    c.pending_pos <- off + n
-                  end;
-                  n
-                end
+            | Chunks (c, _) | Pushed (c, _) ->
+                let avail = chunk_avail st src c room in
+                Input_window.append_chunk st src c ~floor avail
             | other -> (
                 match other with
                 | Bigstrings b ->
@@ -1736,19 +2001,18 @@ let[@inline never] rec fill st ~keep_from need =
                       imin room (imin (b.slice_stop - off) young_buffer_size)
                     in
                     if n > 0 then begin
-                      append_bigstring st ~floor b.slice off n;
+                      Input_window.append_bigstring st src ~floor b off n;
                       b.slice_pos <- off + n
                     end;
                     n
                 | Frame fr ->
                     fill_frame st ~keep_from need src fr
-                | Read _ | Chunks _ ->
+                | Complete | Read _ | Chunks _ | Pushed _ ->
                     0
               )
           in
           if n = 0 then begin
             src.eof <- true;
-            trim_input st;
             false
           end else
             fill st ~keep_from need
@@ -2116,7 +2380,7 @@ let far_token_width f n0 o0 =
   for i = n0 to f.n - 1 do
     w := token_width !w (far_item_kind f i)
   done;
-  begin match f.extra with
+  match f.extra with
   | Over o when f.special = 0 && o.opos = f.pos ->
       let fresh =
         List.length o.oitems
@@ -2126,13 +2390,15 @@ let far_token_width f n0 o0 =
         else
           o0
       in
-      List.iteri
-        (fun i (k, _) -> if i < fresh then w := token_width !w k)
-        o.oitems
+      let rec take width n = function
+        | (k, _) :: rest when n > 0 ->
+            take (token_width width k) (n - 1) rest
+        | _ ->
+            width
+      in
+      take !w fresh o.oitems
   | _ ->
-      ()
-  end;
-  !w
+      !w
 
 let far_relabel f n0 o0 label =
   let w = far_token_width f n0 o0 in
@@ -2296,30 +2562,38 @@ let[@inline never] fail_literal st pos matched s =
   in
   fail_str st (pos + start) ((start lsl 3) lor tag_literal) s
 
-let[@inline never] literal_refilling st s =
-  let len = String.length s in
-  let pos = st.pos in
-  let i = ref 0 in
-  let reading = ref true in
-  while !reading do
-    let avail = imin len (st.input_len - pos) in
-    if
-      avail - !i >= 8
-      && equal_words
-           (Bytes.unsafe_to_string st.input)
-           (pos - st.base) s 0 !i (avail - 8)
-    then
-      i := avail
-    else
-      while !i < avail && char_at st (pos + !i) = String.unsafe_get s !i do
-        incr i
-      done;
-    if !i < avail || !i = len || not (have st (!i + 1)) then reading := false
+let[@inline always] literal_prefix st s start limit =
+  let off = st.pos - st.base and input = st.input in
+  let i = ref start in
+  let last = limit - 8 in
+  while !i < last && bytes_get64u input (off + !i) = string_get64u s !i do
+    i := !i + 8
   done;
-  if !i = len then
-    st.pos <- pos + len
+  if
+    !i >= last && last >= 0
+    && bytes_get64u input (off + last) = string_get64u s last
+  then
+    i := limit
+  else if !i <= limit - 4 && bytes_get32 input (off + !i) = string_get32u s !i
+  then
+    i := !i + 4;
+  while
+    !i < limit && Bytes.unsafe_get input (off + !i) = String.unsafe_get s !i
+  do
+    incr i
+  done;
+  !i
+
+let rec literal_refilling st s start =
+  let len = String.length s in
+  let avail = imin len (st.input_len - st.pos) in
+  let matched = literal_prefix st s start avail in
+  if matched = len then
+    st.pos <- st.pos + len
+  else if matched < avail || not (have st (matched + 1)) then
+    fail_literal st st.pos matched s
   else
-    fail_literal st pos !i s
+    literal_refilling st s matched
 
 let[@inline always] ascii_lower c =
   if c >= 'A' && c <= 'Z' then
@@ -2349,12 +2623,13 @@ let[@inline never] literal_caseless st s =
     fail_literal st pos !i s
 
 let[@inline never] literal_mismatch st s =
-  let pos = st.pos in
-  let i = ref 0 in
-  while char_at st (pos + !i) = String.unsafe_get s !i do
-    incr i
-  done;
-  fail_literal st pos !i s
+  let matched =
+    if char_at st st.pos <> String.unsafe_get s 0 then
+      0
+    else
+      literal_prefix st s 1 (String.length s)
+  in
+  fail_literal st st.pos matched s
 
 external string_get16 : string -> int -> int = "%caml_string_get16u"
 external string_get32 : string -> int -> int32 = "%caml_string_get32u"
@@ -2391,7 +2666,7 @@ let[@inline] handle_literal st s case_sensitive =
     | Some false ->
         literal_caseless st s
     | _ ->
-        literal_refilling st s
+        literal_refilling st s 0
     end
 
 let[@inline never] satisfy_slow st pred label =
@@ -2434,44 +2709,35 @@ let[@inline] handle_match_char st c =
   else
     match_char_slow st c
 
-let[@inline always] scan_pred pred inp start limit =
-  let i = ref start in
-  let more = ref true in
+let rec scan_pred pred inp i limit =
   (* Amortize the loop and bounds check without calling an effectful
      predicate twice on the stopping byte. *)
-  while !more && !i <= limit - 4 do
-    let p = !i in
-    let n =
-      if not (pred (Bytes.unsafe_get inp p)) then
-        0
-      else if not (pred (Bytes.unsafe_get inp (p + 1))) then
-        1
-      else if not (pred (Bytes.unsafe_get inp (p + 2))) then
-        2
-      else if not (pred (Bytes.unsafe_get inp (p + 3))) then
-        3
-      else
-        4
-    in
-    i := p + n;
-    more := n = 4
-  done;
-  if !more then
-    while !i < limit && pred (Bytes.unsafe_get inp !i) do
-      incr i
+  if i <= limit - 4 then
+    if not (pred (Bytes.unsafe_get inp i)) then
+      i
+    else if not (pred (Bytes.unsafe_get inp (i + 1))) then
+      i + 1
+    else if not (pred (Bytes.unsafe_get inp (i + 2))) then
+      i + 2
+    else if not (pred (Bytes.unsafe_get inp (i + 3))) then
+      i + 3
+    else
+      scan_pred pred inp (i + 4) limit
+  else
+    let j = ref i in
+    while !j < limit && pred (Bytes.unsafe_get inp !j) do
+      incr j
     done;
-  !i
+    !j
 
 module Charset = struct
   type t = string
 
-  (* After the 256-byte table, byte 256 selects a filter (0: scalar, 1: at
-     most one extra byte, 2: up to four). The filter is
-     a test that is true on every byte outside the set, [b < t] or [b] equal to
-     one of four extra bytes. Bytes 264 to 303 hold [t] and the extra bytes,
-     each repeated 8 times. Scans test 8 bytes at a time against the filter and
-     look each match up in the table, so a byte of the set that the filter also
-     matches, such as the tab in [c = '\t' || c >= ' '], costs one lookup. *)
+  (* Byte 256 selects scalar lookup, one extra byte, up to four extras or
+     ASCII bounds. Bytes 264..303 hold the lower threshold and either the
+     extra bytes or the distance from the upper bound to 128, each repeated
+     eight times. Every excluded byte must be flagged; the table resolves
+     false matches such as tab in [c = '\t' || c >= ' ']. *)
   external string_get64u : string -> int -> int64 = "%caml_string_get64u"
 
   let filter_flag = 256
@@ -2487,56 +2753,61 @@ module Charset = struct
       )
     in
     let inside i = Bytes.get set i <> '\000' in
-    let best = ref None in
+    (* The threshold must be above the fifth highest exclusion. Choose the
+       lowest accepted byte above it: moving past an exclusion saves an
+       extra, but moving past an accepted byte adds a false hit. *)
+    let rec threshold b n first =
+      if b < 0 then
+        first
+      else if inside b then
+        threshold (b - 1) n (imin first b)
+      else if n < max_extras then
+        threshold (b - 1) (n + 1) first
+      else
+        imax first (b + 1)
+    in
     (* [t] stops at 127: the word test [x - t] borrows from the next byte, and
        with [t = 128] that borrow turns ['\000'] into [0x7f], which it misses. *)
-    for t = 127 downto 0 do
-      let extras = ref [] and n = ref 0 in
-      for b = 255 downto t do
-        if not (inside b) then begin
-          incr n;
-          extras := Char.chr b :: !extras
-        end
+    let t = threshold 255 0 127 in
+    if t <= 127 then begin
+      let fp = ref 0 in
+      for b = 0 to t - 1 do
+        if inside b then incr fp
       done;
-      if !n <= max_extras then begin
-        let fp = ref 0 in
-        for b = 0 to t - 1 do
-          if inside b then incr fp
+      if !fp <= 16 then begin
+        let extras = ref [] in
+        for b = 255 downto t do
+          if not (inside b) then extras := Char.chr b :: !extras
         done;
-        match !best with
-        | Some (bfp, bn, _, _) when bfp < !fp || (bfp = !fp && bn <= !n) ->
-            ()
-        | _ ->
-            best := Some (!fp, !n, t, !extras)
-      end
-    done;
-    ( match !best with
-    | Some (fp, _, t, extras) when fp <= 16 && (t > 0 || extras <> []) ->
-        let pad = match extras with c :: _ -> c | [] -> Char.chr 0 in
-        let extras = Array.of_list extras in
-        Bytes.set set filter_flag
-          ( if Array.length extras <= 1 then
-              '\001'
-            else
-              '\002'
-          );
+        let extras = !extras in
+        let n = List.length extras in
         let word k c =
           Bytes.set_int64_le set
             (264 + (8 * k))
             (Int64.mul (Int64.of_int (Char.code c)) 0x0101010101010101L)
         in
         word 0 (Char.chr t);
-        for k = 0 to max_extras - 1 do
-          word (k + 1)
-            ( if k < Array.length extras then
-                extras.(k)
+        if t = 0 && n = 0 then
+          ()
+        else if
+          List.for_all (fun c -> Char.code c >= 128 - n && c < '\128') extras
+        then begin
+          Bytes.set set filter_flag '\003';
+          word 1 (Char.chr n)
+        end else begin
+          Bytes.set set filter_flag
+            ( if n = 1 then
+                '\001'
               else
-                pad
-            )
-        done
-    | _ ->
-        ()
-    );
+                '\002'
+            );
+          let extras = Array.of_list extras in
+          for k = 0 to max_extras - 1 do
+            word (k + 1) extras.(k mod n)
+          done
+        end
+      end
+    end;
     Bytes.unsafe_to_string set
 
   let[@inline always] mem set c = String.unsafe_get set (Char.code c) <> '\000'
@@ -2546,49 +2817,80 @@ module Charset = struct
     Int64.to_int
       (Int64.shift_right_logical (Int64.mul low 0x0001020304050607L) 56)
 
-  let[@inline always] scan_filtered ~single set inp from limit =
+  type filter = Bounds | Single | Many | Except
+
+  (* Adding [128 - upper] sets the high bit at and above [upper] for ASCII
+     bytes. A carry can only add a false match. *)
+  let[@inline always] bounds_mask below above x =
+    Int64.logand
+      (Int64.logor (Int64.sub x below) (Int64.add x above))
+      (Int64.lognot x)
+
+  let[@inline always] first_hit set inp i mask =
+    let marks = ref (Int64.logand mask 0x8080808080808080L) in
+    while
+      !marks <> 0L && mem set (Bytes.unsafe_get inp (i + first_mark !marks))
+    do
+      marks := Int64.logand !marks (Int64.sub !marks 1L)
+    done;
+    if !marks = 0L then
+      -1
+    else
+      i + first_mark !marks
+
+  (* After a false hit, the same accepted byte can occur throughout the
+     run. Seven-bit lanes let both comparisons and the equality test use
+     the high bit without carrying into a neighbour. *)
+  let[@inline always] excluding lower upper accepted x =
+    let bytes = Int64.logand x 0x7f7f7f7f7f7f7f7fL in
+    let inside = Int64.logxor (Int64.add bytes lower) (Int64.add bytes upper) in
+    let other = Int64.add (Int64.logxor bytes accepted) 0x7f7f7f7f7f7f7f7fL in
+    Int64.logand (Int64.lognot (Int64.logor inside x)) other
+
+  let[@inline always] scan_filtered ?(accepted = '\000') filter set inp from
+      limit =
+    let copies =
+      Int64.mul (Int64.of_int (Char.code accepted)) 0x0101010101010101L
+    in
     let below = string_get64u set 264 in
     let a = string_get64u set 272 in
     let b = string_get64u set 280 in
     let c = string_get64u set 288 in
     let d = string_get64u set 296 in
-    let i = ref from in
-    let found = ref (-1) in
-    while !found < 0 && !i + 8 <= limit do
+    let i = ref from and hit = ref (-1) in
+    while
+      !i + 8 <= limit
+      &&
       let x = bytes_get64u inp !i in
-      let low =
-        Int64.logand
-          (Int64.logand (Int64.sub x below) (Int64.lognot x))
-          0x8080808080808080L
-      in
-      let first = Int64.logor low (zero_bytes (Int64.logxor x a)) in
       let m =
-        if single then
-          first
-        else
-          Int64.logor
-            (Int64.logor first (zero_bytes (Int64.logxor x b)))
-            (Int64.logor
-               (zero_bytes (Int64.logxor x c))
-               (zero_bytes (Int64.logxor x d))
-            )
-      in
-      if m <> 0L then begin
-        (* Every byte outside the set is flagged, but a flagged byte may be in
-           the set: look each one up, lowest first. *)
-          let m = ref m in
-          while !found < 0 && !m <> 0L do
-            let j = !i + first_mark !m in
-            if mem set (Bytes.unsafe_get inp j) then
-              m := Int64.logand !m (Int64.sub !m 1L)
+        match filter with
+        | Except ->
+            excluding (Int64.sub 0x8080808080808080L below) a copies x
+        | Bounds ->
+            bounds_mask below a x
+        | Single | Many ->
+            let low = Int64.logand (Int64.sub x below) (Int64.lognot x) in
+            let first = Int64.logor low (zero_candidates (Int64.logxor x a)) in
+            if filter = Single then
+              first
             else
-              found := j
-          done
-      end;
-      if !found < 0 then i := !i + 8
+              Int64.logor
+                (Int64.logor first (zero_candidates (Int64.logxor x b)))
+                (Int64.logor
+                   (zero_candidates (Int64.logxor x c))
+                   (zero_candidates (Int64.logxor x d))
+                )
+      in
+      Int64.logand m 0x8080808080808080L = 0L
+      || begin
+        hit := first_hit set inp !i m;
+        !hit < 0
+      end
+    do
+      i := !i + 8
     done;
-    if !found >= 0 then
-      !found
+    if !i + 8 <= limit then
+      !hit
     else begin
       while !i < limit && mem set (Bytes.unsafe_get inp !i) do
         incr i
@@ -2596,21 +2898,121 @@ module Charset = struct
       !i
     end
 
+  let[@inline always] pair_mask filter below above copies x =
+    if filter = Except then
+      excluding (Int64.sub 0x8080808080808080L below) above copies x
+    else
+      bounds_mask below above x
+
+  let[@inline always] scan_pairs filter accepted set inp from limit =
+    let copies =
+      Int64.mul (Int64.of_int (Char.code accepted)) 0x0101010101010101L
+    in
+    let below = string_get64u set 264 in
+    let above = string_get64u set 272 in
+    let i = ref from in
+    while
+      !i + 16 <= limit
+      &&
+      let left = pair_mask filter below above copies (bytes_get64u inp !i) in
+      let right =
+        pair_mask filter below above copies (bytes_get64u inp (!i + 8))
+      in
+      Int64.logand (Int64.logor left right) 0x8080808080808080L = 0L
+    do
+      i := !i + 16
+    done;
+    if !i + 16 > limit then
+      scan_filtered ~accepted filter set inp !i limit
+    else
+      (* Rechecking the last pair keeps the common loop free of calls. *)
+      let lo =
+        Int64.logand
+          (pair_mask filter below above copies (bytes_get64u inp !i))
+          0x8080808080808080L
+      in
+      if lo <> 0L then
+        !i + first_mark lo
+      else
+        let hi =
+          Int64.logand
+            (pair_mask filter below above copies (bytes_get64u inp (!i + 8)))
+            0x8080808080808080L
+        in
+        !i + 8 + first_mark hi
+
+  (* A carry can flag an in-range byte. Only an accepted byte below the
+     threshold can recur as a false hit in the seven-bit mask. *)
+  let[@inline always] prefer_low set accepted candidate =
+    let threshold = String.unsafe_get set 264 in
+    if accepted >= threshold && candidate < threshold then
+      candidate
+    else
+      accepted
+
+  let[@inline never] scan_except set inp from limit accepted =
+    if from = limit then
+      from
+    else
+      let next = Bytes.unsafe_get inp from in
+      if not (mem set next) then
+        from
+      else
+        let accepted = prefer_low set accepted next in
+        let pos = scan_pairs Except accepted set inp from limit in
+        if pos = limit then
+          pos
+        else
+          let ch = Bytes.unsafe_get inp pos in
+          if mem set ch then
+            let accepted = prefer_low set accepted ch in
+            scan_filtered ~accepted Except set inp (pos + 1) limit
+          else
+            pos
+
+  let[@inline never] scan_bounds set inp from limit =
+    let pos = scan_pairs Bounds '\000' set inp from limit in
+    if pos = limit then
+      pos
+    else
+      let ch = Bytes.unsafe_get inp pos in
+      if mem set ch then
+        scan_except set inp (pos + 1) limit ch
+      else
+        pos
+
   let[@inline never] scan_single set inp from limit =
-    scan_filtered ~single:true set inp from limit
+    scan_filtered Single set inp from limit
 
   let[@inline never] scan_many set inp from limit =
-    scan_filtered ~single:false set inp from limit
+    scan_filtered Many set inp from limit
+
+  let rec scan_scalar set inp i limit =
+    if i <= limit - 4 then
+      if not (mem set (Bytes.unsafe_get inp i)) then
+        i
+      else if not (mem set (Bytes.unsafe_get inp (i + 1))) then
+        i + 1
+      else if not (mem set (Bytes.unsafe_get inp (i + 2))) then
+        i + 2
+      else if not (mem set (Bytes.unsafe_get inp (i + 3))) then
+        i + 3
+      else
+        scan_scalar set inp (i + 4) limit
+    else
+      let j = ref i in
+      while !j < limit && mem set (Bytes.unsafe_get inp !j) do
+        incr j
+      done;
+      !j
 
   let[@inline always] scan set inp from limit =
     let flag = String.unsafe_get set filter_flag in
-    if flag = '\000' || Sys.big_endian || limit - from < 8 then begin
-      let i = ref from in
-      while !i < limit && mem set (Bytes.unsafe_get inp !i) do
-        incr i
-      done;
-      !i
-    end else if flag = '\001' then
+    if flag = '\000' || Sys.big_endian || limit - from < 8 then
+      scan_scalar set inp from limit
+    else if flag = '\003' then
+      scan_bounds set inp from limit
+    else if flag = '\001' then
       scan_single set inp from limit
     else
       scan_many set inp from limit
@@ -2886,28 +3288,19 @@ let[@inline never] utf8_fill st keep_from p =
 let[@inline] fill_uchar st ~keep_from p =
   if p + 4 > st.input_len then utf8_fill st keep_from p
 
-let[@inline never] utf8_decode_cut inp i len =
-  Bytes.get_utf_8_uchar (Bytes.sub inp i (imin 4 (len - i))) 0
-
-let[@inline always] utf8_decode_tail inp i len =
-  if len >= Bytes.length inp then
-    Bytes.get_utf_8_uchar inp i
-  else
-    utf8_decode_cut inp i len
-
-let[@inline always] utf8_decode inp i len =
-  let b0 = Char.code (Bytes.unsafe_get inp i) in
-  if b0 < 0xE0 then
-    if b0 >= 0xC2 && i + 1 < len then
-      let b1 = Char.code (Bytes.unsafe_get inp (i + 1)) in
-      if b1 land 0xC0 = 0x80 then
-        Uchar.utf_decode 2
-          (Uchar.unsafe_of_int (((b0 land 0x1F) lsl 6) lor (b1 land 0x3F)))
-      else
-        utf8_decode_tail inp i len
+(* A negative scalar fails at the lead byte, even if a frame clips the input. *)
+let[@inline always] utf8_two inp i len b0 =
+  if b0 >= 0xC2 && i + 1 < len then
+    let b1 = Char.code (Bytes.unsafe_get inp (i + 1)) in
+    if b1 land 0xC0 = 0x80 then
+      ((b0 land 0x1F) lsl 6) lor (b1 land 0x3F)
     else
-      utf8_decode_tail inp i len
-  else if b0 < 0xF0 && i + 2 < len then
+      -1
+  else
+    -1
+
+let[@inline always] utf8_three inp i len b0 =
+  if i + 2 < len then
     let b1 = Char.code (Bytes.unsafe_get inp (i + 1)) in
     let b2 = Char.code (Bytes.unsafe_get inp (i + 2)) in
     if
@@ -2916,27 +3309,62 @@ let[@inline always] utf8_decode inp i len =
       && (b0 <> 0xE0 || b1 >= 0xA0)
       && (b0 <> 0xED || b1 < 0xA0)
     then
-      Uchar.utf_decode 3
-        (Uchar.unsafe_of_int
-           (((b0 land 0x0F) lsl 12)
-           lor ((b1 land 0x3F) lsl 6)
-           lor (b2 land 0x3F)
-           )
-        )
+      ((b0 land 0x0F) lsl 12) lor ((b1 land 0x3F) lsl 6) lor (b2 land 0x3F)
     else
-      utf8_decode_tail inp i len
+      -1
   else
-    utf8_decode_tail inp i len
+    -1
+
+let[@inline never] utf8_four inp i len b0 =
+  if b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < len then
+    let b1 = Char.code (Bytes.unsafe_get inp (i + 1)) in
+    let b2 = Char.code (Bytes.unsafe_get inp (i + 2)) in
+    let b3 = Char.code (Bytes.unsafe_get inp (i + 3)) in
+    let u =
+      ((b0 land 7) lsl 18)
+      lor ((b1 land 0x3F) lsl 12)
+      lor ((b2 land 0x3F) lsl 6)
+      lor (b3 land 0x3F)
+    in
+    if
+      b1 land 0xC0 = 0x80
+      && b2 land 0xC0 = 0x80
+      && b3 land 0xC0 = 0x80
+      && u >= 0x10000 && u <= 0x10FFFF
+    then
+      u
+    else
+      -1
+  else
+    -1
+
+let[@inline always] checked_uchar st p u =
+  if u < 0 then fail_str st p tag_label label_utf8;
+  Uchar.unsafe_of_int u
+
+let[@inline always] utf8_scalar st p =
+  let inp = st.input in
+  let i = p - st.base and len = st.input_len - st.base in
+  let b = Char.code (Bytes.unsafe_get inp i) in
+  let u =
+    if b < 0x80 then
+      b
+    else if b < 0xE0 then
+      utf8_two inp i len b
+    else if b < 0xF0 then
+      utf8_three inp i len b
+    else
+      utf8_four inp i len b
+  in
+  checked_uchar st p u
 
 let[@inline never] satisfy_uchar_slow st pred label =
   let p = st.pos in
   fill_uchar st ~keep_from:p p;
   if p >= st.input_len then fail_str st p tag_label label;
-  let d = utf8_decode st.input (p - st.base) (st.input_len - st.base) in
-  if not (Uchar.utf_decode_is_valid d) then fail_str st p tag_label label_utf8;
-  let u = Uchar.utf_decode_uchar d in
+  let u = utf8_scalar st p in
   if pred u then begin
-    st.pos <- p + Uchar.utf_decode_length d;
+    st.pos <- p + Uchar.utf_8_byte_length u;
     u
   end else
     fail_str st p tag_label label
@@ -2962,11 +3390,9 @@ let[@inline never] char_uchar_slow st expected =
   fill_uchar st ~keep_from:p p;
   let kind = Uchar.to_int expected lsl 3 in
   if p >= st.input_len then fail_int st p kind;
-  let d = utf8_decode st.input (p - st.base) (st.input_len - st.base) in
-  if not (Uchar.utf_decode_is_valid d) then fail_str st p tag_label label_utf8;
-  let u = Uchar.utf_decode_uchar d in
+  let u = utf8_scalar st p in
   if Uchar.equal u expected then begin
-    st.pos <- p + Uchar.utf_decode_length d;
+    st.pos <- p + Uchar.utf_8_byte_length u;
     u
   end else
     fail_int st p kind
@@ -2986,29 +3412,73 @@ let[@inline always] handle_char_uchar st expected =
   else
     char_uchar_slow st expected
 
-let[@inline never] scan_uchars st inp ~base start limit pred =
-  let pos = ref start in
-  while
-    !pos < limit
-    &&
-    let b = Char.code (Bytes.unsafe_get inp !pos) in
-    if b < 0x80 then
-      pred (Uchar.unsafe_of_int b)
-      && begin
-        incr pos;
-        true
-      end
+let[@inline always] utf8_match_width st p pred =
+  let inp = st.input in
+  let i = p - st.base and len = st.input_len - st.base in
+  let b = Char.code (Bytes.unsafe_get inp i) in
+  if b < 0x80 then
+    if pred (Uchar.unsafe_of_int b) then
+      1
     else
-      let d = utf8_decode inp !pos (st.input_len - base) in
-      if not (Uchar.utf_decode_is_valid d) then
-        fail_str st (!pos + base) tag_label label_utf8;
-      pred (Uchar.utf_decode_uchar d)
-      && begin
-        pos := !pos + Uchar.utf_decode_length d;
-        true
-      end
-  do () done;
-  !pos
+      0
+  else if b < 0xE0 then
+    if pred (checked_uchar st p (utf8_two inp i len b)) then
+      2
+    else
+      0
+  else if b < 0xF0 then
+    if pred (checked_uchar st p (utf8_three inp i len b)) then
+      3
+    else
+      0
+  else if pred (checked_uchar st p (utf8_four inp i len b)) then
+    4
+  else
+    0
+
+let[@inline always] matches_ascii inp pos pred =
+  let b = Char.code (Bytes.unsafe_get inp pos) in
+  b < 0x80 && pred (Uchar.unsafe_of_int b)
+
+let[@inline never] rec scan_uchars st inp ~base pos limit pred =
+  if pos <= limit - 4 then
+    if not (matches_ascii inp pos pred) then
+      scan_ascii_stop st inp ~base pos limit pred
+    else if not (matches_ascii inp (pos + 1) pred) then
+      scan_ascii_stop st inp ~base (pos + 1) limit pred
+    else if not (matches_ascii inp (pos + 2) pred) then
+      scan_ascii_stop st inp ~base (pos + 2) limit pred
+    else if not (matches_ascii inp (pos + 3) pred) then
+      scan_ascii_stop st inp ~base (pos + 3) limit pred
+    else
+      scan_uchars st inp ~base (pos + 4) limit pred
+  else if pos >= limit then
+    pos
+  else if matches_ascii inp pos pred then
+    scan_uchars st inp ~base (pos + 1) limit pred
+  else
+    scan_ascii_stop st inp ~base pos limit pred
+
+and scan_ascii_stop st inp ~base pos limit pred =
+  let b = Char.code (Bytes.unsafe_get inp pos) in
+  if b < 0x80 then
+    pos
+  else
+    let len = st.input_len - base in
+    if b < 0xE0 then
+      if pred (checked_uchar st (pos + base) (utf8_two inp pos len b)) then
+        scan_uchars st inp ~base (pos + 2) limit pred
+      else
+        pos
+    else if b < 0xF0 then
+      if pred (checked_uchar st (pos + base) (utf8_three inp pos len b)) then
+        scan_uchars st inp ~base (pos + 3) limit pred
+      else
+        pos
+    else if pred (checked_uchar st (pos + base) (utf8_four inp pos len b)) then
+      scan_uchars st inp ~base (pos + 4) limit pred
+    else
+      pos
 
 let[@inline never] scan_while_uchar_refilling st ~keep_from start pred =
   let p = ref start in
@@ -3023,11 +3493,9 @@ let[@inline never] scan_while_uchar_refilling st ~keep_from start pred =
     else begin
       utf8_fill st keep_from !p;
       if !p < st.input_len then begin
-        let d = utf8_decode st.input (!p - st.base) (st.input_len - st.base) in
-        if not (Uchar.utf_decode_is_valid d) then
-          fail_str st !p tag_label label_utf8;
-        if pred (Uchar.utf_decode_uchar d) then
-          p := !p + Uchar.utf_decode_length d
+        let width = utf8_match_width st !p pred in
+        if width <> 0 then
+          p := !p + width
         else
           continue_loop := false
       end else
@@ -3233,7 +3701,7 @@ let[@inline never] within_source st stop outer src p =
     match src.feed with
     | Frame fr ->
         imin stop fr.limit
-    | Read _ | Chunks _ | Bigstrings _ ->
+    | Complete | Read _ | Chunks _ | Pushed _ | Bigstrings _ ->
         stop
   in
   let fr = { outer; limit; outer_len } in
@@ -3249,7 +3717,6 @@ let[@inline never] within_source st stop outer src p =
         feed = Frame fr;
         eof = src.eof || outer_len >= limit;
         window = src.window;
-        busy = false;
       };
   let outer_in_frame = st.in_frame in
   st.input_len <- imin outer_len limit;
@@ -3272,7 +3739,6 @@ let[@inline never] within_source st stop outer src p =
       st.in_frame <- outer_in_frame;
       raise exn
 
-let ctx_stride = 2
 let ctx_cut_bit = 1
 
 let cut_state st =
@@ -3280,10 +3746,9 @@ let cut_state st =
   if d = 0 then
     ignore (State.seal_frames st ~captures:true ~floor:0)
   else begin
-    let m = (d - 1) * ctx_stride in
-    let ctx = st.ctx in
-    if State.seal_frames st ~captures:true ~floor:(Array.unsafe_get ctx m) then
-      Array.unsafe_set ctx (m + 1) (Array.unsafe_get ctx (m + 1) lor ctx_cut_bit)
+    let frame = Array.unsafe_get st.ctx (d - 1) in
+    if State.seal_frames st ~captures:true ~floor:frame.scope_floor then
+      frame.scope_flags <- frame.scope_flags lor ctx_cut_bit
   end
 
 let[@inline never] fail_limit st ~from ~upto limit =
@@ -3611,10 +4076,13 @@ let expected_token ?help ?(notes = []) ?(proposals = []) ~upto label =
       (check_notes "Parseff.expected_token" notes)
       proposals
 
+let[@inline always] owns_diagnostics st c =
+  match st.config.diag with Some active -> c == active | None -> false
+
 let[@inline always] record_diagnostic c st value =
-  if st.diag == c.self then begin
+  if owns_diagnostics st c then begin
     c.rev <- value :: c.rev;
-    st.diag_len <- st.diag_len + 1
+    c.diag_len <- c.diag_len + 1
   end
 
 let[@inline never] commit_reset_held st =
@@ -3648,7 +4116,7 @@ let[@inline never] commit_reset_held st =
              && flags land frame_kind_mask <> frame_barrier
         in
         if flags land frame_held_bit <> 0 then
-          reach (i - 1) (imax top st.held_far.(i).pos) decided
+          reach (i - 1) (imax top st.frame_extras.held_far.(i).pos) decided
         else
           reach (i - 1) top decided
   in
@@ -3661,7 +4129,8 @@ let[@inline never] commit_reset_held st =
           flags land frame_kind_mask <> frame_barrier
           || flags land frame_recovery_bit <> 0
         then begin
-          if flags land frame_held_bit <> 0 then st.held_far.(i) <- far_none;
+          if flags land frame_held_bit <> 0 then
+            st.frame_extras.held_far.(i) <- far_none;
           clear (i - 1)
         end
     in
@@ -3671,7 +4140,7 @@ let[@inline never] commit_reset_held st =
 let[@inline] commit () =
   let st = get_state () in
   if State.commit_nearest st then
-    if st.diag == No_sink then
+    if st.config.diag == None then
       begin if st.far.pos >= st.pos then far_commit_reset st
       end
     else
@@ -3709,17 +4178,31 @@ let within n p =
   | Some src as outer ->
       within_source st stop outer src p
 
+let[@inline always] pause_recovery st =
+  match st.config.diag with
+  | None ->
+      ()
+  | Some c ->
+      c.recovery_off <- c.recovery_off + 1
+
+let[@inline always] resume_recovery st =
+  match st.config.diag with
+  | None ->
+      ()
+  | Some c ->
+      c.recovery_off <- c.recovery_off - 1
+
 let[@inline never] without_recovery st p =
-  st.recovery_off <- st.recovery_off + 1;
+  pause_recovery st;
   match p () with
   | v ->
-      st.recovery_off <- st.recovery_off - 1;
+      resume_recovery st;
       v
   | exception Fail ->
-      st.recovery_off <- st.recovery_off - 1;
+      resume_recovery st;
       raise_notrace Fail
   | exception exn ->
-      st.recovery_off <- st.recovery_off - 1;
+      resume_recovery st;
       raise exn
 
 let[@inline never] replay st frame p =
@@ -3737,9 +4220,8 @@ let open_choice st =
   let i = ref (st.frames_top - 1) in
   let found = ref false in
   while (not !found) && !i >= 0 do
-    while !d >= 0 && Array.unsafe_get st.ctx (!d * ctx_stride) > !i do
-      if Array.unsafe_get st.ctx ((!d * ctx_stride) + 1) land ctx_cut_bit <> 0
-      then
+    while !d >= 0 && (Array.unsafe_get st.ctx !d).scope_floor > !i do
+      if (Array.unsafe_get st.ctx !d).scope_flags land ctx_cut_bit <> 0 then
         sealing := true;
       decr d
     done;
@@ -3839,16 +4321,21 @@ let[@inline never] far_merge st saved =
 let allow_recovery st = if open_choice st then raise_notrace Fail
 
 let mark_recovered st base =
-  st.replay_far <- State.grown st.replay_far st.frames_top;
+  let extras = st.frame_extras in
+  if Array.length extras.replay_far < st.frames_top then begin
+    let replay_far = State.grow_far extras.replay_far st.frames_top in
+    st.frame_extras <- { extras with replay_far }
+  end;
+  let { replay_far; held_far; _ } = st.frame_extras in
   let acc = ref base in
   for i = st.frames_top - 1 downto 0 do
     let slot = (i * frame_stride) + 1 in
     let flags = Array.unsafe_get st.frames slot in
     if flags land frame_recovered_bit = 0 then begin
       Array.unsafe_set st.frames slot (flags lor frame_recovered_bit);
-      st.replay_far.(i) <- !acc
+      replay_far.(i) <- !acc
     end;
-    if flags land frame_held_bit <> 0 then acc := far_copy st.held_far.(i)
+    if flags land frame_held_bit <> 0 then acc := far_copy held_far.(i)
   done
 
 let look_ahead p =
@@ -3856,16 +4343,16 @@ let look_ahead p =
   let frame = State.push_rewind_frame st frame_barrier in
   let saved = st.far in
   if saved != far_none then st.far <- far_none;
-  st.recovery_off <- st.recovery_off + 1;
+  pause_recovery st;
   match p () with
   | v ->
-      st.recovery_off <- st.recovery_off - 1;
+      resume_recovery st;
       restore_rewind_frame st frame;
       State.pop_rewind_frame st frame;
       if st.far != saved then st.far <- saved;
       v
   | exception exn ->
-      st.recovery_off <- st.recovery_off - 1;
+      resume_recovery st;
       restore_rewind_frame st frame;
       State.pop_rewind_frame st frame;
       far_merge st saved;
@@ -3876,17 +4363,17 @@ let peek_with p =
   let frame = State.push_rewind_frame st frame_barrier in
   let saved = st.far in
   if saved != far_none then st.far <- far_none;
-  st.recovery_off <- st.recovery_off + 1;
+  pause_recovery st;
   match p () with
   | v ->
-      st.recovery_off <- st.recovery_off - 1;
+      resume_recovery st;
       let stop = st.pos in
       restore_rewind_frame st frame;
       State.pop_rewind_frame st frame;
       if st.far != saved then st.far <- saved;
       (v, stop)
   | exception exn ->
-      st.recovery_off <- st.recovery_off - 1;
+      resume_recovery st;
       restore_rewind_frame st frame;
       State.pop_rewind_frame st frame;
       far_merge st saved;
@@ -3900,21 +4387,21 @@ let not_followed_by ?(label = label_not_followed_by) p =
   let frame = State.push_rewind_frame st frame_barrier in
   let saved = st.far in
   if saved != far_none then st.far <- far_none;
-  st.recovery_off <- st.recovery_off + 1;
+  pause_recovery st;
   match p () with
   | _ ->
-      st.recovery_off <- st.recovery_off - 1;
+      resume_recovery st;
       restore_rewind_frame st frame;
       State.pop_rewind_frame st frame;
       st.far <- saved;
       fail_str_cold st start tag_label label
   | exception Fail ->
-      st.recovery_off <- st.recovery_off - 1;
+      resume_recovery st;
       restore_rewind_frame st frame;
       State.pop_rewind_frame st frame;
       st.far <- saved
   | exception exn ->
-      st.recovery_off <- st.recovery_off - 1;
+      resume_recovery st;
       restore_rewind_frame st frame;
       State.pop_rewind_frame st frame;
       far_merge st saved;
@@ -3927,16 +4414,28 @@ let advance_to target =
       "Parseff.advance_to: target is not in the input after the position";
   st.pos <- target
 
-let[@inline never] ctx_grow st =
+let[@inline never] ctx_grow st d frame =
   let old = st.ctx in
-  let meta = Array.make (imax 16 (2 * Array.length old)) 0 in
-  let names = Array.make (Array.length meta / ctx_stride) "" in
-  if Array.length old > 0 then begin
-    Array.blit old 0 meta 0 (Array.length old);
-    Array.blit st.ctx_names 0 names 0 (Array.length st.ctx_names)
-  end;
-  st.ctx <- meta;
-  st.ctx_names <- names
+  if Array.length old = 0 then
+    st.ctx <-
+      [|
+        frame;
+        empty_scope;
+        empty_scope;
+        empty_scope;
+        empty_scope;
+        empty_scope;
+        empty_scope;
+        empty_scope;
+      |]
+  else if d < Array.length old then
+    Array.unsafe_set old d frame
+  else begin
+    let frames = Array.make (2 * Array.length old) empty_scope in
+    Array.blit old 0 frames 0 (Array.length old);
+    Array.unsafe_set frames d frame;
+    st.ctx <- frames
+  end
 
 let[@inline never] far_contribute f d name start delimited =
   if f.chain_pos <> f.pos then begin
@@ -3952,18 +4451,29 @@ let[@inline always] context_exit st d name start delimited =
   st.ctx_top <- d
 
 let[@inline never] context_exit_cut st d =
-  if Array.unsafe_get st.ctx ((d * ctx_stride) + 1) land ctx_cut_bit <> 0 then
+  if (Array.unsafe_get st.ctx d).scope_flags land ctx_cut_bit <> 0 then
     ignore (State.seal_frames st ~captures:false ~floor:0)
 
 let[@inline always] context_run st delimited start name p =
   let d = st.ctx_top in
-  if (d + 1) * ctx_stride > Array.length st.ctx then ctx_grow st;
-  let m = d * ctx_stride in
-  Array.unsafe_set st.ctx m st.frames_top;
-  Array.unsafe_set st.ctx (m + 1)
-    ((start lsl ctx_start_shift) lor (Bool.to_int delimited * ctx_delimited_bit));
-  if Array.unsafe_get st.ctx_names d != name then
-    Array.unsafe_set st.ctx_names d name;
+  let flags =
+    (start lsl ctx_start_shift) lor (Bool.to_int delimited * ctx_delimited_bit)
+  in
+  let frame =
+    if d < Array.length st.ctx then
+      Array.unsafe_get st.ctx d
+    else
+      empty_scope
+  in
+  if frame == empty_scope then
+    ctx_grow st d
+      { scope_floor = st.frames_top; scope_flags = flags; scope_name = name }
+  else begin
+    frame.scope_floor <- st.frames_top;
+    frame.scope_flags <- flags;
+    if frame.scope_name != name then frame.scope_name <- name
+  end;
+
   st.ctx_top <- d + 1;
   match p () with
   | v ->
@@ -4022,7 +4532,7 @@ let context ?(delimited = false) ?start name p =
   let start =
     match start with None -> st.pos | Some start -> context_start st start
   in
-  match st.trace with
+  match st.config.trace with
   | None ->
       context_run st delimited start name p
   | Some f ->
@@ -4032,10 +4542,10 @@ let cut () = cut_state (get_state ())
 
 let rec_ p =
   let st = get_state () in
-  if st.current_depth >= st.max_depth then
+  if st.current_depth >= st.config.max_depth then
     raise
       (Depth_limit_exceeded
-         (st.max_depth, false, { at = st.pos; open_frames = [] })
+         (st.config.max_depth, false, { at = st.pos; open_frames = [] })
       );
   st.current_depth <- st.current_depth + 1;
   match p () with
@@ -4266,9 +4776,7 @@ let check_sealable st name =
       )
 
 let give st f v =
-  if st.frames_top > 0 then
-    ignore (State.seal_frames ~force:true st ~captures:true ~floor:0 : bool);
-  State.keep_effects_so_far st;
+  State.seal_output st;
   trace_emit st f v
 
 let rec iter_elements st ~at_least ~progress_first first next f =
@@ -4684,7 +5192,7 @@ let prec_accept st operand start top prec = function
 
 let prec_lower st frame start top prec =
   let again =
-    st.diag_len <> State.frame_diag_len st frame
+    State.diag_len st <> State.frame_diag_len st frame
     || State.trail_depth st <> State.frame_trail_depth st frame
   in
   let after = st.pos in
@@ -4710,7 +5218,7 @@ let prec_lower st frame start top prec =
 
 let[@inline] prec_base_stop st frame start value =
   if
-    st.diag_len = State.frame_diag_len st frame
+    State.diag_len st = State.frame_diag_len st frame
     && State.trail_depth st = State.frame_trail_depth st frame
   then
     st.pos <- start
@@ -4893,7 +5401,7 @@ and expr_skip st t frame start level hi rest ops all =
     expr_rescan st t frame start level hi rest all
   end else begin
     if
-      st.diag_len = State.frame_diag_len st frame
+      State.diag_len st = State.frame_diag_len st frame
       && State.trail_depth st = State.frame_trail_depth st frame
     then
       st.pos <- start
@@ -5412,37 +5920,27 @@ let rec scan_digits st ~keep_from p =
   else
     p
 
-(* Both operands of the division must be exact: up to 15 decimal digits
-   fit in binary64. Leave fractions to libc on 32-bit targets where an
-   extended-precision intermediate could introduce double rounding. *)
+(* A 15-digit significand and powers through 10^22 are exact in binary64
+   (5^22 fits in 53 bits). Scale once to avoid double rounding. *)
+let powers_of_ten =
+  let powers = Array.make 23 1. in
+  for i = 1 to Array.length powers - 1 do
+    powers.(i) <- powers.(i - 1) *. 10.
+  done;
+  powers
+
 let exact_digits =
   if Sys.int_size >= 54 then
     15
   else
     9
 
-let[@inline never] convert_decimal st start first whole stop =
-  let value = ref 0 in
-  for i = first to whole - 1 do
+let[@inline always] decimal_digits st initial first stop =
+  let value = ref initial in
+  for i = first to stop - 1 do
     value := (!value * 10) + Char.code (char_at st i) - Char.code '0'
   done;
-  let scale = ref 1 in
-  for i = whole + 1 to stop - 1 do
-    value := (!value * 10) + Char.code (char_at st i) - Char.code '0';
-    scale := !scale * 10
-  done;
-  st.pos <- stop;
-  let f = float_of_int !value in
-  let f =
-    if start = first then
-      f
-    else
-      -.f
-  in
-  if stop = whole then
-    f
-  else
-    f /. float_of_int !scale
+  !value
 
 let[@inline never] convert_long_number st start stop =
   let x = float_of_string (slice st start (stop - start)) in
@@ -5451,90 +5949,147 @@ let[@inline never] convert_long_number st start stop =
   st.pos <- stop;
   x
 
+let[@inline always] scale_decimal power f =
+  if power = 0 then
+    f
+  else if power < 0 then
+    f /. powers_of_ten.(-power)
+  else
+    f *. powers_of_ten.(power)
+
+(* Keep scaled values on libc where extended precision could round twice. *)
+let[@inline never] convert_decimal st start first whole mantissa stop exponent =
+  let fraction = mantissa - whole - Bool.to_int (mantissa > whole) in
+  let power = exponent - fraction in
+  if
+    whole - first + fraction > exact_digits
+    || (Sys.word_size <> 64 && stop <> whole)
+    || abs power >= Array.length powers_of_ten
+  then
+    convert_long_number st start stop
+  else begin
+    let value = decimal_digits st 0 first whole in
+    let value = decimal_digits st value (whole + 1) mantissa in
+    st.pos <- stop;
+    let f = float_of_int value in
+    if start = first then
+      scale_decimal power f
+    else
+      scale_decimal power (-.f)
+  end
+
+let[@inline never] convert_exponent st start first whole stop =
+  let keep_from = start in
+  let b = byte_at st ~keep_from (stop + 1) in
+  let d =
+    if b = Char.code '+' || b = Char.code '-' then
+      stop + 2
+    else
+      stop + 1
+  in
+  let digit = decimal_value (byte_at st ~keep_from d) in
+  if digit < 0 then
+    convert_decimal st start first whole stop stop 0
+  else
+    let last = scan_digits st ~keep_from (d + 1) in
+    if last - d > 2 then
+      convert_long_number st start last
+    else
+      let e = decimal_digits st digit (d + 1) last in
+      let exponent =
+        if b = Char.code '-' then
+          -e
+        else
+          e
+      in
+      convert_decimal st start first whole stop last exponent
+
+let digit_floats =
+  Array.init 10 (fun i ->
+      let x = float_of_int i in
+      (x, -.x)
+  )
+
 let[@inline never] handle_number st =
   let start = st.pos in
   let keep_from = start in
+  let b = byte_at st ~keep_from start in
   let first =
-    if byte_at st ~keep_from start = Char.code '-' then
+    if b = Char.code '-' then begin
+      if decimal_value (byte_at st ~keep_from (start + 1)) < 0 then
+        fail_str st (start + 1) tag_label label_digit;
       start + 1
-    else
+    end else begin
+      if decimal_value b < 0 then fail_str st start tag_label label_number;
       start
+    end
   in
-  if decimal_value (byte_at st ~keep_from first) < 0 then
-    fail_str st first tag_label
-      ( if start = first then
-          label_number
-        else
-          label_digit
-      );
   let whole = scan_digits st ~keep_from (first + 1) in
-  let stop =
-    if
-      byte_at st ~keep_from whole = Char.code '.'
-      && decimal_value (byte_at st ~keep_from (whole + 1)) >= 0
-    then
-      scan_digits st ~keep_from (whole + 2)
-    else
-      whole
-  in
-  if byte_at st ~keep_from stop lor 0x20 = Char.code 'e' then
-    let b = byte_at st ~keep_from (stop + 1) in
-    let d =
-      if b = Char.code '+' || b = Char.code '-' then
-        stop + 2
-      else
-        stop + 1
-    in
-    let stop =
-      if decimal_value (byte_at st ~keep_from d) >= 0 then
-        scan_digits st ~keep_from (d + 1)
-      else
-        stop
-    in
-    convert_long_number st start stop
-  else if
-    stop - first <= exact_digits + Bool.to_int (stop > whole)
-    && (Sys.word_size = 64 || stop = whole)
+  let c = byte_at st ~keep_from whole in
+  if c = Char.code '.' && decimal_value (byte_at st ~keep_from (whole + 1)) >= 0
   then
-    convert_decimal st start first whole stop
-  else
-    convert_long_number st start stop
+    let stop = scan_digits st ~keep_from (whole + 2) in
+    if byte_at st ~keep_from stop lor 0x20 = Char.code 'e' then
+      convert_exponent st start first whole stop
+    else
+      convert_decimal st start first whole stop stop 0
+  else if c lor 0x20 = Char.code 'e' then
+    convert_exponent st start first whole whole
+  else if whole = first + 1 then begin
+    st.pos <- whole;
+    let positive, negative =
+      digit_floats.(Char.code (char_at st first) - Char.code '0')
+    in
+    if first = start then
+      positive
+    else
+      negative
+  end else
+    convert_decimal st start first whole whole whole 0
 
 let number () =
   let st = get_state () in
   handle_number st
 
-let[@inline always] hex_value b =
-  if b >= 0x30 && b <= 0x39 then
-    b - 0x30
-  else
-    let l = b lor 0x20 in
-    if l >= 0x61 && l <= 0x66 then
-      l - 0x57
-    else
-      -1
+let hex_digits =
+  String.init 256 (fun b ->
+      match Char.chr b with
+      | '0' .. '9' ->
+          Char.chr (b - 0x30)
+      | 'A' .. 'F' | 'a' .. 'f' ->
+          Char.chr ((b lor 0x20) - 0x57)
+      | _ ->
+          '\xff'
+  )
 
 let label_hex = "hexadecimal integer"
 let label_hex_range = "hexadecimal integer in int range"
 
-let[@inline never] handle_hex_integer st =
-  let start = st.pos in
-  let p = ref start in
-  let acc = ref 0 in
-  let d = ref (hex_value (byte_at st ~keep_from:start start)) in
-  if !d < 0 then fail_str st start tag_label label_hex;
-  while !d >= 0 do
-    if !acc > max_int lsr 4 then fail_str st start tag_label label_hex_range;
-    acc := (!acc lsl 4) lor !d;
-    incr p;
-    d := hex_value (byte_at st ~keep_from:start !p)
-  done;
-  st.pos <- !p;
-  !acc
+let finish_hex st start p acc =
+  if p = start then fail_str st start tag_label label_hex;
+  st.pos <- p;
+  acc
+
+let rec scan_hex st start input stop i acc =
+  if i < stop then
+    let b = Char.code (Bytes.unsafe_get input i) in
+    let d = Char.code (String.unsafe_get hex_digits b) in
+    if d = 0xff then
+      finish_hex st start (st.base + i) acc
+    else begin
+      if acc > max_int lsr 4 then fail_str st start tag_label label_hex_range;
+      scan_hex st start input stop (i + 1) ((acc lsl 4) lor d)
+    end
+  else
+    let p = st.base + i in
+    if st.source != None && fill st ~keep_from:start (p + 1) then
+      scan_hex st start st.input (st.input_len - st.base) (p - st.base) acc
+    else
+      finish_hex st start p acc
 
 let hex_integer () =
   let st = get_state () in
-  handle_hex_integer st
+  scan_hex st st.pos st.input (st.input_len - st.base) (st.pos - st.base) 0
 
 let is_letter_char c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 let[@inline] letter () = satisfy ~label:"letter" is_letter_char
@@ -5569,18 +6124,13 @@ let[@inline] whitespace ?(at_least = 0) () =
 
 let[@inline] skip_whitespace () =
   let st = get_state () in
-  let base = st.base in
-  let inp = st.input in
-  let len = st.input_len - base in
-  let i = ref (st.pos - base) in
-  while !i < len && is_whitespace (Bytes.unsafe_get inp !i) do
-    incr i
-  done;
-  if !i < len || st.source == None then
-    st.pos <- !i + base
-  else
-    st.pos <-
-      scan_while_refilling st ~keep_from:no_keep (!i + base) is_whitespace
+  let p = st.pos in
+  if p < st.input_len then
+    begin if is_whitespace (char_at st p) then
+      st.pos <- scan_whitespace st ~keep_from:no_keep (p + 1)
+    end
+  else if st.source != None then
+    st.pos <- scan_while_refilling st ~keep_from:no_keep p is_whitespace
 
 let[@inline] lexeme ?(skip = skip_whitespace) p =
   let v = p () in
@@ -5776,11 +6326,9 @@ module Utf8 = struct
       if !p >= st.input_len then
         scanning := false
       else begin
-        let d = utf8_decode st.input (!p - st.base) (st.input_len - st.base) in
-        if not (Uchar.utf_decode_is_valid d) then
-          fail_str st !p tag_label label_utf8;
-        if pred (Uchar.utf_decode_uchar d) then begin
-          p := !p + Uchar.utf_decode_length d;
+        let width = utf8_match_width st !p pred in
+        if width <> 0 then begin
+          p := !p + width;
           incr n
         end else
           scanning := false
@@ -5797,13 +6345,9 @@ module Utf8 = struct
         if !scanning then begin
           fill_uchar st ~keep_from !p;
           if !p < st.input_len then begin
-            let d =
-              utf8_decode st.input (!p - st.base) (st.input_len - st.base)
-            in
-            if not (Uchar.utf_decode_is_valid d) then
-              fail_str st !p tag_label label_utf8;
-            if pred (Uchar.utf_decode_uchar d) then begin
-              let stop = !p + Uchar.utf_decode_length d in
+            let width = utf8_match_width st !p pred in
+            if width <> 0 then begin
+              let stop = !p + width in
               st.pos <- imin keep_from !p;
               fail_limit st ~from:start ~upto:stop at_most
             end
@@ -5941,7 +6485,7 @@ let char_len_to s i stop =
   else
     char_len s i
 
-let count_code_points ?limit s a b =
+let count_code_points ?(source_open = false) ?(limit = max_int) s a b =
   let n = ref 0 and i = ref a in
   while
     !i + 8 <= b
@@ -5955,7 +6499,12 @@ let count_code_points ?limit s a b =
       incr i;
       incr n
     end else begin
-      let len = char_len ?limit s !i in
+      let len =
+        if source_open then
+          char_len ~limit s !i
+        else
+          char_len_to s !i limit
+      in
       if !i + len <= b then incr n;
       i := !i + len
     end
@@ -6349,12 +6898,17 @@ let shown_of ~input ~base ~input_len ~source_open ~limit idx ~pos ~notes frames
     if p > input_len then
       None
     else if line_start >= base then
-      Some (1 + count_code_points ~limit input (line_start - base) (p - base))
+      Some
+        (1
+        + count_code_points ~source_open ~limit input (line_start - base)
+            (p - base)
+        )
     else if idx.cut_line = line_start && idx.cut_at >= base && p >= idx.cut_at
     then
       Some
         (1 + idx.cut_chars
-        + count_code_points ~limit input (idx.cut_at - base) (p - base)
+        + count_code_points ~source_open ~limit input (idx.cut_at - base)
+            (p - base)
         )
     else
       None
@@ -7346,7 +7900,9 @@ let compare_expected a b =
   | _ ->
       Int.compare (expected_rank a) (expected_rank b)
 
-let expected_of_far f =
+let no_alternative = Failed "no alternative matched"
+
+let expected_of_far f found =
   let describe kind s =
     let payload = kind lsr 3 in
     let tag = kind land 7 in
@@ -7355,7 +7911,12 @@ let expected_of_far f =
     else if tag = tag_byte then
       Literal (String.make 1 (Char.chr payload))
     else if tag = tag_literal then
-      Literal (String.sub s payload (String.length s - payload))
+      Literal
+        ( if payload = 0 then
+            s
+          else
+            String.sub s payload (String.length s - payload)
+        )
     else if tag = tag_label then
       Label s
     else if tag = tag_end_of_input then
@@ -7393,9 +7954,9 @@ let expected_of_far f =
   let total = f.n + far_over_len f in
   if total = 1 && f.n = 1 then
     if f.k0 = none_kind then
-      ([], 0)
+      no_alternative
     else
-      ([ describe f.k0 f.s0 ], 0)
+      Expected { items = (describe f.k0 f.s0, []); found; more = 0 }
   else
     let items = Array.make total End_of_input in
     let n = ref 0 in
@@ -7460,14 +8021,10 @@ let expected_of_far f =
       end
     done;
     let n = !kept in
-    if n <= 1 then
-      ( ( if n = 0 then
-            []
-          else
-            [ items.(0) ]
-        ),
-        0
-      )
+    if n = 0 then
+      no_alternative
+    else if n = 1 then
+      Expected { items = (items.(0), []); found; more = 0 }
     else begin
       let order = Array.make n 0 in
       for k = 1 to n - 1 do
@@ -7507,18 +8064,20 @@ let expected_of_far f =
         end
       in
       let l = ref [] in
-      for k = shown - 1 downto 0 do
+      for k = shown - 1 downto 1 do
         l := items.(order.(k)) :: !l
       done;
-      (!l, d - shown)
+      Expected { items = (items.(order.(0)), !l); found; more = d - shown }
     end
 
-let unread_limit st =
-  match st.source with
-  | Some src when not src.eof ->
-      st.input_len - st.base
+(* A frame can end inside a buffered scalar. Only the physical end of the
+   stream truncates it for column counting; spare capacity is not input. *)
+let rec buffered_end src len =
+  match src.feed with
+  | Frame { outer = Some outer; outer_len; _ } ->
+      buffered_end outer outer_len
   | _ ->
-      max_int
+      len
 
 let found_of st ~open_end stop pos =
   if pos >= stop then
@@ -7552,7 +8111,7 @@ let found_of st ~open_end stop pos =
     end else begin
       let n =
         if open_end then
-          char_len ~limit:(unread_limit st) st.input rel
+          char_len ~limit:len st.input rel
         else
           char_len_to st.input rel len
       in
@@ -7607,13 +8166,15 @@ let found_of_far st f pos =
   let clip = far_clip f in
   let stop = imax st.base (imin clip st.input_len) in
   let all_short = ref true and all_value = ref true and value = ref None in
-  let token = ref 0 in
-  begin match far_over f with
-  | Some o ->
-      List.iter (fun (k, _) -> token := token_width !token k) o.oitems
-  | None ->
-      ()
-  end;
+  let token =
+    ref
+      ( match far_over f with
+      | Some o ->
+          List.fold_left (fun w (k, _) -> token_width w k) 0 o.oitems
+      | None ->
+          0
+      )
+  in
   for i = 0 to f.n - 1 do
     let kind = far_item_kind f i in
     let tag = kind land 7 and payload = kind lsr 3 in
@@ -7670,23 +8231,23 @@ let scan_location input ~from ~lines ~start pos =
 let memory_location st pos =
   if pos < 0 || pos > st.input_len then
     None
+  else if st.line_index = Unindexed then
+    scan_location st.input ~from:0 ~lines:0 ~start:0 pos
   else
-    match st.line_index with
-    | Some idx when idx.scanned_up_to >= pos ->
-        let li = find_line idx pos in
-        Some
-          {
-            offset = pos;
-            line = idx.line_base + li + 1;
-            byte_col = pos - idx.starts.(li) + 1;
-          }
-    | Some idx ->
-        scan_location st.input ~from:idx.scanned_up_to
-          ~lines:(idx.line_base + idx.count - 1)
-          ~start:idx.starts.(idx.count - 1)
-          pos
-    | None ->
-        scan_location st.input ~from:0 ~lines:0 ~start:0 pos
+    let idx = line_index_of st in
+    if idx.scanned_up_to >= pos then
+      let li = find_line idx pos in
+      Some
+        {
+          offset = pos;
+          line = idx.line_base + li + 1;
+          byte_col = pos - idx.starts.(li) + 1;
+        }
+    else
+      scan_location st.input ~from:idx.scanned_up_to
+        ~lines:(idx.line_base + idx.count - 1)
+        ~start:idx.starts.(idx.count - 1)
+        pos
 
 let build st ~last ~pos ?(notes = []) ?help ?(proposals = Bounded [])
     ?(stack_limit = false) kind span frames =
@@ -7696,20 +8257,17 @@ let build st ~last ~pos ?(notes = []) ?help ?(proposals = Bounded [])
   in
   match st.source with
   | None ->
-      ( match st.line_index with
-      | Some idx when idx.hint > idx.scanned_up_to ->
-          extend_line_index idx ~base_offset:st.base st.input idx.hint
-      | _ ->
-          ()
-      );
-      let location = memory_location st pos in
       let scanned =
         match st.line_index with
-        | Some idx ->
-            imax idx.scanned_up_to idx.hint
-        | None ->
+        | Unindexed ->
             0
+        | Indexed _ | First_buffer _ | Deferred _ ->
+            let idx = line_index_of st in
+            if idx.hint > idx.scanned_up_to then
+              extend_line_index idx ~base_offset:st.base st.input idx.hint;
+            idx.scanned_up_to
       in
+      let location = memory_location st pos in
       if not last then begin
         let reach =
           List.fold_left
@@ -7719,15 +8277,10 @@ let build st ~last ~pos ?(notes = []) ?help ?(proposals = Bounded [])
             pos notes
         in
         let reach = imin reach st.input_len in
-        match st.line_index with
-        | Some idx ->
-            if reach > idx.hint then idx.hint <- reach
-        | None ->
-            if reach > 0 then begin
-              let idx = create_line_index () in
-              idx.hint <- reach;
-              st.line_index <- Some idx
-            end
+        if reach > 0 then begin
+          let idx = line_index_of st in
+          if reach > idx.hint then idx.hint <- reach
+        end
       end;
       {
         severity = `Error;
@@ -7752,14 +8305,14 @@ let build st ~last ~pos ?(notes = []) ?help ?(proposals = Bounded [])
           };
       }
   | Some src ->
-      flush_line_index st;
       let idx = line_index_of st in
       if idx.hint > idx.scanned_up_to then
         extend_line_index idx ~base_offset:st.base st.input idx.hint;
       let shown =
         shown_of ~input:st.input ~base:st.base ~input_len:st.input_len
-          ~source_open:(not src.eof) ~limit:(unread_limit st) idx ~pos ~notes
-          frames
+          ~source_open:(not src.eof)
+          ~limit:(buffered_end src st.input_len - st.base)
+          idx ~pos ~notes frames
       in
       let location =
         if pos >= idx.starts.(0) && pos <= st.input_len then begin
@@ -7832,13 +8385,9 @@ let error_of_far ~last st outer =
       let span = extras_span pos x in
       build st ~last ~pos:span.start (Limit_exceeded { limit }) span frames
   | _ ->
-      begin match expected_of_far f with
-      | [], _ ->
-          build st ~last ~pos (Failed "no alternative matched")
-            { start = pos; stop = pos }
-            frames
-      | x :: xs, more ->
-          let found, span = found_of_far st f pos in
+      let found, span = found_of_far st f pos in
+      begin match expected_of_far f found with
+      | Expected _ as kind ->
           let help, notes, proposals =
             match far_over f with
             | Some o ->
@@ -7846,9 +8395,9 @@ let error_of_far ~last st outer =
             | None ->
                 (None, [], Bounded [])
           in
-          build st ~last ~pos ~notes ?help ~proposals
-            (Expected { items = (x, xs); found; more })
-            span frames
+          build st ~last ~pos ~notes ?help ~proposals kind span frames
+      | kind ->
+          build st ~last ~pos kind { start = pos; stop = pos } frames
       end
 
 let error_plain ?stack_limit ~last st pos kind frames =
@@ -7857,16 +8406,12 @@ let error_plain ?stack_limit ~last st pos kind frames =
 let outer_contexts st pos =
   let acc = ref [] in
   for d = st.ctx_top - 1 downto 0 do
-    let m = d * ctx_stride in
-    let flags = Array.unsafe_get st.ctx (m + 1) in
+    let frame = Array.unsafe_get st.ctx d in
+    let flags = frame.scope_flags in
     let start = flags lsr ctx_start_shift in
     if pos > start then
       acc :=
-        ( Array.unsafe_get st.ctx_names d,
-          start,
-          flags land ctx_delimited_bit <> 0
-        )
-        :: !acc
+        (frame.scope_name, start, flags land ctx_delimited_bit <> 0) :: !acc
   done;
   !acc
 
@@ -7875,10 +8420,10 @@ let warn ?from ?upto ?(notes = []) ?help e =
   let upto = range_bound "Parseff.warn" "upto" upto in
   let notes = check_notes "Parseff.warn" notes in
   let st = get_state () in
-  match st.diag with
-  | No_sink ->
+  match st.config.diag with
+  | None ->
       ()
-  | Sink c ->
+  | Some c ->
       let span =
         extras_span st.pos { from; upto; notes; help; proposals = Bounded [] }
       in
@@ -7889,7 +8434,7 @@ let warn ?from ?upto ?(notes = []) ?help e =
       record_diagnostic c st { e with severity = `Warning }
 
 let captured st start e =
-  match st.trace with
+  match st.config.trace with
   | None ->
       ()
   | Some f ->
@@ -7919,7 +8464,7 @@ let capture ?(release = false) ?(contexts = `All) p =
   if saved != far_none then st.far <- far_none;
   State.hold_far st frame saved;
   match
-    if st.diag == No_sink then
+    if st.config.diag == None then
       p ()
     else
       without_recovery st p
@@ -7943,9 +8488,9 @@ let rec take_entries l k acc =
     match l with x :: rest -> take_entries rest (k - 1) (x :: acc) | [] -> acc
 
 let removed_entries st frame c =
-  if st.diag == c.self then
+  if owns_diagnostics st c then
     in_source_order
-      (take_entries c.rev (st.diag_len - State.frame_diag_len st frame) [])
+      (take_entries c.rev (c.diag_len - State.frame_diag_len st frame) [])
   else
     []
 
@@ -8052,7 +8597,7 @@ let recovering_on st ~release ~contexts ~record ~progress errors ~sync parser
 
 let recovering st ~release ~contexts ~record ~progress errors ~sync parser hole
     =
-  if st.recovery_off > 0 then
+  if errors.recovery_off > 0 then
     parser ()
   else
     recovering_on st ~release ~contexts ~record ~progress errors ~sync parser
@@ -8060,8 +8605,8 @@ let recovering st ~release ~contexts ~record ~progress errors ~sync parser hole
 
 let recover ?(release = false) ?(contexts = `All) ?keep ~sync parser hole =
   let st = get_state () in
-  match st.diag with
-  | Sink errors when st.recovery_off = 0 && have st 1 ->
+  match st.config.diag with
+  | Some errors when errors.recovery_off = 0 && have st 1 ->
       recovering_on st ~release ~contexts
         ~record:(record_of_keep errors st keep)
         ~progress:true errors ~sync parser hole
@@ -8183,8 +8728,8 @@ let require_on st errors parser missing =
 
 let require parser missing =
   let st = get_state () in
-  match st.diag with
-  | Sink errors when st.recovery_off = 0 ->
+  match st.config.diag with
+  | Some errors when errors.recovery_off = 0 ->
       require_on st errors parser missing
   | _ ->
       parser ()
@@ -8275,7 +8820,7 @@ let list_on st errors ~release ~contexts ~keep ~sep ~trailing ~close ~sync
             List.rev acc
           )
     else
-      let recorded = st.diag_len in
+      let recorded = errors.diag_len in
       let frame = State.push_rewind_frame st frame_step in
       match attempt frame item with
       | None ->
@@ -8284,7 +8829,7 @@ let list_on st errors ~release ~contexts ~keep ~sep ~trailing ~close ~sync
           if st.pos <> start then (
             State.pop_rewind_frame st frame;
             steps (v :: acc)
-          ) else if st.diag_len = recorded then (
+          ) else if errors.diag_len = recorded then (
             restore_rewind_frame st frame;
             State.pop_rewind_frame st frame;
             List.rev acc
@@ -8344,7 +8889,7 @@ let list_on st errors ~release ~contexts ~keep ~sep ~trailing ~close ~sync
                 List.rev acc
               )
         else
-          let recorded = st.diag_len in
+          let recorded = errors.diag_len in
           let again () =
             ignore (s ());
             item ()
@@ -8357,7 +8902,7 @@ let list_on st errors ~release ~contexts ~keep ~sep ~trailing ~close ~sync
               if st.pos <> at then (
                 State.pop_rewind_frame st frame;
                 after ~empty:(st.pos = el) s (v :: acc)
-              ) else if st.diag_len = recorded then (
+              ) else if errors.diag_len = recorded then (
                 restore_rewind_frame st frame;
                 State.pop_rewind_frame st frame;
                 List.rev acc
@@ -8441,8 +8986,8 @@ let list_on st errors ~release ~contexts ~keep ~sep ~trailing ~close ~sync
 let list ?(release = false) ?(contexts = `All) ?keep ?sep ?(trailing = false)
     ~close ~sync element hole =
   let st = get_state () in
-  match st.diag with
-  | Sink errors when st.recovery_off = 0 && not (open_choice st) ->
+  match st.config.diag with
+  | Some errors when errors.recovery_off = 0 && not (open_choice st) ->
       list_on st errors ~release ~contexts ~keep ~sep ~trailing ~close ~sync
         element hole
   | _ -> (
@@ -8498,7 +9043,6 @@ let with_diagnostics st ~all thunk (c : diagnostics) =
   if not (Atomic.compare_and_set c.busy false true) then
     invalid_arg "Parseff: these diagnostics are in use by another parse";
   diagnostics_reset c;
-  st.diag <- c.self;
   match run_detailed st ~all thunk with
   | r ->
       Atomic.set c.busy false;
@@ -8508,9 +9052,9 @@ let with_diagnostics st ~all thunk (c : diagnostics) =
       Atomic.set c.busy false;
       Printexc.raise_with_backtrace exn bt
 
-let run st ~consume ~diagnostics parser =
+let run st ~consume parser =
   let all = match consume with `Partial -> false | `All -> true in
-  match diagnostics with
+  match st.config.diag with
   | None ->
       run_detailed st ~all parser
   | Some c ->
@@ -8519,40 +9063,61 @@ let run st ~consume ~diagnostics parser =
 let parse ?(max_depth = 128) ?diagnostics ?trace ?(consume = `All) input
     (parser : unit -> 'a) =
   check_max_depth "parse" max_depth;
-  run (State.for_input ~input ~max_depth ~trace) ~consume ~diagnostics parser
+  run (State.for_input ~input ~max_depth ~trace ~diagnostics) ~consume parser
 
-let run_source ~copy st src ~consume ~diagnostics parser =
-  match run st ~consume ~diagnostics parser with
+let run_source ~copy st src ~consume parser =
+  match run st ~consume parser with
   | r ->
-      State.keep_unread ~copy st src;
+      Input_window.keep_unread ~copy st src;
       r
   | exception exn ->
       let bt = Printexc.get_raw_backtrace () in
-      State.keep_unread ~copy:false st src;
+      Input_window.detach_pending_prefix st src;
+      Input_window.keep_unread ~copy:false st src;
       Printexc.raise_with_backtrace exn bt
 
-let with_source name (src : Byte_source.t) f =
-  if src.busy then
+let acquire_source name (src : Byte_source.t) window =
+  if src.window <> 0 then
     invalid_arg ("Parseff." ^ name ^ ": the source is in use by another parse");
-  src.busy <- true;
-  match f () with
-  | v ->
-      src.busy <- false;
-      v
-  | exception exn ->
-      let bt = Printexc.get_raw_backtrace () in
-      src.busy <- false;
-      Printexc.raise_with_backtrace exn bt
+  src.window <- window
+
+let release_source (src : Byte_source.t) v =
+  (* Read-ahead is already in [unread]. Only a suffix not yet handed to
+     the parser needs to keep the producer's buffer alive. *)
+  ( match src.feed with
+  | Chunks (c, _)
+    when c.pending_pos > 0 && c.pending_pos = String.length c.pending ->
+      c.pending <- "";
+      c.pending_pos <- 0
+  | Bigstrings b when b.slice_pos > 0 && b.slice_pos = b.slice_stop ->
+      b.slice <- Byte_source.empty_bigstring;
+      b.slice_pos <- 0;
+      b.slice_stop <- 0
+  | _ ->
+      ()
+  );
+  src.window <- 0;
+  v
+
+let release_source_exn (src : Byte_source.t) exn =
+  let bt = Printexc.get_raw_backtrace () in
+  release_source src ();
+  Printexc.raise_with_backtrace exn bt
 
 let parse_source ?(max_depth = 128)
     ?(backtrack_window = default_backtrack_window) ?diagnostics ?trace
     ?(consume = `All) (src : Byte_source.t) (parser : unit -> 'a) =
   check_max_depth "Source.parse" max_depth;
   check_backtrack_window backtrack_window;
-  with_source "Source.parse" src (fun () ->
-      let st = State.for_source ~src ~max_depth ~backtrack_window ~trace in
-      run_source ~copy:true st src ~consume ~diagnostics parser
-  )
+  acquire_source "Source.parse" src backtrack_window;
+  match
+    let st = State.for_source ~src ~max_depth ~trace ~diagnostics in
+    run_source ~copy:true st src ~consume parser
+  with
+  | v ->
+      release_source src v
+  | exception exn ->
+      release_source_exn src exn
 
 let no_progress st start ~held idle_at =
   if st.pos <> start then
@@ -8573,7 +9138,7 @@ let parse_source_each ?(max_depth = 128)
   let idle_at = ref (-1) in
   let state () =
     if src.stamp <> !stamp then begin
-      current := State.for_source ~src ~max_depth ~backtrack_window ~trace;
+      current := State.for_source ~src ~max_depth ~trace ~diagnostics;
       idle_at := -1
     end;
     !current
@@ -8581,9 +9146,10 @@ let parse_source_each ?(max_depth = 128)
   let held = ref false in
   let element () =
     let st = !current in
-    if have st 1 then
+    if have st 1 then begin
+      Input_window.detach_pending_prefix st src;
       Some (parser ())
-    else
+    end else
       match pending with
       | Some pending when pending () ->
           held := true;
@@ -8596,8 +9162,8 @@ let parse_source_each ?(max_depth = 128)
   let raised = ref false in
   let finish st =
     ended := true;
-    State.keep_unread ~copy:true st src;
-    stamp := src.stamp
+    Input_window.keep_unread ~copy:true st src;
+    current := State.none
   in
   let rec node i () =
     if !raised then
@@ -8609,22 +9175,26 @@ let parse_source_each ?(max_depth = 128)
       forced := i + 1;
       Option.iter diagnostics_clear diagnostics;
       Seq.Nil
-    end else
-      with_source "Source.parse_each" src next
+    end else begin
+      acquire_source "Source.parse_each" src backtrack_window;
+      match next () with
+      | v ->
+          release_source src v
+      | exception exn ->
+          current := State.none;
+          release_source_exn src exn
+    end
   and next () =
     incr forced;
     let st = state () in
-    st.far <- far_none;
+    if st.far != far_none then st.far <- far_none;
     let start = st.pos in
     held := false;
     raised := true;
     if start < st.input_len then
-      deliver st start
-        (run_source ~copy:false st src ~consume:`Partial ~diagnostics parser)
+      deliver st start (run_source ~copy:false st src ~consume:`Partial parser)
     else
-      match
-        run_source ~copy:false st src ~consume:`Partial ~diagnostics element
-      with
+      match run_source ~copy:false st src ~consume:`Partial element with
       | Ok None ->
           raised := false;
           finish st;
@@ -8654,97 +9224,64 @@ let parse_source_each ?(max_depth = 128)
   in
   node 0
 
-type _ Effect.t += Need : string option Effect.t
 type 'a step = Await | Done of ('a * string, error) Stdlib.result
 
-type 'r outcome =
-  | Finished of 'r
-  | Paused of (string option, 'r outcome) Effect.Deep.continuation
-
 type 'r status =
-  | Fresh of (unit -> 'r)
-  | Waiting of (string option, 'r outcome) Effect.Deep.continuation
+  | Fresh of chunks * (unit -> 'r)
+  | Waiting of (string, 'r status) Effect.Deep.continuation
   | Running
   | Ended
+  | Finished of 'r
 
-type 'r pushed = {
-  mutable status : 'r status;
-  mutable first : string option;
-  mutable closed : bool;
-}
+type 'r pushed = { mutable status : 'r status; closed : bool ref }
 
-type 'a partial = ('a * string, error) Stdlib.result pushed
+type 'a partial = 'a step pushed
 
-let pause_handler =
-  {
-    Effect.Deep.retc = (fun r -> Finished r);
-    exnc =
-      (fun exn ->
-        Printexc.raise_with_backtrace exn (Printexc.get_raw_backtrace ())
-      );
-    effc =
-      (fun (type b) (eff : b Effect.t) ->
-        match eff with
-        | Need ->
-            Some (fun (k : (b, _) Effect.Deep.continuation) -> Paused k)
-        | _ ->
-            None
-      );
-  }
+let start body =
+  match body () with
+  | r ->
+      Finished r
+  | exception exn ->
+      Printexc.raise_with_backtrace exn (Printexc.get_raw_backtrace ())
+  | effect Need, k ->
+      Waiting k
 
-let leftover t st c =
+let leftover st c =
   let buffered = st.input_len - st.pos in
   let rest = String.length c.pending - c.pending_pos in
-  let pending =
-    if rest = 0 then
-      slice st st.pos buffered
-    else begin
-      let buf = Bytes.create (buffered + rest) in
-      Bytes.blit st.input (st.pos - st.base) buf 0 buffered;
-      Bytes.blit_string c.pending c.pending_pos buf buffered rest;
-      Bytes.unsafe_to_string buf
-    end
-  in
-  match t.first with
-  | Some chunk ->
-      t.first <- None;
-      pending ^ chunk
-  | None ->
-      pending
-
-let pushed_chunks t =
-  let next () =
-    match t.first with
-    | Some _ as chunk ->
-        t.first <- None;
-        chunk
-    | None ->
-        if t.closed then
-          None
-        else begin
-          State.release ();
-          Effect.perform Need
-        end
-  in
-  { next; pending = ""; pending_pos = 0 }
+  (* The last chunk starts at [input_len - pending_pos], even after a
+     refill has dropped earlier bytes. *)
+  if buffered = c.pending_pos then
+    c.pending
+  else if rest = 0 then
+    slice st st.pos buffered
+  else begin
+    let buf = Bytes.create (buffered + rest) in
+    Bytes.blit st.input (st.pos - st.base) buf 0 buffered;
+    Bytes.blit_string c.pending c.pending_pos buf buffered rest;
+    Bytes.unsafe_to_string buf
+  end
 
 let parse_partial ?(max_depth = 128)
     ?(backtrack_window = default_backtrack_window) ?diagnostics ?trace
     (parser : unit -> 'a) : 'a partial =
   check_max_depth "Push.parse" max_depth;
   check_backtrack_window ~name:"Push.parse" backtrack_window;
-  let t = { status = Ended; first = None; closed = false } in
-  let c = pushed_chunks t in
-  let src = Byte_source.make ~initial:"" ~eof:false (Chunks c) in
-  let st = State.for_source ~src ~max_depth ~backtrack_window ~trace in
+  let t = { status = Ended; closed = ref false } in
+  let c = { pending = ""; pending_pos = 0 } in
+  let src =
+    Byte_source.make ~initial:"" ~window:backtrack_window (Pushed (c, t.closed))
+  in
+  let st = State.for_source ~src ~max_depth ~trace ~diagnostics in
   t.status <-
     Fresh
-      (fun () ->
-        match run st ~consume:`Partial ~diagnostics parser with
-        | Ok v ->
-            Ok (v, leftover t st c)
-        | Error _ as e ->
-            e
+      ( c,
+        fun () ->
+          match run st ~consume:`Partial parser with
+          | Ok v ->
+              Done (Ok (v, leftover st c))
+          | Error _ as e ->
+              Done e
       );
   t
 
@@ -8752,43 +9289,50 @@ let in_parser name =
   if State.current () != State.none then
     invalid_arg ("Parseff." ^ name ^ ": called from inside a parser")
 
-let step name t chunk =
-  let status = t.status in
-  ( match status with
-  | Fresh _ | Waiting _ ->
-      ()
-  | Running ->
-      invalid_arg ("Parseff." ^ name ^ ": called from its own parser")
-  | Ended ->
-      invalid_arg ("Parseff." ^ name ^ ": the parse is done")
-  );
-  in_parser name;
-  if chunk = None then t.closed <- true;
+let resume t status chunk closed await =
+  if closed then t.closed := true;
   t.status <- Running;
   match
     match status with
-    | Fresh body ->
-        t.first <- chunk;
-        Effect.Deep.match_with body () pause_handler
+    | Fresh (c, body) ->
+        c.pending <- chunk;
+        start body
     | Waiting k ->
         Effect.Deep.continue k chunk
-    | Running | Ended ->
+    | Running | Ended | Finished _ ->
         assert false
   with
-  | Paused k as r ->
-      t.status <- Waiting k;
-      r
-  | Finished _ as r ->
+  | Waiting _ as r ->
+      t.status <- r;
+      await
+  | Finished r ->
       t.status <- Ended;
       r
+  | Fresh _ | Running | Ended ->
+      assert false
   | exception exn ->
       let bt = Printexc.get_raw_backtrace () in
       t.status <- Ended;
       Printexc.raise_with_backtrace exn bt
 
+let step name t chunk closed await =
+  match t.status with
+  | (Fresh _ | Waiting _) as status -> (
+      in_parser name;
+      match status with
+      | Waiting _ when (not closed) && String.length chunk = 0 ->
+          await
+      | _ ->
+          resume t status chunk closed await
+    )
+  | Running ->
+      invalid_arg ("Parseff." ^ name ^ ": called from its own parser")
+  | Ended | Finished _ ->
+      invalid_arg ("Parseff." ^ name ^ ": the parse is done")
+
 let cancel_pushed name t =
   match t.status with
-  | Ended ->
+  | Ended | Finished _ ->
       ()
   | Running ->
       invalid_arg ("Parseff." ^ name ^ ": called from its own parser")
@@ -8797,12 +9341,12 @@ let cancel_pushed name t =
       t.status <- Ended
   | Waiting k -> (
       in_parser name;
-      t.closed <- true;
+      t.closed := true;
       t.status <- Running;
       match Effect.Deep.discontinue k Cancelled with
       | Finished _ | (exception Cancelled) ->
           t.status <- Ended
-      | Paused _ ->
+      | Waiting _ | Fresh _ | Running | Ended ->
           assert false
       | exception exn ->
           let bt = Printexc.get_raw_backtrace () in
@@ -8810,18 +9354,13 @@ let cancel_pushed name t =
           Printexc.raise_with_backtrace exn bt
     )
 
-let feed t chunk =
-  match step "Push.feed" t (Some chunk) with
-  | Paused _ ->
-      Await
-  | Finished r ->
-      Done r
+let feed t chunk = step "Push.feed" t chunk false Await
 
 let finish t =
-  match step "Push.finish" t None with
-  | Finished r ->
+  match step "Push.finish" t "" true Await with
+  | Done r ->
       r
-  | Paused _ ->
+  | Await ->
       assert false
 
 let cancel t = cancel_pushed "Push.cancel" t
@@ -8835,10 +9374,12 @@ let parse_chunks_each ?(max_depth = 128)
     ~on_value (parser : unit -> 'a) =
   check_max_depth "Push.parse_each" max_depth;
   check_backtrack_window ~name:"Push.parse_each" backtrack_window;
-  let t = { status = Ended; first = None; closed = false } in
-  let c = pushed_chunks t in
-  let src = Byte_source.make ~initial:"" ~eof:false (Chunks c) in
-  let st = State.for_source ~src ~max_depth ~backtrack_window ~trace in
+  let t = { status = Ended; closed = ref false } in
+  let c = { pending = ""; pending_pos = 0 } in
+  let src =
+    Byte_source.make ~initial:"" ~window:backtrack_window (Pushed (c, t.closed))
+  in
+  let st = State.for_source ~src ~max_depth ~trace ~diagnostics in
   let in_on_value = ref false in
   let held = ref false in
   let idle_at = ref (-1) in
@@ -8853,29 +9394,23 @@ let parse_chunks_each ?(max_depth = 128)
       | _ ->
           None
   in
-  let rec wait () =
+  let wait () =
     if st.pos = st.input_len && c.pending_pos = String.length c.pending then
-      match c.next () with
-      | Some chunk ->
-          c.pending <- chunk;
-          c.pending_pos <- 0;
-          wait ()
-      | None ->
-          ()
+      accept_chunk c (pushed_next t.closed)
   in
   let rec loop () =
     wait ();
-    st.far <- far_none;
+    if st.far != far_none then st.far <- far_none;
     let start = st.pos in
     held := false;
     if start < st.input_len then
-      match run st ~consume:`Partial ~diagnostics parser with
+      match run st ~consume:`Partial parser with
       | Ok v ->
           deliver start v
       | Error e ->
           Each_step.Error e
     else
-      match run st ~consume:`Partial ~diagnostics element with
+      match run st ~consume:`Partial element with
       | Ok None ->
           Each_step.Ended
       | Ok (Some v) ->
@@ -8896,25 +9431,25 @@ let parse_chunks_each ?(max_depth = 128)
           loop ()
       | `Stop ->
           in_on_value := false;
-          Each_step.Stopped (leftover t st c)
+          Each_step.Stopped (leftover st c)
       | exception exn ->
           let bt = Printexc.get_raw_backtrace () in
           in_on_value := false;
           Printexc.raise_with_backtrace exn bt
     end
   in
-  t.status <- Fresh loop;
+  t.status <- Fresh (c, loop);
   let outside_on_value () =
     if !in_on_value then
       invalid_arg "Parseff.Push.parse_each: called from on_value"
   in
   let push chunk =
     outside_on_value ();
-    match step "Push.parse_each" t chunk with
-    | Paused _ ->
-        Each_step.Await
-    | Finished r ->
-        r
+    match chunk with
+    | Some s ->
+        step "Push.parse_each" t s false Each_step.Await
+    | None ->
+        step "Push.parse_each" t "" true Each_step.Await
   in
   let cancel () =
     outside_on_value ();
