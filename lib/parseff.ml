@@ -677,20 +677,6 @@ module State = struct
     src.unread_len <- len;
     src.stamp <- src.stamp + 1
 
-  let keep_unread ~copy (t : t) (src : source) =
-    let off = t.pos - t.base in
-    let len = imax 0 (t.input_len - t.pos) in
-    if len = 0 then
-      set_unread src Bytes.empty 0 0
-    else
-      set_unread src t.input off len;
-    src.offset <- src.origin + t.pos;
-    if copy && len > 0 then begin
-      let capacity = Bytes.length t.input in
-      if 2 * len < capacity || (src.eof && off + len < capacity) then
-        set_unread src (Bytes.sub t.input off len) 0 len
-    end
-
   let for_source ~(src : source) ~max_depth ~trace ~diagnostics =
     let buf = src.unread and off = src.unread_off and len = src.unread_len in
     set_unread src Bytes.empty 0 0;
@@ -1650,54 +1636,113 @@ let[@inline never] handle_location st =
     byte_col = st.pos - idx.starts.(line_idx) + 1;
   }
 
-let buffer_room kept n =
-  if
-    kept + n + imax kept n > young_buffer_size
-    && (2 * kept) + n <= young_buffer_size
-  then
-    young_buffer_size - kept - n
-  else
-    imax kept n
+module Input_window : sig
+  val append_bytes : state -> source -> floor:int -> bytes -> int -> unit
+  val append_chunk : state -> source -> chunks -> floor:int -> int -> int
+  val append_bigstring :
+    state -> source -> floor:int -> bigstrings -> int -> int -> unit
+  val detach_pending_prefix : state -> source -> unit
+  val keep_unread : copy:bool -> state -> source -> unit
+end = struct
+  let[@inline] should_copy_unread ~capacity len = 2 * len < capacity
 
-(* An extra byte on the initial buffer can delay the first compaction,
-   changing which lines a streamed error displays. After compaction,
-   reserve it so a full medium refill can still reuse the buffer. *)
-let[@inline] new_buffer ~kept wanted =
-  if wanted <= young_buffer_size || (kept = 0 && wanted <= max_deferred_bytes)
-  then
-    Bytes.create wanted
-  else
-    Bytes.create (wanted + 1)
-
-let[@inline never] relocate st ~floor ~adopt n =
-  let cur_len = st.input_len - st.base in
-  let capacity = Bytes.length st.input in
-  (* Spare capacity excludes borrowed chunks and whole-buffer results. A
-     predicate can refill while still scanning unread bytes at old offsets. *)
-  let reusable =
-    capacity > young_buffer_size
-    && cur_len < capacity && floor = st.input_len && st.pos = st.input_len
-  in
-  let up_to = imax 0 (floor - 1) in
-  let drop = imin (imax 0 (up_to - st.base)) cur_len in
-  let drop =
-    if drop = 0 then
-      0
-    else if
-      reusable || match st.line_index with Indexed _ -> true | _ -> false
-    then
-      (* Deferral cannot survive an overwrite and only saves the initial
-         index allocation while the stream is still unindexed. *)
-      ensure_line_index_preserved_through st up_to - st.base
+  let keep_unread ~copy st src =
+    let off = st.pos - st.base in
+    let len = imax 0 (st.input_len - st.pos) in
+    if len = 0 then
+      State.set_unread src Bytes.empty 0 0
     else
-      drop_through st up_to - st.base
-  in
-  let kept = cur_len - drop in
-  if kept = 0 && String.length adopt = n then begin
-    st.base <- st.base + drop;
-    st.input <- Bytes.unsafe_of_string adopt;
-    true
-  end else begin
+      State.set_unread src st.input off len;
+    src.offset <- src.origin + st.pos;
+    if copy && len > 0 then begin
+      let capacity = Bytes.length st.input in
+      if should_copy_unread ~capacity len || (src.eof && off + len < capacity)
+      then
+        State.set_unread src (Bytes.sub st.input off len) 0 len
+    end
+
+  let buffer_room kept n =
+    if
+      kept + n + imax kept n > young_buffer_size
+      && (2 * kept) + n <= young_buffer_size
+    then
+      young_buffer_size - kept - n
+    else
+      imax kept n
+
+  (* An extra byte on the initial buffer can delay the first compaction,
+     changing which lines a streamed error displays. After compaction,
+     reserve it so a full medium refill can still reuse the buffer. *)
+  let[@inline] buffer_capacity ~kept wanted =
+    if wanted <= young_buffer_size || (kept = 0 && wanted <= max_deferred_bytes)
+    then
+      wanted
+    else
+      wanted + 1
+
+  let[@inline] initial_capacity n = buffer_capacity ~kept:0 (n + buffer_room 0 n)
+
+  let can_borrow_prefix src n =
+    match src.feed with
+    | Pushed _ ->
+        true
+    | Chunks (c, _) ->
+        should_copy_unread ~capacity:(String.length c.pending) n
+        && should_copy_unread ~capacity:(initial_capacity n) n
+    | _ ->
+        false
+
+  type space = Needs_growth | Borrowed_prefix | Writable
+
+  let[@inline always] space st len n ~borrowed =
+    if borrowed then
+      Borrowed_prefix
+    else if Bytes.length st.input - len < n then
+      Needs_growth
+    else
+      Writable
+
+  let[@inline always] borrows_prefix st chunk off =
+    off > 0
+    && st.input == Bytes.unsafe_of_string chunk
+    && off < String.length chunk
+
+  let detach_prefix st len =
+    let buf = Bytes.create (initial_capacity len) in
+    Bytes.blit st.input 0 buf 0 len;
+    st.input <- buf
+
+  let detach_pending_prefix st src =
+    match src.feed with
+    | Chunks (c, _) when borrows_prefix st c.pending c.pending_pos ->
+        detach_prefix st c.pending_pos
+    | _ ->
+        ()
+
+  let[@inline never] relocate st ~floor n =
+    let cur_len = st.input_len - st.base in
+    let capacity = Bytes.length st.input in
+    (* A predicate can refill while still scanning unread bytes at old offsets. *)
+    let reusable =
+      cur_len < capacity
+      && capacity > young_buffer_size
+      && floor = st.input_len && st.pos = st.input_len
+    in
+    let up_to = imax 0 (floor - 1) in
+    let drop = imin (imax 0 (up_to - st.base)) cur_len in
+    let drop =
+      if drop = 0 then
+        0
+      else if
+        reusable || match st.line_index with Indexed _ -> true | _ -> false
+      then
+        (* Deferral cannot survive an overwrite and only saves the initial
+           index allocation while the stream is still unindexed. *)
+        ensure_line_index_preserved_through st up_to - st.base
+      else
+        drop_through st up_to - st.base
+    in
+    let kept = cur_len - drop in
     let wanted = kept + n + buffer_room kept n in
     let buf =
       if
@@ -1707,73 +1752,99 @@ let[@inline never] relocate st ~floor ~adopt n =
       then
         st.input
       else
-        new_buffer ~kept wanted
+        Bytes.create (buffer_capacity ~kept wanted)
     in
-    if kept > 0 then Bytes.blit st.input drop buf 0 kept;
+    Bytes.blit st.input drop buf 0 kept;
     st.base <- st.base + drop;
-    st.input <- buf;
-    false
-  end
+    st.input <- buf
 
-let append st ~floor ~own chunk off n =
-  let len = st.input_len - st.base in
-  let adopted =
-    if Bytes.length st.input - len >= n then
-      false
-    else if len = 0 && not own then begin
-      st.input <- new_buffer ~kept:0 (n + buffer_room 0 n);
-      false
-    end else
-      relocate st ~floor
-        ~adopt:
-          ( if own && off = 0 then
-              chunk
-            else
-              ""
-          )
-        n
-  in
-  if not adopted then begin
+  let grow st src ~floor len n =
+    match src.feed with
+    | Bigstrings b when len = 0 ->
+        b.first_room <- buffer_room 0 n;
+        st.input <- Bytes.create n
+    | Bigstrings b when b.first_room > 0 ->
+        (* Delay the spare allocation until the second slice, without dropping
+           the first slice's error context earlier than a Read source would. *)
+        if n <= b.first_room then begin
+          let buf = Bytes.create (len + b.first_room) in
+          Bytes.blit st.input 0 buf 0 len;
+          st.input <- buf
+        end else
+          relocate st ~floor n;
+        b.first_room <- 0
+    | _ when len = 0 ->
+        st.input <- Bytes.create (initial_capacity n)
+    | _ ->
+        relocate st ~floor n
+
+  let[@inline always] reserve st src ~floor ~borrowed n =
+    let len = st.input_len - st.base in
+    match space st len n ~borrowed with
+    | Writable ->
+        ()
+    | Needs_growth ->
+        grow st src ~floor len n
+    | Borrowed_prefix ->
+        detach_prefix st len;
+        if space st len n ~borrowed:false = Needs_growth then
+          grow st src ~floor len n
+
+  let append st src ~floor chunk off n =
+    reserve st src ~floor ~borrowed:(borrows_prefix st chunk off) n;
     let pos = st.input_len - st.base in
     if n = 1 then
       Bytes.set st.input pos chunk.[off]
     else
-      Bytes.blit_string chunk off st.input pos n
-  end;
-  st.input_len <- st.input_len + n
+      Bytes.blit_string chunk off st.input pos n;
+    st.input_len <- st.input_len + n
 
-external bigstring_get64u : bigstring -> int -> int64 = "%caml_bigstring_get64u"
+  let append_bytes st src ~floor buf n =
+    append st src ~floor (Bytes.unsafe_to_string buf) 0 n
 
-let blit_bigstring src src_off dst dst_off n =
-  let i = ref 0 in
-  while !i <= n - 8 do
-    bytes_set64u dst (dst_off + !i) (bigstring_get64u src (src_off + !i));
-    i := !i + 8
-  done;
-  while !i < n do
-    Bytes.unsafe_set dst (dst_off + !i)
-      (Bigarray.Array1.unsafe_get src (src_off + !i));
-    incr i
-  done
+  let[@inline always] borrow st c n =
+    st.input <- Bytes.unsafe_of_string c.pending;
+    st.input_len <- st.input_len + n
 
-let append_bigstring st ~floor b off n =
-  let len = st.input_len - st.base in
-  if len = 0 then begin
-    b.first_room <- buffer_room 0 n;
-    st.input <- Bytes.create n
-  end else if Bytes.length st.input - len < n then begin
-    (* Delay the spare allocation until the second slice, without dropping
-       the first slice's error context earlier than a Read source would. *)
-      if n <= b.first_room then begin
-        let buf = Bytes.create (len + b.first_room) in
-        Bytes.blit st.input 0 buf 0 len;
-        st.input <- buf
-      end else
-        ignore (relocate st ~floor ~adopt:"" n : bool);
-      b.first_room <- 0
-  end;
-  blit_bigstring b.slice off st.input (st.input_len - st.base) n;
-  st.input_len <- st.input_len + n
+  let[@inline always] append_chunk st src c ~floor avail =
+    let off = c.pending_pos in
+    let initial = st.input_len = st.base && off = 0 in
+    if avail > 0 && initial && avail = String.length c.pending then begin
+      borrow st c avail;
+      c.pending_pos <- avail;
+      avail
+    end else begin
+      let n = imin avail default_buffer_size in
+      if n > 0 then begin
+        if initial && can_borrow_prefix src n then
+          borrow st c n
+        else
+          append st src ~floor c.pending off n;
+        c.pending_pos <- off + n
+      end;
+      n
+    end
+
+  external bigstring_get64u : bigstring -> int -> int64
+    = "%caml_bigstring_get64u"
+
+  let blit_bigstring src src_off dst dst_off n =
+    let i = ref 0 in
+    while !i <= n - 8 do
+      bytes_set64u dst (dst_off + !i) (bigstring_get64u src (src_off + !i));
+      i := !i + 8
+    done;
+    while !i < n do
+      Bytes.unsafe_set dst (dst_off + !i)
+        (Bigarray.Array1.unsafe_get src (src_off + !i));
+      incr i
+    done
+
+  let append_bigstring st src ~floor b off n =
+    reserve st src ~floor ~borrowed:false n;
+    blit_bigstring b.slice off st.input (st.input_len - st.base) n;
+    st.input_len <- st.input_len + n
+end
 
 let[@inline never] read_source st read buf off len =
   State.suspend ();
@@ -1873,35 +1944,6 @@ let chunk_avail st src c len =
   if c.pending_pos = String.length c.pending then next_chunk st src c;
   imin len (String.length c.pending - c.pending_pos)
 
-(* Restore the usual capacity before [append] can mistake the pending
-   suffix for writable space, or a paused sequence can pin the chunk. *)
-let detach_prefix st n =
-  let buf = new_buffer ~kept:0 (n + buffer_room 0 n) in
-  Bytes.blit st.input 0 buf 0 n;
-  st.input <- buf
-
-let[@inline always] append_chunk st src c ~floor off n =
-  if
-    off = 0 && st.input_len = st.base
-    &&
-    match src.feed with
-    | Pushed _ ->
-        true
-    | Chunks _ ->
-        (* Both capacities (chunk and 2*n+1) force [keep_unread] to
-           copy any remaining prefix on a partial return. *)
-        2 * n > max_deferred_bytes && String.length c.pending > 2 * n
-    | _ ->
-        false
-  then begin
-    st.input <- Bytes.unsafe_of_string c.pending;
-    st.input_len <- st.input_len + n
-  end else begin
-    if off > 0 && st.input == Bytes.unsafe_of_string c.pending then
-      detach_prefix st off;
-    append st ~floor ~own:true c.pending off n
-  end
-
 let[@inline never] rec fill st ~keep_from need =
   match st.source with
   | None ->
@@ -1941,7 +1983,7 @@ let[@inline never] rec fill st ~keep_from need =
                 let tmp = r.tmp in
                 let n = imin r.held room in
                 if n > 0 then begin
-                  append st ~floor ~own:false (Bytes.unsafe_to_string tmp) 0 n;
+                  Input_window.append_bytes st src ~floor tmp n;
                   r.held <- r.held - n;
                   if r.held > 0 then Bytes.blit tmp n tmp 0 r.held;
                   if n = Bytes.length tmp && n < r.tmp_cap then r.grow <- true
@@ -1949,23 +1991,7 @@ let[@inline never] rec fill st ~keep_from need =
                 n
             | Chunks (c, _) | Pushed (c, _) ->
                 let avail = chunk_avail st src c room in
-                let off = c.pending_pos in
-                if
-                  avail > 0 && st.input_len = st.base && off = 0
-                  && avail = String.length c.pending
-                then begin
-                  c.pending_pos <- avail;
-                  st.input <- Bytes.unsafe_of_string c.pending;
-                  st.input_len <- st.input_len + avail;
-                  avail
-                end else begin
-                  let n = imin avail default_buffer_size in
-                  if n > 0 then begin
-                    append_chunk st src c ~floor off n;
-                    c.pending_pos <- off + n
-                  end;
-                  n
-                end
+                Input_window.append_chunk st src c ~floor avail
             | other -> (
                 match other with
                 | Bigstrings b ->
@@ -1975,7 +2001,7 @@ let[@inline never] rec fill st ~keep_from need =
                       imin room (imin (b.slice_stop - off) young_buffer_size)
                     in
                     if n > 0 then begin
-                      append_bigstring st ~floor b off n;
+                      Input_window.append_bigstring st src ~floor b off n;
                       b.slice_pos <- off + n
                     end;
                     n
@@ -9039,24 +9065,15 @@ let parse ?(max_depth = 128) ?diagnostics ?trace ?(consume = `All) input
   check_max_depth "parse" max_depth;
   run (State.for_input ~input ~max_depth ~trace ~diagnostics) ~consume parser
 
-let detach_pending_prefix st src =
-  match src.feed with
-  | Chunks (c, _)
-    when c.pending_pos < String.length c.pending
-         && st.input == Bytes.unsafe_of_string c.pending ->
-      detach_prefix st c.pending_pos
-  | _ ->
-      ()
-
 let run_source ~copy st src ~consume parser =
   match run st ~consume parser with
   | r ->
-      State.keep_unread ~copy st src;
+      Input_window.keep_unread ~copy st src;
       r
   | exception exn ->
       let bt = Printexc.get_raw_backtrace () in
-      detach_pending_prefix st src;
-      State.keep_unread ~copy:false st src;
+      Input_window.detach_pending_prefix st src;
+      Input_window.keep_unread ~copy:false st src;
       Printexc.raise_with_backtrace exn bt
 
 let acquire_source name (src : Byte_source.t) window =
@@ -9130,7 +9147,7 @@ let parse_source_each ?(max_depth = 128)
   let element () =
     let st = !current in
     if have st 1 then begin
-      detach_pending_prefix st src;
+      Input_window.detach_pending_prefix st src;
       Some (parser ())
     end else
       match pending with
@@ -9145,7 +9162,7 @@ let parse_source_each ?(max_depth = 128)
   let raised = ref false in
   let finish st =
     ended := true;
-    State.keep_unread ~copy:true st src;
+    Input_window.keep_unread ~copy:true st src;
     current := State.none
   in
   let rec node i () =
