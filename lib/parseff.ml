@@ -1586,7 +1586,7 @@ let line_index_of st =
       st.line_index <- Indexed idx;
       idx
 
-let ensure_line_index_preserved_through st up_to =
+let[@inline never] ensure_line_index_preserved_through st up_to =
   preserve_line_index (line_index_of st) ~input:st.input ~base:st.base
     ~input_len:st.input_len up_to
 
@@ -1790,7 +1790,7 @@ end = struct
         if space st len n ~borrowed:false = Needs_growth then
           grow st src ~floor len n
 
-  let append st src ~floor chunk off n =
+  let[@inline always] append st src ~floor chunk off n =
     reserve st src ~floor ~borrowed:(borrows_prefix st chunk off) n;
     let pos = st.input_len - st.base in
     if n = 1 then
@@ -1840,7 +1840,7 @@ end = struct
       incr i
     done
 
-  let append_bigstring st src ~floor b off n =
+  let[@inline always] append_bigstring st src ~floor b off n =
     reserve st src ~floor ~borrowed:false n;
     blit_bigstring b.slice off st.input (st.input_len - st.base) n;
     st.input_len <- st.input_len + n
