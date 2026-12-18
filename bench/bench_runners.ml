@@ -136,9 +136,14 @@ let http () =
   );
   bench "of_string" len 5000 request (source (fun () -> Source.of_string head));
   let buf = Bigstringaf.of_string ~off:0 ~len head in
-  let slices = [| (buf, 0, len) |] in
-  bench "of_bigstring_chunks" len 5000 request
-    (source (fun () -> Source.of_bigstring_chunks (reader slices)));
+  let bigstring size slices =
+    bench "of_bigstring_chunks" size 5000 request
+      (source (fun () -> Source.of_bigstring_chunks (reader slices)))
+  in
+  bigstring len [| (buf, 0, len) |];
+  List.iter
+    (fun size -> bigstring size [| (buf, 0, size); (buf, size, len - size) |])
+    [ len / 2; len - 1 ];
   bench "of_function" 4096 5000 request
     (source (fun () ->
          let pos = ref 0 in

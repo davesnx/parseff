@@ -379,20 +379,22 @@ let one_byte_chunks () =
 
 let skip_source source =
   Parseff.Source.parse ~consume:`Partial (source ()) (fun () ->
-      Parseff.skip_while (fun _ -> true)
+      Parseff.skip_while (fun _ -> true);
+      Parseff.position ()
   )
 
 let check_source_reads source =
   let _ = skip_source source in
   Gc.full_major ();
   let before = Gc.minor_words () in
-  ( match skip_source source with
-  | Ok () ->
-      ()
+  let result = skip_source source in
+  let actual = (Gc.minor_words () -. before) /. Float.of_int reads in
+  ( match result with
+  | Ok consumed ->
+      Alcotest.(check int) "consumed bytes" reads consumed
   | Error error ->
       Alcotest.fail (Parseff.render_error error)
   );
-  let actual = (Gc.minor_words () -. before) /. Float.of_int reads in
   if actual > 3. then
     Alcotest.failf
       "Source.parse allocated %.6f minor words per read, expected at most 3"
