@@ -305,6 +305,21 @@ let test_utf8_columns_after_compaction () =
         e
   in
   let header e = List.hd (String.split_on_char '\n' (Parseff.render_error e)) in
+  for suffix = 0 to 33 do
+    let chunk =
+      String.make (61 - suffix) 'a' ^ "\n\n" ^ String.make suffix 'x' ^ "\xC3"
+    in
+    let src = Parseff.Source.of_seq (List.to_seq [ chunk; "\xA9!" ]) in
+    let e = error (Parseff.Source.parse src parser) in
+    Alcotest.(check (option string))
+      (Printf.sprintf "byte column, suffix %d" suffix)
+      (Some (Printf.sprintf "65:3:%d" (suffix + 3)))
+      (Option.map show_loc e.Parseff.location);
+    Alcotest.(check string)
+      (Printf.sprintf "code-point column, suffix %d" suffix)
+      (Printf.sprintf "3:%d: [error] expected '?', found '!'" (suffix + 2))
+      (header e)
+  done;
   let repeat n s = String.concat "" (List.init n (fun _ -> s)) in
   let prefix = repeat 512 "abcé世" ^ "\r\n\n" in
   List.iter

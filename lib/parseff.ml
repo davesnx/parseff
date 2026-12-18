@@ -1394,13 +1394,6 @@ let count_newlines s from limit =
   done;
   !n
 
-let last_newline s from limit =
-  let i = ref (limit - 1) in
-  while !i >= from && Bytes.unsafe_get s !i <> '\n' do
-    decr i
-  done;
-  !i
-
 let last_text_byte s ~floor stop =
   let i = ref (stop - 1) in
   while
@@ -1503,6 +1496,33 @@ let rec count_cut_chars idx s len stop i count =
       i
     end
 
+let rec last_newline s from limit =
+  if (not Sys.big_endian) && limit - from >= 8 then
+    let i = limit - 8 in
+    let lanes = newline_lanes s i in
+    if lanes = 0L then
+      last_newline s from i
+    else
+      let spread n x = Int64.logor x (Int64.shift_right_logical x n) in
+      let through_last = spread 32 (spread 16 (spread 8 lanes)) in
+      i + sum_lanes through_last - 1
+  else if limit > from && Bytes.unsafe_get s (limit - 1) <> '\n' then
+    last_newline s from (limit - 1)
+  else
+    limit - 1
+
+let[@inline always] short_ascii_suffix s from stop =
+  stop >= 32
+  && from >= stop - 32
+  && from <= stop
+  && Int64.logand
+       (Int64.logor
+          (Int64.logor (bytes_get64u s (stop - 32)) (bytes_get64u s (stop - 24)))
+          (Int64.logor (bytes_get64u s (stop - 16)) (bytes_get64u s (stop - 8)))
+       )
+       0x8080808080808080L
+     = 0L
+
 let preserve_line_index idx ~input ~base ~input_len up_to =
   if up_to > 0 then begin
     if up_to <= idx.scanned_up_to then begin
@@ -1541,11 +1561,16 @@ let preserve_line_index idx ~input ~base ~input_len up_to =
         idx.cut_line <- -1;
         up_to
       end else begin
+        let from = from - base in
         let len = input_len - base in
         let stop = imin (up_to - base) len in
         if not known then idx.cut_chars <- 0;
         let i =
-          count_cut_chars idx input len stop (from - base) idx.cut_chars
+          if short_ascii_suffix input from stop then begin
+            idx.cut_chars <- idx.cut_chars + (stop - from);
+            stop
+          end else
+            count_cut_chars idx input len stop from idx.cut_chars
         in
         idx.cut_line <- line_start;
         idx.cut_at <- i + base;
