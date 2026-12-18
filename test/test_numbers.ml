@@ -154,6 +154,30 @@ let test_hex_integer () =
     );
   check string_of_int "00000000000000001" Parseff.hex_integer "Ok 1"
 
+let test_hex_boundaries () =
+  for i = 0 to 255 do
+    let c = Char.chr i in
+    let expected =
+      match c with
+      | '0' .. '9' | 'A' .. 'F' | 'a' .. 'f' ->
+          (int_of_string ("0x1" ^ String.make 1 c), ";")
+      | _ ->
+          (1, String.make 1 c ^ ";")
+    in
+    check show_integer_rest
+      ("1" ^ String.make 1 c ^ ";")
+      hex_rest
+      ("Ok " ^ show_integer_rest expected)
+  done;
+  let bounded () =
+    Parseff.literal "ab:";
+    let n = Parseff.within 2 Parseff.hex_integer in
+    let rest = Parseff.take_while (fun _ -> true) in
+    (n, rest)
+  in
+  check ~chunk_sizes:[ 1; 2; 3; 4; 5; 6 ] show_integer_rest "ab:fFA" bounded
+    {|Ok 255 "A"|}
+
 (* The C library of Windows prints three exponent digits ([1e-005]); keep two,
    as glibc and the BSDs do. *)
 let show_float x =
@@ -244,7 +268,11 @@ let feed_chunks parser chunks =
         | Parseff.Push.Await ->
             go rest
         | Done r ->
-            r
+            Result.map
+              (fun (value, leftover) ->
+                (value, String.concat "" (leftover :: rest))
+              )
+              r
       )
   in
   go chunks
@@ -290,6 +318,11 @@ let test_number_bits () =
     check token "";
     check ("-" ^ token) ""
   in
+  for i = 0 to 9 do
+    let digit = string_of_int i in
+    check digit ",";
+    check ("-" ^ digit) ","
+  done;
   let digits = "98765432109876543210" in
   for len = 1 to String.length digits do
     let token = String.sub digits 0 len in
@@ -310,6 +343,22 @@ let test_number_bits () =
       "999999999999999.9";
       "00000000000000000000042";
       "0.1";
+      "0e-22";
+      "0.000E+25";
+      "1e22";
+      "1e23";
+      "1e-22";
+      "1e-23";
+      "6.02e23";
+      "6.02e+24";
+      "6.02e+25";
+      "7.14e-20";
+      "7.14e-21";
+      "999999999999999e-22";
+      "9999999999999999e-22";
+      "0.00000000000001e36";
+      "00042.0E-02";
+      "2e+00000000000000000000000000000000000000000000000000000000000001";
       "2.5E-3";
       "12e+5";
       "9007199254740991.5";
@@ -321,6 +370,8 @@ let test_number_bits () =
   check "-0" ".x";
   check "42" "e+";
   check "9007199254740993" "E-x";
+  check "-0.042E+02" "em";
+  check "6.02e23" ",";
   check "1.25" ",";
   check_splits "1e400"
     "Error@0 Expected expected number in float range, found '1e400'";
@@ -447,6 +498,24 @@ let test_no_allocation () =
       ("hex_integer", Printf.sprintf "%x" max_int, Parseff.hex_integer);
     ]
 
+let test_number_allocation () =
+  List.iter
+    (fun input ->
+      let words = words_in_parse input Parseff.number in
+      if words > 0. then
+        Alcotest.failf "%s allocated %.3f minor words per call" input words
+    )
+    [ "7,"; "-0," ];
+  if Sys.word_size = 64 then
+    List.iter
+      (fun input ->
+        let words = words_in_parse input Parseff.number in
+        if words > 2. then
+          Alcotest.failf
+            "%s allocated %.3f minor words, expected only the float" input words
+      )
+      [ "6.02e23,"; "-999999999999999e-22,"; "1.25E+02," ]
+
 let windowed ~window input parser =
   match
     Parseff.Source.parse ~backtrack_window:window
@@ -565,6 +634,8 @@ let () =
       ( "hex_integer",
         [
           Alcotest.test_case "values" `Quick test_hex_integer;
+          Alcotest.test_case "byte and frame boundaries" `Quick
+            test_hex_boundaries;
           Alcotest.test_case "prefix and pairs" `Quick test_prefixed_hex;
         ]
       );
@@ -588,6 +659,7 @@ let () =
       ( "allocation",
         [
           Alcotest.test_case "integer and hex_integer" `Quick test_no_allocation;
+          Alcotest.test_case "number" `Quick test_number_allocation;
         ]
       );
     ]

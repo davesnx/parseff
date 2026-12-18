@@ -2,6 +2,34 @@ open Parseff
 
 let ok_exn = function Ok v -> v | Error e -> Alcotest.fail (render_error e)
 
+let test_rewind_growth () =
+  let diagnostics = Diagnostics.create () in
+  let depth = Ref.create 0 in
+  let text = String.make 9 'a' in
+  let rec descend i =
+    Ref.set depth i;
+    warn (Warning.W (string_of_int i));
+    or_
+      (fun () ->
+        let _ = char 'a' in
+        descend (i + 1)
+      )
+      (fun () ->
+        Alcotest.(check int) "cell" i (Ref.get depth);
+        Alcotest.(check int) "position" i (position ());
+        Alcotest.(check int) "warnings" (i + 1) (Diagnostics.length diagnostics);
+        if i > 0 then
+          fail "rewind"
+        else
+          literal text
+      )
+  in
+  let input = String.to_seq text |> Seq.map (String.make 1) in
+  ok_exn (Source.parse ~diagnostics (Source.of_seq input) (fun () -> descend 0));
+  Alcotest.(check (list string))
+    "retained warning" [ "0" ]
+    (List.map Warning.text (Diagnostics.to_list diagnostics))
+
 let test_ref_kept_after_backtrack () =
   let r = ref 0 in
   let d = Diagnostics.create () in
@@ -1012,6 +1040,7 @@ let () =
           Alcotest.test_case "sep_by" `Quick test_sep_by;
           Alcotest.test_case "fold_left" `Quick test_fold_left;
           Alcotest.test_case "nested" `Quick test_nested;
+          Alcotest.test_case "growth with warnings" `Quick test_rewind_growth;
           Alcotest.test_case "two cells" `Quick test_two_cells;
         ]
       );

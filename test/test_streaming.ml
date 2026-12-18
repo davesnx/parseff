@@ -524,6 +524,52 @@ let test_commit_releases_backtrack_window () =
   | Error _ ->
       Alcotest.fail "Expected success"
 
+let test_reenter_deep_choice_after_cut () =
+  let open Parseff in
+  let probe s =
+    look_ahead (fun () ->
+        or_ (fun () -> literal s) (fun () -> Alcotest.fail "unexpected rewind")
+    )
+  in
+  let parser () =
+    or_
+      (fun () ->
+        probe "ab";
+        literal "ab";
+        cut ();
+        literal "cd";
+        probe "efg"
+      )
+      (fun () -> Alcotest.fail "rewound across cut")
+  in
+  let check name = function
+    | Error { kind = Backtrack_window_exceeded { oldest; limit }; _ } ->
+        Alcotest.(check (pair int int)) name (4, 2) (oldest, limit)
+    | Error e ->
+        Alcotest.fail (render_error e)
+    | Ok _ ->
+        Alcotest.fail "look-ahead exceeded the window"
+  in
+  let chunks = [ "a"; "b"; "c"; "d"; "e"; "f"; "g" ] in
+  check "pull"
+    (Source.parse ~backtrack_window:2
+       (Source.of_seq (List.to_seq chunks))
+       parser
+    );
+  let t = Push.parse ~backtrack_window:2 parser in
+  let rec feed = function
+    | [] ->
+        check "push" (Push.finish t)
+    | chunk :: rest -> (
+        match Push.feed t chunk with
+        | Await ->
+            feed rest
+        | Done r ->
+            check "push" r
+      )
+  in
+  feed chunks
+
 let test_or_right_branch_releases_window () =
   let input = String.make 5000 'a' in
   let src = chunked_source ~chunk_size:64 input in
@@ -965,6 +1011,32 @@ let test_bigstring_large_input () =
     (fun s -> Printf.sprintf "%d bytes" (String.length s))
     (fun () -> Parseff.take_while (fun _ -> true))
     input
+
+let test_bigstring_refills () =
+  let body = String.concat "" (List.init 8192 (fun _ -> "abcé世😀\n")) in
+  let input = body ^ "!" in
+  let parse () =
+    let first = Parseff.take 1024 in
+    let rest = Buffer.create 1024 in
+    Parseff.Iter.take
+      (String.length body - 1024)
+      (fun piece -> Buffer.add_string rest (Parseff.Slice.to_string piece));
+    let loc = Parseff.location () in
+    let _ = Parseff.char '!' in
+    (first ^ Buffer.contents rest, loc)
+  in
+  let expected = Parseff.parse input parse in
+  List.iter
+    (fun size ->
+      match Parseff.Source.parse (bigstring_source ~size input) parse with
+      | Ok (text, loc) ->
+          Alcotest.(check bool)
+            "bytes and location" true
+            (text = body && Ok (text, loc) = expected)
+      | Error e ->
+          Alcotest.fail (Parseff.render_error e)
+    )
+    [ 1024; 2040; 2041; 4096 ]
 
 let test_bigstring_empty_slices_skipped () =
   let buf = Bigarray.Array1.create Bigarray.char Bigarray.c_layout 5 in
@@ -1598,6 +1670,54 @@ let test_utf8_truncated_at_eof () =
     )
     [ 1; 3; 4096 ]
 
+let test_utf8_column_after_reuse () =
+  (* The old continuation bytes follow the final lead byte in the reused buffer. *)
+  let input =
+    String.make 4096 'a' ^ "\xE2\x82\xAC" ^ String.make 4093 'b'
+    ^ String.make 4091 'c' ^ "\nx\ny\xE2"
+  in
+  let pos = ref 0 in
+  let src =
+    Parseff.Source.of_function ~initial_buffer_size:4096 (fun buf off len ->
+        let n = min len (String.length input - !pos) in
+        Bytes.blit_string input !pos buf off n;
+        pos := !pos + n;
+        n
+    )
+  in
+  let parser () =
+    Parseff.skip_while (fun _ -> true);
+    Parseff.char '!'
+  in
+  let render = function
+    | Error e ->
+        Parseff.render_error e
+    | Ok _ ->
+        Alcotest.fail "expected a missing character"
+  in
+  Alcotest.(check string)
+    "truncated UTF-8 at EOF"
+    (render (Parseff.parse input parser))
+    (render (Parseff.Source.parse src parser))
+
+let test_utf8_truncated_in_frame () =
+  List.iter
+    (fun scalar ->
+      let input = "a" ^ scalar in
+      for len = 2 to String.length input - 1 do
+        let parser () =
+          Parseff.within len (fun () -> Parseff.Utf8.skip_while (fun _ -> true))
+        in
+        check_matches_parse "UTF-8 cut by frame" input parser;
+        match Parseff.parse input parser with
+        | Error e ->
+            Alcotest.(check int) "truncated scalar" 1 e.range.start
+        | Ok () ->
+            Alcotest.failf "accepted %S in a %d-byte frame" input len
+      done
+    )
+    [ "é"; "世"; "😀" ]
+
 let test_utf8_scan_after_ascii () =
   let all () = Parseff.Utf8.take_while (fun _ -> true) in
   ( match Parseff.parse "ab\xFFc" all with
@@ -1754,6 +1874,41 @@ let test_error_position_across_chunk_boundary () =
         "3 expected \"lo\", found 'p'" (show_failure r)
     )
     [ 1; 2; 3; 4; 100 ]
+
+let test_literal_prefix () =
+  let word = "abcdefghijklmnopqrstuvwxyz0123456789" in
+  let len = String.length word in
+  let parser () =
+    let _ = Parseff.char '#' in
+    Parseff.literal word
+  in
+  for at = 0 to len do
+    let input = Bytes.of_string ("#" ^ word) in
+    if at < len then Bytes.set input (at + 1) '!';
+    let input = Bytes.to_string input in
+    let expected =
+      if at = len then
+        None
+      else
+        Some (at + 1)
+    in
+    let check result =
+      let actual =
+        match result with
+        | Ok () ->
+            None
+        | Error e ->
+            Some e.Parseff.range.start
+      in
+      Alcotest.(check (option int)) "first mismatch" expected actual
+    in
+    check (Parseff.parse input parser);
+    List.iter
+      (fun chunk_size ->
+        check (Parseff.Source.parse (chunked_source ~chunk_size input) parser)
+      )
+      [ 1; 4; 7; 8; 9; 13; 16; 31 ]
+  done
 
 let test_error_position_after_compaction () =
   let item = "ab" in
@@ -2862,6 +3017,7 @@ let () =
         [
           test_case "across chunk boundary" `Quick
             test_error_position_across_chunk_boundary;
+          test_case "literal prefix" `Quick test_literal_prefix;
           test_case "after compaction" `Quick
             test_error_position_after_compaction;
           test_case "end of input after compaction" `Quick
@@ -2906,6 +3062,10 @@ let () =
           test_case "sep_by_take leading whitespace" `Quick
             test_sep_by_take_leading_whitespace;
           test_case "utf8 truncated at eof" `Quick test_utf8_truncated_at_eof;
+          test_case "utf8 column after buffer reuse" `Quick
+            test_utf8_column_after_reuse;
+          test_case "utf8 truncated in frame" `Quick
+            test_utf8_truncated_in_frame;
           test_case "utf8 scan after ascii" `Quick test_utf8_scan_after_ascii;
           test_case "matches parse" `Quick test_streaming_matches_parse;
           test_case "take beyond end of input" `Quick
@@ -2920,6 +3080,8 @@ let () =
             test_backtrack_window_exceeded;
           test_case "commit releases backtrack window" `Quick
             test_commit_releases_backtrack_window;
+          test_case "reenter deep choice after cut" `Quick
+            test_reenter_deep_choice_after_cut;
           test_case "look_ahead across chunk" `Quick
             test_look_ahead_across_chunk;
           test_case "many across chunks" `Quick test_many_across_chunks;
@@ -3023,6 +3185,8 @@ let () =
           test_case "partial and backtrack" `Quick
             test_bigstring_partial_and_backtrack;
           test_case "large input" `Quick test_bigstring_large_input;
+          test_case "bytes and location after refills" `Quick
+            test_bigstring_refills;
           test_case "empty slices skipped" `Quick
             test_bigstring_empty_slices_skipped;
           test_case "slice outside the bigstring" `Quick

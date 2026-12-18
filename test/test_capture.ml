@@ -1379,6 +1379,32 @@ let test_many_outer_contexts () =
   let input = String.make 13 'a' ^ "!" in
   same_as_runner "12 levels" input (nest 0) (fun () -> char 'b')
 
+let test_sibling_contexts () =
+  let parser () =
+    context ~delimited:true "first" (fun () ->
+        literal "a";
+        cut ()
+    );
+    or_ (fun () -> context "second" (fun () -> literal "x")) (fun () -> ());
+    context "third" (fun () ->
+        literal "b";
+        capture (fun () -> char 'x')
+    )
+  in
+  match parse "ab" parser with
+  | Ok (Error e) ->
+      Alcotest.(check (list (triple string int bool)))
+        "current context"
+        [ ("third", 1, false) ]
+        (List.map
+           (fun (c : context) -> (c.name, c.start, c.delimited))
+           e.contexts
+        )
+  | Ok (Ok _) ->
+      Alcotest.fail "expected a captured error"
+  | Error e ->
+      Alcotest.fail (render_error e)
+
 let one_byte_reads input =
   Source.of_seq (Seq.map (String.make 1) (String.to_seq input))
 
@@ -2639,6 +2665,8 @@ let () =
           test_case "nested" `Quick test_nested;
           test_case "outer contexts" `Quick test_outer_contexts;
           test_case "more than 8 outer contexts" `Quick test_many_outer_contexts;
+          test_case "sibling contexts reset cuts and labels" `Quick
+            test_sibling_contexts;
           test_case "contexts:`Inner" `Quick test_outer_false;
           test_case "contexts:`Inner render" `Quick test_outer_false_render;
           test_case "contexts:`Inner with release" `Quick

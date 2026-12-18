@@ -290,6 +290,14 @@ let run_program ~streaming program input =
       parse ~consume:`Partial ~diagnostics:env.errors input top
   in
   check env "after the parse";
+  let count = Diagnostics.length env.errors in
+  let entries = List.length (Diagnostics.to_list env.errors) in
+  if count <> entries && env.mismatch = None then
+    env.mismatch <-
+      Some
+        (Printf.sprintf "collector reports %d diagnostics but has %d" count
+           entries
+        );
   ( match result with
   | Ok () ->
       ()

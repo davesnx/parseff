@@ -36,6 +36,30 @@ let test_empty_source () =
     "no values" []
     (collect (Parseff.Source.parse_each (bytes_src "") line))
 
+let test_ref_ownership_per_value () =
+  let cell = Parseff.Ref.create "" in
+  let parser () =
+    let v = line () in
+    Parseff.Ref.set cell v;
+    Alcotest.check_raises "inner parse"
+      (Invalid_argument "Parseff.Ref.set: another running parse uses this cell")
+      (fun () ->
+        let _ = Parseff.parse "" (fun () -> Parseff.Ref.set cell "nested") in
+        ()
+    );
+    Parseff.Ref.get cell
+  in
+  let values =
+    Parseff.Source.parse_each (bytes_src ~chunk:8 "1\n2\n3\n") parser
+  in
+  let read result =
+    Parseff.Ref.set cell "between";
+    show result
+  in
+  Alcotest.(check (list string))
+    "values" [ "ok 1"; "ok 2"; "ok 3" ]
+    (List.of_seq (Seq.map read values))
+
 let lookahead_words ?(fail_on = "") () =
   let current = ref None in
   let started = ref false in
@@ -325,11 +349,15 @@ let test_diagnostics_per_value () =
     v
   in
   let seen () =
+    let entries = Parseff.Diagnostics.to_list diags in
+    Alcotest.(check int)
+      "diagnostic count after rewind" (List.length entries)
+      (Parseff.Diagnostics.length diags);
     List.map
       (fun (d : Parseff.error) ->
         Printf.sprintf "%d:%s" d.range.start (Warning.text d)
       )
-      (Parseff.Diagnostics.to_list diags)
+      entries
   in
   let rec walk acc seq =
     match seq () with
@@ -401,6 +429,132 @@ let repeated_chunks ~count block =
         Some block
       end
   )
+
+let test_paused_chunk_lifetime () =
+  let chunk = Weak.create 1 in
+  let read = ref 0 in
+  let src =
+    Parseff.Source.of_chunks (fun () ->
+        incr read;
+        match !read with
+        | 1 ->
+            let s = String.make 100_000 'x' in
+            Weak.set chunk 0 (Some s);
+            Some s
+        | 2 ->
+            Some "end"
+        | _ ->
+            None
+    )
+  in
+  let rest =
+    match Parseff.Source.parse_each src Parseff.any_char () with
+    | Seq.Cons (Ok 'x', rest) ->
+        rest
+    | _ ->
+        Alcotest.fail "expected the first byte"
+  in
+  let drain () =
+    Parseff.skip_while (fun c -> c = 'x');
+    Parseff.literal "end"
+  in
+  ( match Parseff.Source.parse src drain with
+  | Ok () ->
+      ()
+  | Error e ->
+      Alcotest.fail (Parseff.render_error e)
+  );
+  Gc.full_major ();
+  Alcotest.(check bool) "released oversized chunk" false (Weak.check chunk 0);
+  Alcotest.(check bool) "drained" true (Seq.is_empty rest)
+
+let one_chunk weak make =
+  let sent = ref false in
+  fun () ->
+    if !sent then
+      None
+    else begin
+      sent := true;
+      let buffer, chunk = make () in
+      Weak.set weak 0 (Some buffer);
+      Some chunk
+    end
+
+let test_exhausted_chunk () =
+  let chunk = Weak.create 1 in
+  let src =
+    Parseff.Source.of_chunks
+      (one_chunk chunk (fun () ->
+           let s = String.make 32_768 'x' ^ "!" in
+           (s, s)
+       )
+      )
+  in
+  let skip () = Parseff.skip_while (fun c -> c = 'x') in
+  let result = Parseff.Source.parse ~consume:`Partial src skip in
+  Alcotest.(check bool) "parsed prefix" true (Result.is_ok result);
+  Gc.full_major ();
+  Alcotest.(check bool) "released chunk" false (Weak.check chunk 0);
+  Alcotest.(check int) "offset" 32_768 (Parseff.Source.offset src);
+  Alcotest.(check bool)
+    "unread suffix" true
+    (Parseff.Source.parse src Parseff.any_char = Ok '!')
+
+let test_exhausted_slice () =
+  let slice = Weak.create 1 in
+  let src =
+    Parseff.Source.of_bigstring_chunks
+      (one_chunk slice (fun () ->
+           let open Bigarray in
+           let b = Array1.create char c_layout 65_536 in
+           Array1.set b 7 'x';
+           Array1.set b 8 '!';
+           (b, (b, 7, 2))
+       )
+      )
+  in
+  Alcotest.(check bool)
+    "first byte" true
+    (Parseff.Source.parse ~consume:`Partial src Parseff.any_char = Ok 'x');
+  Gc.full_major ();
+  Alcotest.(check bool) "released slice" false (Weak.check slice 0);
+  Alcotest.(check bool)
+    "unread suffix" true
+    (Parseff.Source.parse src Parseff.any_char = Ok '!')
+
+let check_sequence_release parser consume =
+  let chunk = Weak.create 1 in
+  let src =
+    Parseff.Source.of_chunks
+      (one_chunk chunk (fun () ->
+           let s = String.make 32_768 'x' in
+           (s, s)
+       )
+      )
+  in
+  let seq = Parseff.Source.parse_each src parser in
+  consume seq;
+  Gc.full_major ();
+  Alcotest.(check bool) "released final input" false (Weak.check chunk 0);
+  raises_invalid "still single-use" seq
+
+let test_finished_sequence () =
+  check_sequence_release
+    (fun () -> Parseff.skip_while (fun c -> c = 'x'))
+    (fun seq -> Alcotest.(check int) "one value" 1 (Seq.length seq))
+
+let test_raised_sequence () =
+  check_sequence_release
+    (fun () ->
+      Parseff.skip_while (fun c -> c = 'x');
+      raise Exit
+    )
+    (fun seq ->
+      Alcotest.check_raises "parser exception" Exit (fun () ->
+          let _ = seq () in
+          ()
+      )
+    )
 
 let live_words () =
   Gc.full_major ();
@@ -548,6 +702,98 @@ let test_backtrack_window_message () =
 
 exception Boom
 
+let test_oversized_chunk () =
+  let digits = String.init 6_000 (fun i -> Char.chr (48 + (i mod 10))) in
+  let chunk = "1\n2\n" ^ digits ^ "\n" ^ digits ^ "\n" in
+  let original = Bytes.of_string chunk in
+  let src = Parseff.Source.of_seq (List.to_seq [ chunk; "3\n" ]) in
+  let next = Parseff.Source.parse_each ~backtrack_window:8192 src line in
+  let rest =
+    match next () with
+    | Seq.Cons (Ok "1", rest) ->
+        rest
+    | _ ->
+        Alcotest.fail "expected the first line"
+  in
+  Alcotest.check_raises "between elements" Boom (fun () ->
+      let _ =
+        Parseff.Source.parse src (fun () ->
+            Parseff.literal "2\n";
+            raise Boom
+        )
+      in
+      ()
+  );
+  Alcotest.(check int) "resume offset" 4 (Parseff.Source.offset src);
+  Alcotest.(check (list string))
+    "across refills"
+    [ "ok " ^ digits; "ok " ^ digits; "ok 3" ]
+    (collect rest);
+  Alcotest.(check bytes)
+    "immutable chunk" original
+    (Bytes.unsafe_of_string chunk)
+
+let test_source_guard () =
+  let src = bytes_src ~chunk:8 "1\n2\n" in
+  let next = Parseff.Source.parse_each src line in
+  let busy name run =
+    Alcotest.check_raises name
+      (Invalid_argument
+         ("Parseff.Source." ^ name ^ ": the source is in use by another parse")
+      )
+      run
+  in
+  let parser () =
+    let _ = line () in
+    busy "parse" (fun () ->
+        let _ = Parseff.Source.parse src line in
+        ()
+    );
+    busy "parse_each" (fun () ->
+        let _ = next () in
+        ()
+    );
+    raise Boom
+  in
+  let failing = Parseff.Source.parse_each src parser in
+  Alcotest.check_raises "parser exception" Boom (fun () ->
+      let _ = failing () in
+      ()
+  );
+  Alcotest.(check (list string)) "remaining values" [ "ok 2" ] (collect next)
+
+let test_reacquire_window () =
+  let src = bytes_src "abcdef" in
+  let element () =
+    match Parseff.peek_char () with
+    | Some 'd' ->
+        Parseff.take 3
+    | _ ->
+        Parseff.take 1
+  in
+  let next = Parseff.Source.parse_each ~backtrack_window:2 src element in
+  let read expected next =
+    match next () with
+    | Seq.Cons (Ok value, rest) ->
+        Alcotest.(check string) "value" expected value;
+        rest
+    | _ ->
+        Alcotest.fail "expected a value"
+  in
+  let next = read "a" next in
+  let next = read "b" next in
+  Alcotest.(check string)
+    "separate parse" "ok c"
+    (show
+       (Parseff.Source.parse ~backtrack_window:4 ~consume:`Partial src element)
+    );
+  match next () with
+  | Seq.Cons (Error { kind = Backtrack_window_exceeded { limit = 2; _ }; _ }, _)
+    ->
+      ()
+  | _ ->
+      Alcotest.fail "sequence did not restore its window"
+
 let check_stopped seq =
   Alcotest.check_raises "first force" Boom (fun () -> ignore (seq ()));
   Alcotest.check_raises "second force"
@@ -625,6 +871,10 @@ let () =
       ("trace", [ test_case "across values" `Quick test_trace_across_values ]);
       ( "concurrency",
         [
+          test_case "source released after exception" `Quick test_source_guard;
+          test_case "window on each node" `Quick test_reacquire_window;
+          test_case "ref ownership per value" `Quick
+            test_ref_ownership_per_value;
           test_case "two interleaved sequences" `Quick test_interleaved;
           test_case "consumer yields between values" `Quick test_consumer_yields;
         ]
@@ -632,6 +882,12 @@ let () =
       ( "buffer",
         [
           test_case "read-ahead kept" `Quick test_read_ahead_kept;
+          test_case "oversized chunk" `Quick test_oversized_chunk;
+          test_case "paused chunk lifetime" `Quick test_paused_chunk_lifetime;
+          test_case "exhausted chunk" `Quick test_exhausted_chunk;
+          test_case "exhausted slice" `Quick test_exhausted_slice;
+          test_case "finished sequence" `Quick test_finished_sequence;
+          test_case "sequence after exception" `Quick test_raised_sequence;
           test_case "memory bounded" `Quick test_memory_bounded;
         ]
       );

@@ -204,6 +204,95 @@ let fn_src data chunk =
       n
   )
 
+let test_deferred_locations () =
+  let block = "名" ^ String.make 61 'x' in
+  let blocks n = List.init n (fun _ -> block) in
+  let chunks =
+    [ "start\n" ] @ blocks 12 @ [ "|" ] @ blocks 80 @ [ "|\n" ] @ blocks 10
+    @ [ "|" ]
+  in
+  let parser () =
+    List.init 3 (fun _ ->
+        Parseff.skip_while (fun c -> c <> '|');
+        let loc = show_loc (Parseff.location ()) in
+        let _ = Parseff.char '|' in
+        loc
+    )
+  in
+  let check name = function
+    | Ok locs ->
+        Alcotest.(check (list string))
+          name
+          [ "774:2:769"; "5895:2:5890"; "6537:3:641" ]
+          locs
+    | Error e ->
+        Alcotest.fail (Parseff.render_error e)
+  in
+  let src = Parseff.Source.of_seq (List.to_seq chunks) in
+  check "pull" (Parseff.Source.parse src parser);
+  let push =
+    Parseff.Push.parse (fun () ->
+        let locs = parser () in
+        Parseff.end_of_input ();
+        locs
+    )
+  in
+  List.iter
+    (fun chunk ->
+      match Parseff.Push.feed push chunk with
+      | Await ->
+          ()
+      | Done _ ->
+          Alcotest.fail "expected to wait for EOF"
+    )
+    chunks;
+  check "push" (Result.map fst (Parseff.Push.finish push))
+
+let test_deferred_unread () =
+  let chunks = [ "old\n名abcd"; "efgh\nijk"; "lmnopqrstuvwxyz" ] in
+  let src = Parseff.Source.of_seq (List.to_seq chunks) in
+  ( match
+      Parseff.Source.parse ~consume:`Partial src (fun () ->
+          Parseff.literal "old\n"
+      )
+    with
+  | Ok () ->
+      ()
+  | Error e ->
+      Alcotest.fail (Parseff.render_error e)
+  );
+  let parser () =
+    Parseff.skip_while (fun _ -> true);
+    show_loc (Parseff.location ())
+  in
+  match Parseff.Source.parse src parser with
+  | Ok loc ->
+      Alcotest.(check string) "relative to second parse" "30:2:19" loc
+  | Error e ->
+      Alcotest.fail (Parseff.render_error e)
+
+let test_dense_newlines_after_compaction () =
+  let input =
+    String.make 8193 '\n'
+    ^ String.concat "" (List.init 1024 (fun _ -> "\n\x0b\x8a\x8b"))
+    ^ "end"
+  in
+  let parser () =
+    Parseff.skip_while (fun _ -> true);
+    show_loc (Parseff.location ())
+  in
+  let expected = Printf.sprintf "%d:9218:7" (String.length input) in
+  List.iter
+    (fun chunk ->
+      let src = fn_src input chunk in
+      match Parseff.Source.parse ~backtrack_window:4096 src parser with
+      | Ok loc ->
+          Alcotest.(check string) (Printf.sprintf "chunk %d" chunk) expected loc
+      | Error e ->
+          Alcotest.fail (Parseff.render_error e)
+    )
+    [ 63; 64; 65; 4095; 4096 ]
+
 let test_utf8_columns_after_compaction () =
   let parser () =
     Parseff.skip_while (fun c -> c <> '!');
@@ -227,22 +316,37 @@ let test_utf8_columns_after_compaction () =
           (String.length input - 1)
           (String.length line + 1)
       in
+      let check label e =
+        Alcotest.(check (option string))
+          (label ^ ": byte location")
+          (Some location)
+          (Option.map show_loc e.Parseff.location);
+        Alcotest.(check string)
+          (label ^ ": code-point column")
+          expected (header e)
+      in
       List.iter
         (fun chunk ->
           let label = Printf.sprintf "%s, chunk %d" name chunk in
-          let e =
-            error
-              (Parseff.Source.parse ~backtrack_window:4096 (fn_src input chunk)
-                 parser
-              )
+          check ("pull " ^ label)
+            (error
+               (Parseff.Source.parse ~backtrack_window:4096 (fn_src input chunk)
+                  parser
+               )
+            );
+          let push = Parseff.Push.parse ~backtrack_window:4096 parser in
+          let rec feed i =
+            let size = min chunk (String.length input - i) in
+            if size = 0 then
+              Parseff.Push.finish push
+            else
+              match Parseff.Push.feed push (String.sub input i size) with
+              | Await ->
+                  feed (i + size)
+              | Done result ->
+                  result
           in
-          Alcotest.(check (option string))
-            (label ^ ": byte location")
-            (Some location)
-            (Option.map show_loc e.location);
-          Alcotest.(check string)
-            (label ^ ": code-point column")
-            expected (header e)
+          check ("push " ^ label) (error (feed 0))
         )
         [ 1; 17; 2047; 2048; 2049; 4096 ]
     )
@@ -250,7 +354,12 @@ let test_utf8_columns_after_compaction () =
       ("mixed", repeat 4096 "abcé世");
       ("non-ASCII", repeat 4096 "é名😀");
       ("combining", repeat 4096 "e\xCC\x81名😀abc");
+      ("scalar limits", repeat 1024 "\u{800}\u{d7ff}\u{10000}\u{10ffff}abc");
+      ( "outside scalar limits",
+        repeat 1024 "\xE0\x9F\xBF\xED\xA0\x80\xF0\x8F\xBF\xBF\xF4\x90\x80\x80"
+      );
       ("stray continuations", repeat 8 (repeat 512 "abcé世" ^ "\x80"));
+      ("invalid leading bytes", repeat 4096 "\x80\xBF\xC0\xC1\xF5\xFF");
       ("broken UTF-8", repeat 2048 "é\x80\xE2\x82a名\xF0\x9F\x98x😀\xED\xA0\x80");
     ]
 
@@ -935,6 +1044,12 @@ let () =
           test_case "bounded heap" `Quick test_bounded_heap;
           test_case "location after compaction" `Quick
             test_location_after_compaction;
+          test_case "deferred locations across refills" `Quick
+            test_deferred_locations;
+          test_case "deferred location with unread input" `Quick
+            test_deferred_unread;
+          test_case "dense newlines after compaction" `Quick
+            test_dense_newlines_after_compaction;
           test_case "UTF-8 columns after compaction" `Quick
             test_utf8_columns_after_compaction;
           test_case "refill ownership" `Quick test_refill_ownership;

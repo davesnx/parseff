@@ -36,6 +36,18 @@ let test_one_value_then_end () =
   Alcotest.(check (list string)) "steps" [ "await"; "ended" ] [ first; last ];
   Alcotest.(check (list string)) "values" [ "12" ] (List.rev !seen)
 
+let test_empty_feeds () =
+  let seen, on_value = collecting () in
+  let push, _ = Parseff.Push.parse_each ~on_value digits in
+  List.iter
+    (fun chunk ->
+      Alcotest.(check string) "await" "await" (show (push (Some chunk)));
+      Alcotest.(check (list string)) "still waiting" [] !seen
+    )
+    [ ""; ""; "12"; ""; "3"; "" ];
+  Alcotest.(check string) "finish" "ended" (show (push None));
+  Alcotest.(check (list string)) "final value" [ "123" ] !seen
+
 let test_two_values_one_chunk () =
   let seen, on_value = collecting () in
   let push, _ = Parseff.Push.parse_each ~on_value line in
@@ -100,6 +112,19 @@ let test_error_position_from_first_chunk () =
     [ "await"; Printf.sprintf "failed 5 %s" (Parseff.error_message e) ]
     [ first; last ];
   Alcotest.(check (list string)) "values" [ "1"; "22" ] (List.rev !seen)
+
+let test_error_of_each_value () =
+  let parser () =
+    let v = digits () in
+    let _ = Parseff.optional (fun () -> Parseff.fail "previous value") in
+    v
+  in
+  let seen, on_value = collecting () in
+  let push, _ = Parseff.Push.parse_each ~on_value parser in
+  Alcotest.(check string)
+    "own error" "failed 2 expected digit, found 'x'"
+    (show (push (Some "12x")));
+  Alcotest.(check (list string)) "values" [ "12" ] !seen
 
 let letters () = Parseff.take_while (fun c -> c >= 'a' && c <= 'z')
 
@@ -225,7 +250,15 @@ let test_push_from_other_parser () =
   Alcotest.(check (result string reject))
     "raised" (Ok "Parseff.Push.parse_each: called from inside a parser")
     (Result.map_error ignore r);
-  Alcotest.(check string) "still usable" "await" (show (push (Some "1\n")))
+  Alcotest.(check string) "still usable" "await" (show (push (Some "1\n")));
+  Alcotest.check_raises "empty feed from another parser"
+    (Invalid_argument "Parseff.Push.parse_each: called from inside a parser")
+    (fun () ->
+      let _ = Parseff.parse "" (fun () -> push (Some "")) in
+      ()
+  );
+  Alcotest.(check string) "still waiting" "await" (show (push (Some "")));
+  Alcotest.(check string) "EOF" "ended" (show (push None))
 
 exception Boom of string
 
@@ -316,7 +349,13 @@ let test_ref_free_between_values () =
   let parser () =
     let v = line () in
     Parseff.Ref.set cell v;
-    v
+    Alcotest.check_raises "inner parse"
+      (Invalid_argument "Parseff.Ref.set: another running parse uses this cell")
+      (fun () ->
+        let _ = Parseff.parse "" (fun () -> Parseff.Ref.set cell "nested") in
+        ()
+    );
+    Parseff.Ref.get cell
   in
   let seen, on_value = collecting () in
   let push, _ = Parseff.Push.parse_each ~on_value parser in
@@ -731,6 +770,7 @@ let () =
       ( "values",
         [
           test_case "one value then end" `Quick test_one_value_then_end;
+          test_case "empty feeds are not EOF" `Quick test_empty_feeds;
           test_case "two values in one chunk" `Quick test_two_values_one_chunk;
           test_case "value split byte by byte" `Quick
             test_value_split_byte_by_byte;
@@ -748,6 +788,7 @@ let () =
         [
           test_case "position from first chunk" `Quick
             test_error_position_from_first_chunk;
+          test_case "error of each value" `Quick test_error_of_each_value;
           test_case "no progress" `Quick test_no_progress_fails;
           test_case "error_kind Failed not hidden" `Quick
             test_error_kind_failed_unshadowed;

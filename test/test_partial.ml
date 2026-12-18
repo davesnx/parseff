@@ -563,6 +563,60 @@ let test_leftover_large_chunk () =
   check "after a short chunk" [ "GET /a"; " HTTP/1.1\r\n" ^ tail ];
   check "small window" ~backtrack_window:64 [ "GET /a HTTP/1.1\r\n" ^ tail ]
 
+let test_oversized_first_feed () =
+  let parser () =
+    Parseff.skip_while (fun c -> c <> '!');
+    Parseff.literal "?"
+  in
+  let rendered = function
+    | Error e ->
+        Parseff.render_error e
+    | Ok _ ->
+        Alcotest.fail "expected a mismatch at !"
+  in
+  List.iter
+    (fun backtrack_window ->
+      let width = min backtrack_window 4096 in
+      List.iter
+        (fun stop ->
+          let input = String.make stop 'x' ^ "!名\n" ^ String.make 70_000 'y' in
+          let original = Bytes.of_string input in
+          let source = Parseff.Source.of_seq (List.to_seq [ input ]) in
+          let expected =
+            Parseff.Source.parse ~backtrack_window ~consume:`Partial source
+              parser
+          in
+          let actual = feed_chunks ~backtrack_window parser [ input ] in
+          Alcotest.(check string)
+            "buffered error context" (rendered expected) (rendered actual);
+          Alcotest.(check bool)
+            "feed remains immutable" true
+            (Bytes.equal original (Bytes.unsafe_of_string input))
+        )
+        [ width - 1; width; (3 * width) + 1 ]
+    )
+    [ 8; 1500; 4096; 65_536 ]
+
+let test_oversized_excerpt () =
+  let input = String.make 4096 'x' ^ "!" in
+  let parser () =
+    Parseff.skip_while (fun c -> c = 'x');
+    Parseff.literal "?"
+  in
+  let check = function
+    | Ok _ ->
+        Alcotest.fail "expected a mismatch"
+    | Error e ->
+        Alcotest.(check string)
+          "excerpt after two full reads"
+          "1:4097: [error] expected \"?\", found '!'\n1 | ...x!...\n  |     ^"
+          (Parseff.render_error e)
+  in
+  let src = Parseff.Source.of_seq (Seq.return input) in
+  check
+    (Parseff.Source.parse ~backtrack_window:2048 ~consume:`Partial src parser);
+  check (feed_chunks ~backtrack_window:2048 parser [ input ])
+
 let test_leftover_not_read () =
   let t = Parseff.Push.parse (fun () -> 42) in
   match Parseff.Push.feed t "abc" with
@@ -570,6 +624,32 @@ let test_leftover_not_read () =
       ()
   | _ ->
       Alcotest.fail "expected Done (Ok (42, \"abc\"))"
+
+let test_leftover_at_chunk_boundary () =
+  let tail = String.init 256 Char.chr in
+  let input = "abc" ^ tail in
+  List.iter
+    (fun backtrack_window ->
+      for consumed = 2 to 4 do
+        let parser () =
+          let _ = Parseff.take consumed in
+          Parseff.look_ahead (fun () -> Parseff.take 3)
+        in
+        match feed_chunks ~backtrack_window parser [ "abc"; tail ] with
+        | Ok (peeked, rest) ->
+            Alcotest.(check string)
+              "lookahead"
+              (String.sub input consumed 3)
+              peeked;
+            Alcotest.(check string)
+              "leftover"
+              (String.sub input consumed (String.length input - consumed))
+              rest
+        | Error e ->
+            Alcotest.fail (Parseff.render_error e)
+      done
+    )
+    [ 8; 512 ]
 
 let test_leftover_whole_input () =
   let t =
@@ -796,17 +876,44 @@ let test_backtrack_window () =
         "a"
       )
   in
-  match
-    feed_chunks ~backtrack_window:8 p (split (fun _ -> 3) (String.make 20 'a'))
-  with
-  | Error { kind = Backtrack_window_exceeded { limit = 8; _ }; _ } ->
-      ()
-  | Error e ->
-      Alcotest.fail (Parseff.render_error e)
-  | Ok _ ->
-      Alcotest.fail "expected Backtrack_window_exceeded"
+  let input = String.make 20 'a' in
+  List.iter
+    (fun chunks ->
+      match feed_chunks ~backtrack_window:8 p chunks with
+      | Error { kind = Backtrack_window_exceeded { limit = 8; _ }; _ } ->
+          ()
+      | Error e ->
+          Alcotest.fail (Parseff.render_error e)
+      | Ok _ ->
+          Alcotest.fail "expected Backtrack_window_exceeded"
+    )
+    [ [ input ]; split (fun _ -> 3) input ]
 
 exception Boom
+
+type _ Effect.t += Map_byte : char -> char Effect.t
+
+let test_outer_effect () =
+  let byte () = Effect.perform (Map_byte (Parseff.any_char ())) in
+  let t =
+    Parseff.Push.parse (fun () ->
+        let first = byte () in
+        (first, byte ())
+    )
+  in
+  let feed (map : char -> char) chunk =
+    match Parseff.Push.feed t chunk with
+    | step ->
+        step
+    | effect Map_byte c, k ->
+        Effect.Deep.continue k (map c)
+  in
+  Alcotest.(check bool)
+    "first handler" true
+    (feed Char.uppercase_ascii "a" = Parseff.Push.Await);
+  Alcotest.(check bool)
+    "resumed under the second handler" true
+    (feed Char.lowercase_ascii "B!" = Parseff.Push.Done (Ok (('A', 'b'), "!")))
 
 let test_exception () =
   let t =
@@ -929,6 +1036,10 @@ let test_from_inside_parser () =
     (Parseff.Push.finish other = Ok ("1.2.3.4", ""))
 
 let test_empty_chunk () =
+  let ready = Parseff.Push.parse (fun () -> 42) in
+  Alcotest.(check bool)
+    "first empty feed runs the parser" true
+    (Parseff.Push.feed ready "" = Parseff.Push.Done (Ok (42, "")));
   let t = Parseff.Push.parse ip_address in
   Alcotest.(check bool)
     "fresh" true
@@ -937,6 +1048,12 @@ let test_empty_chunk () =
   Alcotest.(check bool)
     "waiting" true
     (Parseff.Push.feed t "" = Parseff.Push.Await);
+  Alcotest.check_raises "empty feed from another parser"
+    (Invalid_argument "Parseff.Push.feed: called from inside a parser")
+    (fun () ->
+      let _ = Parseff.parse "" (fun () -> Parseff.Push.feed t "") in
+      ()
+  );
   ignore (Parseff.Push.feed t ".3.4");
   Alcotest.(check bool)
     "result" true
@@ -991,6 +1108,39 @@ let test_cancel_releases () =
   Alcotest.(check bool)
     "new push parse" true
     (feed_chunks ~diagnostics p [ "a"; "bc" ] = Ok ("abc", ""))
+
+let test_cancel_during_lookahead () =
+  let diagnostics = Parseff.Diagnostics.create () in
+  let parser () =
+    Parseff.look_ahead (fun () ->
+        Parseff.warn (Warning.W "speculative");
+        Parseff.literal "abc"
+    )
+  in
+  let t = Parseff.Push.parse ~diagnostics parser in
+  Alcotest.(check bool)
+    "suspended in lookahead" true
+    (Parseff.Push.feed t "a" = Parseff.Push.Await);
+  Alcotest.check_raises "cannot clear a suspended collector"
+    (Invalid_argument
+       "Parseff.Diagnostics.clear: a parse is using these diagnostics"
+    ) (fun () -> Parseff.Diagnostics.clear diagnostics
+  );
+  Parseff.Push.cancel t;
+  Alcotest.(check int)
+    "warning rolled back" 0
+    (Parseff.Diagnostics.length diagnostics);
+  let recover () =
+    Parseff.require (fun () -> Parseff.char ']') (fun _ -> ']')
+  in
+  Alcotest.(check bool)
+    "recovery enabled on reuse" true
+    (Parseff.parse ~diagnostics "" recover = Ok ']');
+  Alcotest.(check int) "one error" 1 (Parseff.Diagnostics.length diagnostics);
+  Parseff.Diagnostics.clear diagnostics;
+  Alcotest.(check int)
+    "count after clear" 0
+    (Parseff.Diagnostics.length diagnostics)
 
 let test_cancel_runs_no_parser_code () =
   let events = ref [] in
@@ -1214,12 +1364,17 @@ let () =
             test_leftover_one_chunk;
           Alcotest.test_case "across chunks" `Quick test_leftover_across_chunks;
           Alcotest.test_case "large chunk" `Quick test_leftover_large_chunk;
+          Alcotest.test_case "oversized first feed" `Quick
+            test_oversized_first_feed;
+          Alcotest.test_case "oversized excerpt" `Quick test_oversized_excerpt;
           Alcotest.test_case "frame larger than the window" `Quick
             test_frame_larger_than_window;
           Alcotest.test_case "leftover after a frame" `Quick
             test_leftover_after_frame;
           Alcotest.test_case "chunk the parser did not read" `Quick
             test_leftover_not_read;
+          Alcotest.test_case "lookahead around a chunk boundary" `Quick
+            test_leftover_at_chunk_boundary;
           Alcotest.test_case "chunk the parser only peeked at" `Quick
             test_leftover_whole_input;
           Alcotest.test_case "many values by restart" `Quick test_many_values;
@@ -1250,6 +1405,8 @@ let () =
         [
           Alcotest.test_case "releases diagnostics and cells" `Quick
             test_cancel_releases;
+          Alcotest.test_case "during lookahead" `Quick
+            test_cancel_during_lookahead;
           Alcotest.test_case "runs no parser code" `Quick
             test_cancel_runs_no_parser_code;
           Alcotest.test_case "handler that catches it" `Quick
@@ -1263,6 +1420,8 @@ let () =
       ( "results and misuse",
         [
           Alcotest.test_case "backtrack window" `Quick test_backtrack_window;
+          Alcotest.test_case "outer effect across feeds" `Quick
+            test_outer_effect;
           Alcotest.test_case "exception" `Quick test_exception;
           Alcotest.test_case "exception backtrace" `Quick
             test_exception_backtrace;
