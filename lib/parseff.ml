@@ -5949,6 +5949,14 @@ let[@inline never] convert_long_number st start stop =
   st.pos <- stop;
   x
 
+let[@inline always] scale_decimal power f =
+  if power = 0 then
+    f
+  else if power < 0 then
+    f /. powers_of_ten.(-power)
+  else
+    f *. powers_of_ten.(power)
+
 (* Keep scaled values on libc where extended precision could round twice. *)
 let[@inline never] convert_decimal st start first whole mantissa stop exponent =
   let fraction = mantissa - whole - Bool.to_int (mantissa > whole) in
@@ -5964,18 +5972,10 @@ let[@inline never] convert_decimal st start first whole mantissa stop exponent =
     let value = decimal_digits st value (whole + 1) mantissa in
     st.pos <- stop;
     let f = float_of_int value in
-    let f =
-      if start = first then
-        f
-      else
-        -.f
-    in
-    if power = 0 then
-      f
-    else if power < 0 then
-      f /. powers_of_ten.(-power)
+    if start = first then
+      scale_decimal power f
     else
-      f *. powers_of_ten.(power)
+      scale_decimal power (-.f)
   end
 
 let[@inline never] convert_exponent st start first whole stop =
