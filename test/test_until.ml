@@ -254,16 +254,15 @@ let test_at_most () =
   check_limit "input ends past the limit, long terminator" ~limit:3
     ~range:(2, 6) "/* abcd" (comment_take ~at_most:3)
 
-let test_long_terminators () =
+let test_overlapping_terminators lengths =
   let rng = Random.State.make [| 34 |] in
   let random n = Random.State.int rng n in
   let binary n = String.init n (fun _ -> "\000\255".[random 2]) in
-  let lengths = [| 17; 31; 32; 33; 63; 64; 65; 128 |] in
   for case = 0 to 63 do
     let n = lengths.(case / 2 mod Array.length lengths) in
     let period =
       if case mod 2 = 0 then
-        1 + random 7
+        1 + random (min 7 n)
       else
         n - 1 - random (n / 2)
     in
@@ -419,7 +418,12 @@ let () =
           test_case "terminator at start" `Quick test_terminator_at_start;
           test_case "invalid arguments" `Quick test_invalid_arguments;
           test_case "at_most" `Quick test_at_most;
-          test_case "long overlapping terminators" `Quick test_long_terminators;
+          test_case "short overlapping terminators" `Quick (fun () ->
+              test_overlapping_terminators [| 2; 3; 4; 7; 8; 9; 15; 16 |]
+          );
+          test_case "long overlapping terminators" `Quick (fun () ->
+              test_overlapping_terminators [| 17; 31; 32; 33; 63; 64; 65; 128 |]
+          );
           test_case "inside or_" `Quick test_inside_or;
           test_case "long comment in a small window" `Quick
             test_long_comment_window;

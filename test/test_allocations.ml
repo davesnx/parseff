@@ -147,6 +147,9 @@ let test_stopping_failures () =
         (fun () -> 'y')
   )
 
+let test_count () =
+  check_words "count" 52. (fun () -> Parseff.count 16 Parseff.position)
+
 let test_fresh_parse () =
   let actual = words_per_call (fun () -> Parseff.parse "" Parseff.position) in
   if actual > 20. then
@@ -1107,6 +1110,7 @@ let () =
       ( "failure paths",
         [
           Alcotest.test_case "stopping failures" `Quick test_stopping_failures;
+          Alcotest.test_case "count" `Quick test_count;
           Alcotest.test_case "failed parses" `Quick test_failed_parses;
           Alcotest.test_case "dropped failed parses" `Quick
             test_dropped_failures;
