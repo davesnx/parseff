@@ -92,7 +92,7 @@ The rules:
 
 - Bytes that one value read ahead stay buffered for the next value. This includes the read-ahead of `Parseff.match_regex`.
 - The sequence ends when no input remains before a value. An empty source gives an empty sequence.
-- The sequence reads to the end of the input, as `~consume:`All` would: bytes the parser cannot read give an `Error` element, so there is no `~consume` argument.
+- The sequence reads to the end of the input, as `` ~consume:`All `` would: bytes the parser cannot read give an `Error` element, so there is no `~consume` argument.
 - After an `Error` element the sequence ends.
 - When the parser succeeds without consuming input while input remains, the element is an `Error` with kind `Failure "the parser consumed no input"`, and the sequence ends.
 - Positions are absolute offsets from the start of the source. Line numbers in errors and in `Parseff.render_error` count from the first line of the stream.
