@@ -1,0 +1,5 @@
+(executable
+ (name ar_bench)
+ (libraries parseff re unix)
+ (ocamlopt_flags
+  (:standard -O3 -unbox-closures)))
