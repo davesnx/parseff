@@ -289,29 +289,35 @@ module State = struct
 
   let none = for_input ~input:"" ~max_depth:0
 
-  let key : t Domain.DLS.key = Domain.DLS.new_key (fun () -> none)
+  type slot = { owner : int; mutable state : t }
 
-  type slot = { owner : int; state : t }
+  let key : slot Domain.DLS.key =
+    Domain.DLS.new_key (fun () ->
+        { owner = (Domain.self () :> int); state = none }
+    )
 
   let cache : slot ref = ref { owner = -1; state = none }
 
-  let[@inline always] install (t : t) =
-    let owner = (Domain.self () :> int) in
+  let[@inline never] own_slot_slow () =
+    let slot = Domain.DLS.get key in
+    cache := slot;
+    slot
+
+  let[@inline always] own_slot () =
     let slot = !cache in
-    if not (slot.owner = owner && slot.state == t) then begin
-      Domain.DLS.set key t;
-      cache := { owner; state = t }
-    end
+    if slot.owner = (Domain.self () :> int) then
+      slot
+    else
+      own_slot_slow ()
+
+  let[@inline always] install (t : t) = (own_slot ()).state <- t
 
   let[@inline always] current () =
     let slot = !cache in
     if slot.owner = (Domain.self () :> int) then
       slot.state
-    else begin
-      let t = Domain.DLS.get key in
-      cache := { owner = (Domain.self () :> int); state = t };
-      t
-    end
+    else
+      (own_slot_slow ()).state
 
   let leave (t : t) (previous : t) =
     t.active <- false;
@@ -323,8 +329,9 @@ module State = struct
       )
 
   let enter (t : t) =
-    let previous = current () in
-    install t;
+    let slot = own_slot () in
+    let previous = slot.state in
+    slot.state <- t;
     t.active <- true;
     previous
 
@@ -3491,10 +3498,14 @@ let recover errors ~sync parser hole =
         end;
         hole e
 
-let run_detailed st thunk =
+let run_detailed st ~all thunk =
   let previous = State.enter st in
   match
-    match thunk () with
+    match
+      let v = thunk () in
+      if all then end_of_input ();
+      v
+    with
     | v ->
         Stdlib.Ok v
     | exception Fail ->
@@ -3524,17 +3535,12 @@ let run_detailed st thunk =
       State.leave st previous;
       Printexc.raise_with_backtrace exn bt
 
-let until_end parser () =
-  let v = parser () in
-  end_of_input ();
-  v
-
-let with_diagnostics st thunk (c : _ diagnostics) =
+let with_diagnostics st ~all thunk (c : _ diagnostics) =
   if not (Atomic.compare_and_set c.busy false true) then
     invalid_arg "Parseff: these diagnostics are in use by another parse";
   diagnostics_reset c;
   st.diag <- c.self;
-  match run_detailed st thunk with
+  match run_detailed st ~all thunk with
   | r ->
       Atomic.set c.busy false;
       r
@@ -3543,32 +3549,22 @@ let with_diagnostics st thunk (c : _ diagnostics) =
       Atomic.set c.busy false;
       Printexc.raise_with_backtrace exn bt
 
-let run_slow st ~consume ~diagnostics parser =
-  let thunk =
-    match consume with `Partial -> parser | `All -> until_end parser
-  in
+let run st ~consume ~diagnostics parser =
+  let all = match consume with `Partial -> false | `All -> true in
   match diagnostics with
   | None ->
-      run_detailed st thunk
+      run_detailed st ~all parser
   | Some c ->
-      with_diagnostics st thunk c
+      with_diagnostics st ~all parser c
 
 let parse ?(max_depth = 128) ?(consume = `All) ?diagnostics input
     (parser : unit -> 'a) =
-  let st = State.for_input ~input ~max_depth in
-  match (diagnostics, consume) with
-  | None, `Partial ->
-      run_detailed st parser
-  | _ ->
-      run_slow st ~consume ~diagnostics parser
+  run (State.for_input ~input ~max_depth) ~consume ~diagnostics parser
 
 let parse_source ?(max_depth = 128)
     ?(backtrack_window = default_backtrack_window) ?(consume = `All)
     ?diagnostics (src : Source.t) (parser : unit -> 'a) =
   check_backtrack_window backtrack_window;
-  let st = State.for_source ~src ~max_depth ~backtrack_window in
-  match (diagnostics, consume) with
-  | None, `Partial ->
-      run_detailed st parser
-  | _ ->
-      run_slow st ~consume ~diagnostics parser
+  run
+    (State.for_source ~src ~max_depth ~backtrack_window)
+    ~consume ~diagnostics parser
