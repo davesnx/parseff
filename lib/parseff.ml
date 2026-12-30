@@ -1551,6 +1551,18 @@ let take n =
     handle_take st n
   end
 
+let one_of_last st frame p =
+  match p () with
+  | v ->
+      State.pop_rewind_frame st frame;
+      v
+  | exception Fail ->
+      State.pop_rewind_frame st frame;
+      raise_notrace Fail
+  | exception exn ->
+      State.pop_rewind_frame st frame;
+      raise exn
+
 let or_ left right () =
   let st = get_state () in
   let frame = State.push_rewind_frame st frame_choice in
@@ -1558,24 +1570,14 @@ let or_ left right () =
   | v ->
       State.pop_rewind_frame st frame;
       v
-  | exception Fail -> (
+  | exception Fail ->
       if State.frame_committed st frame then begin
         State.pop_rewind_frame st frame;
         raise_notrace Fail
       end;
       restore_rewind_frame st frame;
       State.set_frame_kind st frame frame_last_branch;
-      match right () with
-      | v ->
-          State.pop_rewind_frame st frame;
-          v
-      | exception Fail ->
-          State.pop_rewind_frame st frame;
-          raise_notrace Fail
-      | exception exn ->
-          State.pop_rewind_frame st frame;
-          raise exn
-    )
+      one_of_last st frame right
   | exception exn ->
       State.pop_rewind_frame st frame;
       raise exn
@@ -1761,45 +1763,45 @@ let many ?(at_least = 0) (p : unit -> 'a) () : 'a list =
 
 let sep_by ?(at_least = 0) (p : unit -> 'a) (sep : unit -> 'b) () : 'a list =
   let st = get_state () in
-  if at_least <= 0 then (
-    let acc = ref [] in
-    let frame = State.push_rewind_frame st frame_repeat in
-    match
-      acc := [ p () ];
-      State.reset_repeat_frame st frame;
-      let start = ref st.pos in
-      while
-        let _ = sep () in
-        let v = p () in
-        let pos = st.pos in
-        pos <> !start
-        && begin
-          acc := v :: !acc;
-          State.reset_repeat_frame st frame;
-          start := pos;
-          true
-        end
-      do
-        ()
-      done
-    with
-    | () ->
-        repeat_stop st frame;
-        List.rev !acc
-    | exception Fail ->
-        repeat_fail st frame;
-        List.rev !acc
-    | exception exn ->
-        State.pop_rewind_frame st frame;
-        raise exn
-  ) else
-    let first = p () in
-    let sep_then_p () =
+  let acc = ref [] in
+  if at_least > 0 then begin
+    acc := [ p () ];
+    for _ = 2 to at_least do
       let _ = sep () in
-      p ()
-    in
-    let rest = many ~at_least:(at_least - 1) sep_then_p () in
-    first :: rest
+      acc := p () :: !acc
+    done
+  end;
+  let frame = State.push_rewind_frame st frame_repeat in
+  match
+    if at_least <= 0 then begin
+      acc := [ p () ];
+      State.reset_repeat_frame st frame
+    end;
+    let start = ref st.pos in
+    while
+      let _ = sep () in
+      let v = p () in
+      let pos = st.pos in
+      pos <> !start
+      && begin
+        acc := v :: !acc;
+        State.reset_repeat_frame st frame;
+        start := pos;
+        true
+      end
+    do
+      ()
+    done
+  with
+  | () ->
+      repeat_stop st frame;
+      List.rev !acc
+  | exception Fail ->
+      repeat_fail st frame;
+      List.rev !acc
+  | exception exn ->
+      State.pop_rewind_frame st frame;
+      raise exn
 
 let between (open_ : unit -> 'a) (close_ : unit -> 'b) (p : unit -> 'c) () : 'c
     =
@@ -1809,13 +1811,40 @@ let between (open_ : unit -> 'a) (close_ : unit -> 'b) (p : unit -> 'c) () : 'c
   value
 
 let end_by ?(at_least = 0) (p : unit -> 'a) (sep : unit -> 'b) () : 'a list =
-  many ~at_least
-    (fun () ->
-      let value = p () in
+  let st = get_state () in
+  let acc = ref [] in
+  for _ = 1 to at_least do
+    let v = p () in
+    let _ = sep () in
+    acc := v :: !acc
+  done;
+  let frame = State.push_rewind_frame st frame_repeat in
+  match
+    let start = ref st.pos in
+    while
+      let v = p () in
       let _ = sep () in
-      value
-    )
-    ()
+      let pos = st.pos in
+      pos <> !start
+      && begin
+        acc := v :: !acc;
+        State.reset_repeat_frame st frame;
+        start := pos;
+        true
+      end
+    do
+      ()
+    done
+  with
+  | () ->
+      repeat_stop st frame;
+      List.rev !acc
+  | exception Fail ->
+      repeat_fail st frame;
+      List.rev !acc
+  | exception exn ->
+      State.pop_rewind_frame st frame;
+      raise exn
 
 let fold_left_one_or_more (p : unit -> 'a) (op : unit -> 'a -> 'a -> 'a) () : 'a
     =
@@ -1935,18 +1964,6 @@ let expect label p =
           far_relabel f n0 o0 label
       end;
       raise_notrace Fail
-
-let one_of_last st frame p =
-  match p () with
-  | v ->
-      State.pop_rewind_frame st frame;
-      v
-  | exception Fail ->
-      State.pop_rewind_frame st frame;
-      raise_notrace Fail
-  | exception exn ->
-      State.pop_rewind_frame st frame;
-      raise exn
 
 let rec one_of_loop st frame p rest =
   match p () with
