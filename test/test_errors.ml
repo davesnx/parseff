@@ -638,7 +638,7 @@ let test_cut_fail_keeps_contexts () =
       Alcotest.(check (pair int int)) "range" (2, 2) (range.start, range.stop);
       Alcotest.(check (list string))
         "contexts" [ "list"; "item" ]
-        (List.map (fun (c : Parseff.context) -> c.name) contexts);
+        (List.map (fun (c : Parseff.context_frame) -> c.name) contexts);
       Alcotest.(check (option string)) "help" (Some "use a digit") help
   | _ ->
       Alcotest.fail "expected the failure of the cut context"
@@ -844,7 +844,7 @@ let contexts_of input parser =
   | Stdlib.Error (e : Parseff.error) ->
       String.concat "; "
         (List.map
-           (fun (f : Parseff.context) ->
+           (fun (f : Parseff.context_frame) ->
              Printf.sprintf "%s@%d%s" f.name f.start
                ( if f.delimited then
                    "!"

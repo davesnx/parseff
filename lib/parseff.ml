@@ -187,10 +187,16 @@ type far_extra =
   | Payload_ext of custom_error * fail_extra
   | Payload_failure of string * fail_extra
   | Payload_limit of int * fail_extra
-type abort_frames = {
-  at : int;
-  mutable open_frames : (string * int * bool) list;
+type context = ..
+
+type context_frame = {
+  name : string;
+  start : int;
+  delimited : bool;
+  tag : context option;
 }
+
+type abort_frames = { at : int; mutable open_frames : context_frame list }
 
 exception Depth_limit_exceeded of int * bool * abort_frames
 
@@ -296,7 +302,7 @@ type far = {
   mutable extra : far_extra;
   mutable fctx : int;
   mutable chain_pos : int;
-  mutable chain : (string * int * bool) list;
+  mutable chain : context_frame list;
 }
 
 let far_none =
@@ -342,7 +348,6 @@ type expected =
 
 type found = Text of string | End | Short of int | Value of string
 type range = range_data = { start : int; stop : int }
-type context = { name : string; start : int; delimited : bool }
 type note = note_data = { at : range option; text : string }
 
 type view = {
@@ -371,7 +376,7 @@ type excerpt = {
   kept_scanned : int;
   error_pos : int;
   error_place : location option;
-  error_frames : (string * int * bool) list;
+  error_frames : context_frame list;
   marks : note_data list;
   stack_limit : bool;
 }
@@ -391,7 +396,7 @@ type error = {
   kind : error_kind;
   range : range;
   location : location option;
-  contexts : context list;
+  contexts : context_frame list;
   notes : note list;
   help : string option;
   proposals : proposal list;
@@ -448,9 +453,9 @@ type trace_event = ..
 
 module Trace_event = struct
   type trace_event +=
-    | Enter of { name : string; pos : int }
-    | Return of { name : string; start : int; stop : int }
-    | Fail of { name : string; start : int; pos : int }
+    | Enter of { name : string; tag : context option; pos : int }
+    | Return of { name : string; tag : context option; start : int; stop : int }
+    | Fail of { name : string; tag : context option; start : int; pos : int }
     | Captured of { start : int; error : error }
 end
 
@@ -514,9 +519,11 @@ type scope = {
   mutable scope_floor : int;
   mutable scope_flags : int;
   mutable scope_name : string;
+  mutable scope_tag : context option;
 }
 
-let empty_scope = { scope_floor = 0; scope_flags = 0; scope_name = "" }
+let empty_scope =
+  { scope_floor = 0; scope_flags = 0; scope_name = ""; scope_tag = None }
 
 type state = {
   mutable input : bytes;
@@ -4442,17 +4449,7 @@ let advance_to target =
 let[@inline never] ctx_grow st d frame =
   let old = st.ctx in
   if Array.length old = 0 then
-    st.ctx <-
-      [|
-        frame;
-        empty_scope;
-        empty_scope;
-        empty_scope;
-        empty_scope;
-        empty_scope;
-        empty_scope;
-        empty_scope;
-      |]
+    st.ctx <- [| frame; empty_scope; empty_scope; empty_scope |]
   else if d < Array.length old then
     Array.unsafe_set old d frame
   else begin
@@ -4462,24 +4459,25 @@ let[@inline never] ctx_grow st d frame =
     st.ctx <- frames
   end
 
-let[@inline never] far_contribute f d name start delimited =
+let[@inline never] far_contribute f d name start delimited tag =
   if f.chain_pos <> f.pos then begin
     f.chain <- [];
     f.chain_pos <- f.pos
   end;
-  if f.pos > start then f.chain <- (name, start, delimited) :: f.chain;
+  if f.pos > start then f.chain <- { name; start; delimited; tag } :: f.chain;
   f.fctx <- d
 
-let[@inline always] context_exit st d name start delimited =
+let[@inline always] context_exit st d name start delimited tag =
   let f = st.far in
-  if f.fctx = d + 1 then far_contribute f d name start delimited;
+  if f.fctx = d + 1 then far_contribute f d name start delimited tag;
+  if Option.is_some tag then (Array.unsafe_get st.ctx d).scope_tag <- None;
   st.ctx_top <- d
 
 let[@inline never] context_exit_cut st d =
   if (Array.unsafe_get st.ctx d).scope_flags land ctx_cut_bit <> 0 then
     ignore (State.seal_frames st ~captures:false ~floor:0)
 
-let[@inline always] context_run st delimited start name p =
+let[@inline always] context_run st delimited start name tag p =
   let d = st.ctx_top in
   let flags =
     (start lsl ctx_start_shift) lor (Bool.to_int delimited * ctx_delimited_bit)
@@ -4492,31 +4490,37 @@ let[@inline always] context_run st delimited start name p =
   in
   if frame == empty_scope then
     ctx_grow st d
-      { scope_floor = st.frames_top; scope_flags = flags; scope_name = name }
+      {
+        scope_floor = st.frames_top;
+        scope_flags = flags;
+        scope_name = name;
+        scope_tag = tag;
+      }
   else begin
     frame.scope_floor <- st.frames_top;
     frame.scope_flags <- flags;
-    if frame.scope_name != name then frame.scope_name <- name
+    if frame.scope_name != name then frame.scope_name <- name;
+    if Option.is_some tag then frame.scope_tag <- tag
   end;
 
   st.ctx_top <- d + 1;
   match p () with
   | v ->
-      context_exit st d name start delimited;
+      context_exit st d name start delimited tag;
       v
   | exception Fail ->
-      context_exit st d name start delimited;
+      context_exit st d name start delimited tag;
       context_exit_cut st d;
       raise_notrace Fail
   | exception exn ->
       ( match exn with
       | Depth_limit_exceeded (_, _, a) | Backtrack_window_exceeded (_, a) ->
           if a.at > start then
-            a.open_frames <- (name, start, delimited) :: a.open_frames
+            a.open_frames <- { name; start; delimited; tag } :: a.open_frames
       | _ ->
           ()
       );
-      context_exit st d name start delimited;
+      context_exit st d name start delimited tag;
       raise exn
 
 let[@inline never] trace_emit st f event =
@@ -4531,20 +4535,20 @@ let[@inline never] trace_emit st f event =
 
 exception Cancelled
 
-let[@inline never] context_traced st f delimited start name p =
-  trace_emit st f (Trace_event.Enter { name; pos = start });
-  match context_run st delimited start name p with
+let[@inline never] context_traced st f delimited start name tag p =
+  trace_emit st f (Trace_event.Enter { name; tag; pos = start });
+  match context_run st delimited start name tag p with
   | v ->
-      trace_emit st f (Trace_event.Return { name; start; stop = st.pos });
+      trace_emit st f (Trace_event.Return { name; tag; start; stop = st.pos });
       v
   | exception Fail ->
-      trace_emit st f (Trace_event.Fail { name; start; pos = st.pos });
+      trace_emit st f (Trace_event.Fail { name; tag; start; pos = st.pos });
       raise_notrace Fail
   | exception Cancelled ->
       raise_notrace Cancelled
   | exception exn ->
       let bt = Printexc.get_raw_backtrace () in
-      trace_emit st f (Trace_event.Fail { name; start; pos = st.pos });
+      trace_emit st f (Trace_event.Fail { name; tag; start; pos = st.pos });
       Printexc.raise_with_backtrace exn bt
 
 let[@inline never] context_start st start =
@@ -4552,16 +4556,16 @@ let[@inline never] context_start st start =
     invalid_arg "Parseff.context: start is not between 0 and the position";
   start
 
-let context ?(delimited = false) ?start name p =
+let context ?(delimited = false) ?start ?tag name p =
   let st = get_state () in
   let start =
     match start with None -> st.pos | Some start -> context_start st start
   in
   match st.config.trace with
   | None ->
-      context_run st delimited start name p
+      context_run st delimited start name tag p
   | Some f ->
-      context_traced st f delimited start name p
+      context_traced st f delimited start name tag p
 
 let cut () = cut_state (get_state ())
 
@@ -6730,13 +6734,13 @@ let print_trace ppf =
     Format.fprintf ppf ("%s" ^^ fmt ^^ "@.") (String.make (2 * !depth) ' ')
   in
   function
-  | Trace_event.Enter { name; pos } ->
+  | Trace_event.Enter { name; pos; _ } ->
       line "%s @%d" name pos;
       incr depth
-  | Trace_event.Return { name; start; stop } ->
+  | Trace_event.Return { name; start; stop; _ } ->
       decr depth;
       line "%s ok @%d..%d" name start stop
-  | Trace_event.Fail { name; start; pos } ->
+  | Trace_event.Fail { name; start; pos; _ } ->
       decr depth;
       line "%s failed @%d (from @%d)" name pos start
   | Trace_event.Captured { start; error } ->
@@ -7024,12 +7028,14 @@ let shown_of ~input ~base ~input_len ~source_open ~limit idx ~pos ~notes frames
     end
   in
   (* A context can start after the error, as with [fail ~from]. *)
-  let max_frame = List.fold_left (fun m (_, s, _) -> imax m s) 0 frames in
+  let max_frame =
+    List.fold_left (fun m (f : context_frame) -> imax m f.start) 0 frames
+  in
   if max_frame > pos then
     extend_line_index idx ~base_offset:base input (imin max_frame input_len);
   let frame_locs =
     List.map
-      (fun (_, s, _) ->
+      (fun ({ start = s; _ } : context_frame) ->
         Option.map
           (fun (l, c) -> (l, c, char_column_of (s - c + 1) s))
           (locate s)
@@ -7092,7 +7098,7 @@ let shown_of ~input ~base ~input_len ~source_open ~limit idx ~pos ~notes frames
     match here with
     | Some (_, _, line) ->
         List.fold_left2
-          (fun acc (_, s, delimited) loc ->
+          (fun acc { start = s; delimited; _ } loc ->
             match loc with
             | Some (l, c, _) when delimited && l < line ->
                 Some (s, l, c)
@@ -7204,7 +7210,11 @@ let window_index x (l : location) =
     else
       line_start
   in
-  let w = List.fold_left (fun w (_, s, _) -> imin w s) prev x.error_frames in
+  let w =
+    List.fold_left
+      (fun w (f : context_frame) -> imin w f.start)
+      prev x.error_frames
+  in
   let w =
     List.fold_left
       (fun w (n : note) ->
@@ -7223,7 +7233,9 @@ let window_index x (l : location) =
   idx.scanned_up_to <- first;
   idx.line_base <- l.line - 1 - count_newlines text first line_start;
   let reach =
-    List.fold_left (fun m (_, s, _) -> imax m s) (-1) x.error_frames
+    List.fold_left
+      (fun m (f : context_frame) -> imax m f.start)
+      (-1) x.error_frames
   in
   extend_line_index idx text (imin x.kept_scanned reach);
   idx
@@ -7459,7 +7471,7 @@ let render ~binary ?name ?source ?custom e =
     | None, None ->
         None
   in
-  let frame_loc i (f : context) =
+  let frame_loc i (f : context_frame) =
     match src with
     | _ when binary ->
         None
@@ -7582,7 +7594,7 @@ let render ~binary ?name ?source ?custom e =
         let line = error_view.number in
         let opener =
           List.find_map
-            (fun ((f : context), loc) ->
+            (fun ((f : context_frame), loc) ->
               match loc with
               | Some (l, c, _) when f.delimited && l < line ->
                   Some (l, c, f.start)
@@ -7843,7 +7855,7 @@ let render ~binary ?name ?source ?custom e =
     Buffer.add_string b " * "
   in
   List.iteri
-    (fun i ((f : context), loc) ->
+    (fun i ((f : context_frame), loc) ->
       if i < shown_frames then begin
         gutter_star ();
         Buffer.add_string b "while parsing ";
@@ -8277,9 +8289,7 @@ let memory_location st pos =
 let build st ~last ~pos ?(notes = []) ?help ?(proposals = Bounded [])
     ?(stack_limit = false) kind span frames =
   let proposals = proposal_list proposals in
-  let contexts =
-    List.map (fun (name, start, delimited) -> { name; start; delimited }) frames
-  in
+  let contexts = frames in
   match st.source with
   | None ->
       let scanned =
@@ -8436,7 +8446,13 @@ let outer_contexts st pos =
     let start = flags lsr ctx_start_shift in
     if pos > start then
       acc :=
-        (frame.scope_name, start, flags land ctx_delimited_bit <> 0) :: !acc
+        {
+          name = frame.scope_name;
+          start;
+          delimited = flags land ctx_delimited_bit <> 0;
+          tag = frame.scope_tag;
+        }
+        :: !acc
   done;
   !acc
 

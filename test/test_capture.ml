@@ -359,7 +359,7 @@ let test_error_value () =
       ) ->
       Alcotest.(check (list string))
         "custom contexts" [ "array" ]
-        (List.map (fun (c : context) -> c.name) contexts)
+        (List.map (fun (c : context_frame) -> c.name) contexts)
   | _ ->
       Alcotest.fail "expected a captured Too_big 300 at 7"
 
@@ -1269,7 +1269,9 @@ let test_nested () =
         char last
     )
   in
-  let ctxs (e : error) = List.map (fun (c : context) -> c.name) e.contexts in
+  let ctxs (e : error) =
+    List.map (fun (c : context_frame) -> c.name) e.contexts
+  in
   let r1 =
     parse ~consume:`Partial ~diagnostics:d "(ax)" (fun () ->
         capture (outer ~last:')')
@@ -1317,11 +1319,11 @@ let same_as_runner name input wrap p =
       Alcotest.(check (list (triple string int bool)))
         (name ^ ": contexts")
         (List.map
-           (fun (c : context) -> (c.name, c.start, c.delimited))
+           (fun (c : context_frame) -> (c.name, c.start, c.delimited))
            expected.contexts
         )
         (List.map
-           (fun (c : context) -> (c.name, c.start, c.delimited))
+           (fun (c : context_frame) -> (c.name, c.start, c.delimited))
            e.contexts
         );
       Alcotest.(check bool) (name ^ ": same error value") true (expected = e);
@@ -1379,27 +1381,37 @@ let test_many_outer_contexts () =
   let input = String.make 13 'a' ^ "!" in
   same_as_runner "12 levels" input (nest 0) (fun () -> char 'b')
 
+type Parseff.context += Field of string
+
 let test_sibling_contexts () =
   let parser () =
-    context ~delimited:true "first" (fun () ->
+    context ~tag:(Field "a") ~delimited:true "first" (fun () ->
         literal "a";
         cut ()
     );
     or_ (fun () -> context "second" (fun () -> literal "x")) (fun () -> ());
     context "third" (fun () ->
         literal "b";
-        capture (fun () -> char 'x')
+        context ~tag:(Field "b") "field" ~start:1 (fun () ->
+            capture (fun () -> char 'x')
+        )
     )
   in
   match parse "ab" parser with
-  | Ok (Error e) ->
+  | Ok (Error e) -> (
       Alcotest.(check (list (triple string int bool)))
         "current context"
-        [ ("third", 1, false) ]
+        [ ("third", 1, false); ("field", 1, false) ]
         (List.map
-           (fun (c : context) -> (c.name, c.start, c.delimited))
+           (fun (c : context_frame) -> (c.name, c.start, c.delimited))
            e.contexts
-        )
+        );
+      match e.contexts with
+      | [ { tag = None; _ }; { tag = Some (Field "b"); _ } ] ->
+          ()
+      | _ ->
+          Alcotest.fail "expected only the active field tag"
+    )
   | Ok (Ok _) ->
       Alcotest.fail "expected a captured error"
   | Error e ->
@@ -1596,7 +1608,9 @@ let inner_fail () =
   )
 
 let test_outer_false () =
-  let names (e : error) = List.map (fun (c : context) -> c.name) e.contexts in
+  let names (e : error) =
+    List.map (fun (c : context_frame) -> c.name) e.contexts
+  in
   let ctx = Alcotest.(list string) in
   let captured wrap p =
     match parse ~consume:`Partial "(ax" (in_outer (fun () -> wrap p)) with
@@ -1789,7 +1803,9 @@ let test_recover_keep_entries () =
     )
 
 let test_outer_false_release () =
-  let names (e : error) = List.map (fun (c : context) -> c.name) e.contexts in
+  let names (e : error) =
+    List.map (fun (c : context_frame) -> c.name) e.contexts
+  in
   let parser () =
     context "inner" (fun () ->
         ignore (char 'a');

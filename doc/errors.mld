@@ -117,6 +117,27 @@ let dot () = Parseff.expect "a dot separator" (fun () -> Parseff.char '.')
 the enclosing [context] so a later failure becomes the parse error instead of
 retrying outer alternatives. See {!page:combinators}.
 
+Use [~tag] to identify a construct independently of its printed name. For
+example, a JSON parser can keep the keys leading to a malformed value:
+
+{@ocaml[
+type Parseff.context += Member of string
+
+let member key value =
+  Parseff.context ~tag:(Member key) "object member" value
+
+let keys (e : Parseff.error) =
+  List.filter_map
+    (fun (frame : Parseff.context_frame) ->
+      match frame.tag with Some (Member key) -> Some key | _ -> None)
+    e.contexts
+]}
+
+Frames run from outermost to innermost. Untagged frames have [tag = None].
+When upgrading to 0.7, change frame annotations from [Parseff.context] to
+[Parseff.context_frame]. Include [tag] or [_] in record patterns for frames
+and the [Enter], [Return] and [Fail] trace events.
+
 To collect multiple errors and keep parsing, see the
 {{!page-"error-recovery"}Error recovery} guide.
 
@@ -144,7 +165,7 @@ type error = private {
   kind : error_kind;
   range : range;
   location : location option;
-  contexts : context list;
+  contexts : context_frame list;
   notes : note list;
   help : string option;
   excerpt : excerpt;

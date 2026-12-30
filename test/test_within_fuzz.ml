@@ -263,7 +263,7 @@ let show_error ~full cx (e : Parseff.error) =
   let m = Parseff.error_message e in
   let contexts =
     List.map
-      (fun (c : Parseff.context) ->
+      (fun (c : Parseff.context_frame) ->
         Printf.sprintf "%s@%d" c.name (c.start + cx.shift)
       )
       e.contexts

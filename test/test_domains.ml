@@ -423,7 +423,7 @@ let test_context_across_domains () =
       match Parseff.parse "ababx" parser with
       | Stdlib.Error (e : Parseff.error)
         when match e.contexts with
-             | [ { Parseff.name = n; start = 0; delimited = false } ] ->
+             | [ { Parseff.name = n; start = 0; delimited = false; _ } ] ->
                  n = name
              | _ ->
                  false ->
