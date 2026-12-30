@@ -1742,6 +1742,8 @@ let rec_ p =
       st.current_depth <- st.current_depth - 1;
       raise exn
 
+let in_order_depth = 256
+
 let repeat_stop st frame =
   restore_rewind_frame st frame;
   State.pop_rewind_frame st frame
@@ -1753,6 +1755,48 @@ let repeat_fail st frame =
   end;
   repeat_stop st frame
 
+let many_loop st frame p start =
+  let[@tail_mod_cons] rec go start =
+    match p () with
+    | v ->
+        let pos = st.pos in
+        if pos <> start then begin
+          State.reset_repeat_frame st frame;
+          v :: go pos
+        end else begin
+          repeat_stop st frame;
+          []
+        end
+    | exception Fail ->
+        repeat_fail st frame;
+        []
+    | exception exn ->
+        State.pop_rewind_frame st frame;
+        raise exn
+  in
+  go start
+
+let rec many_short st frame p start d =
+  match p () with
+  | v ->
+      let pos = st.pos in
+      if pos <> start then begin
+        State.reset_repeat_frame st frame;
+        if d = 0 then
+          v :: many_loop st frame p pos
+        else
+          v :: many_short st frame p pos (d - 1)
+      end else begin
+        repeat_stop st frame;
+        []
+      end
+  | exception Fail ->
+      repeat_fail st frame;
+      []
+  | exception exn ->
+      State.pop_rewind_frame st frame;
+      raise exn
+
 let rec many_required p acc n =
   if n <= 0 then
     acc
@@ -1761,30 +1805,54 @@ let rec many_required p acc n =
 
 let many ?(at_least = 0) (p : unit -> 'a) () : 'a list =
   let st = get_state () in
-  let acc = ref (many_required p [] at_least) in
+  let required = many_required p [] at_least in
   let frame = State.push_rewind_frame st frame_repeat in
+  List.rev_append required (many_short st frame p st.pos in_order_depth)
+
+let sep_by_loop st frame p sep start =
+  let[@tail_mod_cons] rec go start =
+    match
+      let _ = sep () in
+      p ()
+    with
+    | v ->
+        let pos = st.pos in
+        if pos <> start then begin
+          State.reset_repeat_frame st frame;
+          v :: go pos
+        end else begin
+          repeat_stop st frame;
+          []
+        end
+    | exception Fail ->
+        repeat_fail st frame;
+        []
+    | exception exn ->
+        State.pop_rewind_frame st frame;
+        raise exn
+  in
+  go start
+
+let rec sep_by_short st frame p sep start d =
   match
-    let start = ref st.pos in
-    while
-      let v = p () in
-      let pos = st.pos in
-      pos <> !start
-      && begin
-        acc := v :: !acc;
-        State.reset_repeat_frame st frame;
-        start := pos;
-        true
-      end
-    do
-      ()
-    done
+    let _ = sep () in
+    p ()
   with
-  | () ->
-      repeat_stop st frame;
-      List.rev !acc
+  | v ->
+      let pos = st.pos in
+      if pos <> start then begin
+        State.reset_repeat_frame st frame;
+        if d = 0 then
+          v :: sep_by_loop st frame p sep pos
+        else
+          v :: sep_by_short st frame p sep pos (d - 1)
+      end else begin
+        repeat_stop st frame;
+        []
+      end
   | exception Fail ->
       repeat_fail st frame;
-      List.rev !acc
+      []
   | exception exn ->
       State.pop_rewind_frame st frame;
       raise exn
@@ -1792,33 +1860,14 @@ let many ?(at_least = 0) (p : unit -> 'a) () : 'a list =
 let sep_by ?(at_least = 0) (p : unit -> 'a) (sep : unit -> 'b) () : 'a list =
   let st = get_state () in
   if at_least <= 0 then (
-    let acc = ref [] in
     let frame = State.push_rewind_frame st frame_repeat in
-    match
-      acc := [ p () ];
-      State.reset_repeat_frame st frame;
-      let start = ref st.pos in
-      while
-        let _ = sep () in
-        let v = p () in
-        let pos = st.pos in
-        pos <> !start
-        && begin
-          acc := v :: !acc;
-          State.reset_repeat_frame st frame;
-          start := pos;
-          true
-        end
-      do
-        ()
-      done
-    with
-    | () ->
-        repeat_stop st frame;
-        List.rev !acc
+    match p () with
+    | v ->
+        State.reset_repeat_frame st frame;
+        v :: sep_by_short st frame p sep st.pos in_order_depth
     | exception Fail ->
         repeat_fail st frame;
-        List.rev !acc
+        []
     | exception exn ->
         State.pop_rewind_frame st frame;
         raise exn
@@ -1927,14 +1976,14 @@ let optional (p : unit -> 'a) () : 'a option =
       State.pop_rewind_frame st frame;
       raise exn
 
-let count n (p : unit -> 'a) () : 'a list =
-  let rec loop acc i =
-    if i <= 0 then
-      List.rev acc
-    else
-      loop (p () :: acc) (i - 1)
-  in
-  loop [] n
+let[@tail_mod_cons] rec count_loop p i =
+  if i <= 0 then
+    []
+  else
+    let v = p () in
+    v :: count_loop p (i - 1)
+
+let count n (p : unit -> 'a) () : 'a list = count_loop p n
 
 let expect label p =
   let st = get_state () in
