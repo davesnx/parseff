@@ -383,6 +383,71 @@ let test_long_flat () =
   | Error e ->
       Alcotest.fail (Parseff.error_message e)
 
+let test_long_right_chain () =
+  let table = Parseff.[ [ infix_right (int_op '^' ( + )) ] ] in
+  let input = String.concat "^" (List.init 100_000 (fun _ -> "1")) in
+  match
+    Parseff.parse input (Parseff.expression ~operand:Parseff.digit table)
+  with
+  | Ok n ->
+      Alcotest.(check int) "sum" 100_000 n
+  | Error e ->
+      Alcotest.fail (Parseff.error_message e)
+
+let test_shared_prefix_levels () =
+  let c_like =
+    Parseff.
+      [
+        [ infix_left (bin "<") ];
+        [ infix_left (bin "<<") ];
+        [ infix_left (bin "*") ];
+      ]
+  in
+  check c_like "1<2<<3" "Ok (1<(2<<3))";
+  check c_like "1*2<<3" "Ok ((1*2)<<3)";
+  check c_like "1<<2<3" "Ok ((1<<2)<3)";
+  check c_like "1*2<3<<4*5" "Ok ((1*2)<(3<<(4*5)))"
+
+let test_build_effects_on_retry () =
+  let run input =
+    let notes = Parseff.Diagnostics.create () in
+    let calls = ref 0 in
+    let noted s () =
+      tok s ();
+      fun a b ->
+        incr calls;
+        Parseff.warn notes (a ^ s ^ b);
+        "(" ^ a ^ s ^ b ^ ")"
+    in
+    let table =
+      Parseff.
+        [
+          [ infix_left (noted "<") ];
+          [ infix_left (noted "<<") ];
+          [ infix_left (noted "*") ];
+        ]
+    in
+    let r =
+      Parseff.parse ~consume:`Partial ~diagnostics:notes input (fun () ->
+          let e = expr table () in
+          e ^ "@" ^ string_of_int (Parseff.position ())
+      )
+    in
+    Printf.sprintf "%s, notes [%s], %d calls" (show r)
+      (String.concat "; "
+         (List.map
+            (fun (e : string Parseff.Diagnostics.entry) -> e.value)
+            (Parseff.Diagnostics.to_list notes)
+         )
+      )
+      !calls
+  in
+  Alcotest.(check string)
+    "next operator fails" "Ok (1*2)@3, notes [1*2], 1 calls" (run "1*2<)");
+  Alcotest.(check string)
+    "retry binds tighter" "Ok ((1*2)<<3)@6, notes [1*2; (1*2)<<3], 2 calls"
+    (run "1*2<<3")
+
 let test_streaming_window () =
   let b = Buffer.create 10_000 in
   for i = 0 to 4_999 do
@@ -727,30 +792,6 @@ module Precedence = struct
     in
     Alcotest.(check string) "left" "Ok (12)" (run Parseff.infix_left);
     Alcotest.(check string) "right" "Ok (12)" (run Parseff.infix_right)
-
-  let test_prefix_rejected () =
-    let operator () = Some (1, Parseff.prefix (fun () a -> a)) in
-    Alcotest.check_raises "prefix"
-      (Invalid_argument
-         "Parseff.precedence: operator returned a prefix operator"
-      ) (fun () ->
-        ignore
-          (Parseff.parse "1"
-             (Parseff.precedence ~operand:Parseff.digit ~operator)
-          )
-    )
-
-  let test_prefix_below_min () =
-    let operator () = Some (1, Parseff.prefix (fun () a -> a)) in
-    Alcotest.check_raises "prefix below min"
-      (Invalid_argument
-         "Parseff.precedence: operator returned a prefix operator"
-      ) (fun () ->
-        ignore
-          (Parseff.parse ~consume:`Partial "1+"
-             (Parseff.precedence ~min:2 ~operand:Parseff.digit ~operator)
-          )
-    )
 
   let test_precedence_limits () =
     let run left right input =
@@ -1115,18 +1156,85 @@ module Precedence = struct
         )
     in
     let by_table = Parseff.expression ~operand:digit table in
-    let by_lookup = Parseff.precedence ~operand:digit ~operator in
+    let by_lookup () = Parseff.precedence ~operand:digit ~operator () in
+    List.iter
+      (fun (name, p, input, expected) ->
+        Alcotest.(check string) name expected (run p input)
+      )
+      [
+        ( "expression, infix_left",
+          by_table,
+          "1+2",
+          "Error@3 expected '#', \"!\", or \"+\", found end of input"
+        );
+        ( "expression, postfix",
+          by_table,
+          "1!",
+          "Error@2 expected '#', found end of input"
+        );
+        ( "precedence, infix_left",
+          by_lookup,
+          "1+2",
+          "Error@3 expected '#', found end of input"
+        );
+        ( "precedence, postfix",
+          by_lookup,
+          "1!",
+          "Error@2 expected '#', found end of input"
+        );
+        ( "precedence, infix_left at max_int",
+          by_lookup,
+          "1-2",
+          "Error@3 expected '#', found end of input"
+        );
+      ]
+
+  let test_build_fails_prefix () =
+    let failing_pre () =
+      tok "-" ();
+      fun a ->
+        ignore (Parseff.char '#');
+        "(-" ^ a ^ ")"
+    in
+    let failing s () =
+      tok s ();
+      fun a b ->
+        ignore (Parseff.char '#');
+        "(" ^ a ^ s ^ b ^ ")"
+    in
+    let run table input =
+      show
+        (Parseff.parse ~consume:`Partial input (fun () ->
+             let e =
+               Parseff.expression
+                 ~operand:(fun () -> string_of_int (Parseff.digit ()))
+                 table ()
+             in
+             e ^ "@" ^ string_of_int (Parseff.position ())
+         )
+        )
+    in
+    let failing_prefix =
+      Parseff.[ [ infix_left (bin "+") ]; [ prefix failing_pre ] ]
+    in
+    let failing_inside =
+      Parseff.
+        [
+          [ infix_left (bin "+") ];
+          [ prefix (pre "-") ];
+          [ infix_left (failing "*") ];
+        ]
+    in
     Alcotest.(check string)
-      "expression drops the infix operator" "Ok 1@1" (run by_table "1+2");
+      "prefix" "Error@2 expected '#', found end of input"
+      (run failing_prefix "-1");
     Alcotest.(check string)
-      "expression drops the postfix operator" "Ok 1@1" (run by_table "1!");
+      "prefix after an operator" "Error@4 expected '#', found end of input"
+      (run failing_prefix "1+-2");
     Alcotest.(check string)
-      "precedence fails for a deferred build function"
-      "Error@3 expected '#', found end of input" (run by_lookup "1+2");
-    Alcotest.(check string)
-      "precedence drops the postfix operator" "Ok 1@1" (run by_lookup "1!");
-    Alcotest.(check string)
-      "precedence drops infix_left at max_int" "Ok 1@1" (run by_lookup "1-2")
+      "infix inside a prefix operand"
+      "Error@4 expected '#' or \"*\", found end of input"
+      (run failing_inside "-1*2")
 
   let test_build_effects () =
     let run ~noisy input =
@@ -1335,8 +1443,6 @@ module Precedence = struct
       test_case "long chains use no depth" `Quick test_long_chains;
       test_case "commit in operator" `Quick test_commit_in_operator;
       test_case "operator and operand without progress" `Quick test_no_progress;
-      test_case "prefix rejected" `Quick test_prefix_rejected;
-      test_case "prefix rejected below min" `Quick test_prefix_below_min;
       test_case "precedence at max_int and min_int" `Quick
         test_precedence_limits;
       test_case "commit in build function" `Quick test_commit_in_build;
@@ -1344,6 +1450,7 @@ module Precedence = struct
       test_case "commit and cut in the lookup" `Quick test_commit_in_lookup;
       test_case "lookup changes undone" `Quick test_lookup_undone;
       test_case "build function fails" `Quick test_build_fails;
+      test_case "prefix build function fails" `Quick test_build_fails_prefix;
       test_case "build effects" `Quick test_build_effects;
       test_case "same as expression" `Quick test_same_as_expression;
       test_case "doc example" `Quick test_doc_example;
@@ -1396,6 +1503,11 @@ let () =
           test_case "prefix without progress, committed" `Quick
             test_prefix_no_progress_sealed;
           test_case "long flat chain" `Quick test_long_flat;
+          test_case "long infix_right chain" `Quick test_long_right_chain;
+          test_case "build effects when an operator fails" `Quick
+            test_build_effects_on_retry;
+          test_case "shared prefix across levels" `Quick
+            test_shared_prefix_levels;
           test_case "streaming window" `Quick test_streaming_window;
           test_case "doc example" `Quick test_doc_example;
           test_case "guide example" `Quick test_guide_example;

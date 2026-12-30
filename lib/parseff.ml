@@ -2575,7 +2575,7 @@ let fold_right (p : unit -> 'a) (op : unit -> 'a -> 'a -> 'a) ?otherwise () : 'a
   | Some d ->
       or_ (fold_right_one_or_more p op) (fun () -> d) ()
 
-type 'a operator =
+type ('a, 'k) operator =
   | Infix_left of (unit -> 'a -> 'a -> 'a)
   | Infix_right of (unit -> 'a -> 'a -> 'a)
   | Prefix of (unit -> 'a -> 'a)
@@ -2586,173 +2586,7 @@ let infix_right op = Infix_right op
 let prefix op = Prefix op
 let postfix op = Postfix op
 
-let rec has_prefix_op = function
-  | [] ->
-      false
-  | Prefix _ :: _ ->
-      true
-  | _ :: ops ->
-      has_prefix_op ops
-
-let rec has_prefix = function
-  | [] ->
-      false
-  | ops :: rest ->
-      has_prefix_op ops || has_prefix rest
-
-type 'a expression = {
-  st : State.t;
-  operand : unit -> 'a;
-  table : 'a operator list list;
-  prefixed : bool;
-}
-
-exception Expr_stop
-
-let rec expr_level c levels = expr_loop c levels (expr_operand c) (-1)
-
-and expr_level_right c here start =
-  let lhs = expr_operand c in
-  expr_loop c here lhs
-    ( if c.st.pos = start then
-        start
-      else
-        -1
-    )
-
-and expr_operand c =
-  if not c.prefixed then
-    c.operand ()
-  else begin
-    let st = c.st in
-    let frame = State.push_rewind_frame st frame_choice in
-    match expr_prefix_levels c frame st.pos c.table with
-    | v ->
-        State.pop_rewind_frame st frame;
-        v
-    | exception Fail ->
-        State.pop_rewind_frame st frame;
-        if State.frame_committed st frame then raise_notrace Fail;
-        restore_rewind_frame st frame;
-        c.operand ()
-    | exception exn ->
-        State.pop_rewind_frame st frame;
-        raise exn
-  end
-
-and expr_prefix_levels c frame start = function
-  | [] ->
-      raise_notrace Fail
-  | ops :: rest ->
-      expr_prefix_ops c frame start rest ops
-
-and expr_prefix_ops c frame start rest = function
-  | [] ->
-      expr_prefix_levels c frame start rest
-  | Prefix f :: ops -> (
-      match
-        let g = f () in
-        if c.st.pos = start then begin
-          State.set_frame_kind c.st frame frame_choice;
-          raise_notrace Fail
-        end;
-        g (rec_ (fun () -> expr_level c rest))
-      with
-      | v ->
-          v
-      | exception Fail ->
-          if State.frame_committed c.st frame then raise_notrace Fail;
-          restore_rewind_frame c.st frame;
-          expr_prefix_ops c frame start rest ops
-    )
-  | _ :: ops ->
-      expr_prefix_ops c frame start rest ops
-
-(* [stop_at] is the start of the first step of the right operand of an
-   [infix_right] whose operator and operand consumed no input, or [-1]. An
-   [infix_right] operator that consumes no input there would nest the same
-   step again, so the loop stops instead. *)
-and expr_loop c levels lhs stop_at =
-  match levels with
-  | [] ->
-      lhs
-  | _ :: _ -> (
-      let st = c.st in
-      let frame = State.push_rewind_frame st frame_repeat in
-      let start = st.pos in
-      match expr_try_levels c frame start stop_at lhs levels with
-      | v ->
-          State.pop_rewind_frame st frame;
-          if st.pos = start then begin
-            restore_rewind_frame st frame;
-            lhs
-          end else
-            expr_loop c levels v (-1)
-      | exception Fail ->
-          State.pop_rewind_frame st frame;
-          if State.frame_committed st frame then raise_notrace Fail;
-          restore_rewind_frame st frame;
-          lhs
-      | exception Expr_stop ->
-          State.pop_rewind_frame st frame;
-          restore_rewind_frame st frame;
-          lhs
-      | exception exn ->
-          State.pop_rewind_frame st frame;
-          raise exn
-    )
-
-and expr_try_levels c frame start stop_at lhs = function
-  | [] ->
-      raise_notrace Fail
-  | ops :: rest as here ->
-      expr_try_ops c frame start stop_at lhs here rest ops
-
-and expr_try_ops c frame start stop_at lhs here rest = function
-  | [] ->
-      expr_try_levels c frame start stop_at lhs rest
-  | Prefix _ :: ops ->
-      expr_try_ops c frame start stop_at lhs here rest ops
-  | Infix_left f :: ops -> (
-      match
-        let g = f () in
-        g lhs (expr_level c rest)
-      with
-      | v ->
-          v
-      | exception Fail ->
-          expr_next c frame start stop_at lhs here rest ops
-    )
-  | Infix_right f :: ops -> (
-      match
-        let g = f () in
-        if c.st.pos = stop_at then raise_notrace Expr_stop;
-        g lhs (rec_ (fun () -> expr_level_right c here start))
-      with
-      | v ->
-          v
-      | exception Fail ->
-          expr_next c frame start stop_at lhs here rest ops
-    )
-  | Postfix f :: ops -> (
-      match
-        let g = f () in
-        g lhs
-      with
-      | v ->
-          v
-      | exception Fail ->
-          expr_next c frame start stop_at lhs here rest ops
-    )
-
-and expr_next c frame start stop_at lhs here rest ops =
-  if State.frame_committed c.st frame then raise_notrace Fail;
-  restore_rewind_frame c.st frame;
-  expr_try_ops c frame start stop_at lhs here rest ops
-
-let expression ~operand table () =
-  let c = { st = get_state (); operand; table; prefixed = has_prefix table } in
-  expr_level c table
+exception Prec_build
 
 type 'a prec_node =
   | Prec_base of { min : int; value : 'a }
@@ -2774,22 +2608,34 @@ let[@inline] prec_value = function
 let[@inline] prec_with top value =
   match top with
   | Prec_base b ->
-      Prec_base { b with value }
+      Prec_base { min = b.min; value }
   | Prec_node n ->
-      Prec_node { n with value }
+      Prec_node { min = n.min; value; build = n.build; below = n.below }
 
-let rec prec_fold = function
+let rec prec_fold_into node value =
+  match node with
+  | Prec_base _ ->
+      value
+  | Prec_node n ->
+      prec_fold_into n.below (n.build (prec_value n.below) value)
+
+let prec_fold = function
   | Prec_base b ->
       b.value
   | Prec_node n ->
-      prec_fold (prec_with n.below (n.build (prec_value n.below) n.value))
+      prec_fold_into n.below (n.build (prec_value n.below) n.value)
 
-let rec prec_reduce top prec =
+let rec prec_reduce_into node value prec =
+  match node with
+  | Prec_node n when prec < n.min ->
+      prec_reduce_into n.below (n.build (prec_value n.below) value) prec
+  | _ ->
+      prec_with node value
+
+let prec_reduce top prec =
   match top with
   | Prec_node n when prec < n.min ->
-      prec_reduce
-        (prec_with n.below (n.build (prec_value n.below) n.value))
-        prec
+      prec_reduce_into n.below (n.build (prec_value n.below) n.value) prec
   | _ ->
       top
 
@@ -2805,10 +2651,21 @@ let prec_tightest st operand start top build =
   if st.pos = start then
     top
   else
-    prec_with top (build (prec_value top) value)
+    match build (prec_value top) value with
+    | v ->
+        prec_with top v
+    | exception Fail ->
+        raise_notrace Prec_build
 
-let prec_prefix () =
-  invalid_arg "Parseff.precedence: operator returned a prefix operator"
+let prec_postfix st start top build =
+  if st.pos = start then
+    top
+  else
+    match build (prec_value top) with
+    | v ->
+        prec_with top v
+    | exception Fail ->
+        raise_notrace Prec_build
 
 let prec_accept st operand start top prec = function
   | Infix_left f ->
@@ -2819,13 +2676,9 @@ let prec_accept st operand start top prec = function
   | Infix_right f ->
       prec_shift st operand start top prec (f ())
   | Postfix f ->
-      let value = (f ()) (prec_value top) in
-      if st.pos = start then
-        top
-      else
-        prec_with top value
+      prec_postfix st start top (f ())
   | Prefix _ ->
-      prec_prefix ()
+      top
 
 let prec_lower st frame start top prec =
   let base = frame * frame_stride in
@@ -2848,6 +2701,9 @@ let prec_lower st frame start top prec =
         st.pos <- after
       end;
       top
+  | exception Fail ->
+      State.pop_rewind_frame st frame;
+      raise_notrace Prec_build
   | exception exn ->
       State.pop_rewind_frame st frame;
       raise exn
@@ -2873,6 +2729,9 @@ let prec_stop st frame top =
       | value ->
           State.pop_rewind_frame st frame;
           value
+      | exception Fail ->
+          State.pop_rewind_frame st frame;
+          raise_notrace Prec_build
       | exception exn ->
           State.pop_rewind_frame st frame;
           raise exn
@@ -2906,13 +2765,10 @@ and prec_look st operand operator frame top =
       raise exn
 
 and prec_below st operand operator frame start top prec op =
-  match (op, top) with
-  | Prefix _, _ ->
-      State.pop_rewind_frame st frame;
-      prec_prefix ()
-  | _, Prec_base _ ->
+  match top with
+  | Prec_base _ ->
       prec_stop st frame top
-  | _, Prec_node _ ->
+  | Prec_node _ ->
       let top = prec_lower st frame start top prec in
       if st.frames_top = frame then
         prec_loop st operand operator top
@@ -2936,8 +2792,7 @@ and prec_try st operand operator frame start top prec op =
       State.pop_rewind_frame st frame;
       raise exn
 
-let precedence ?(min = min_int) ~operand ~operator () =
-  let st = get_state () in
+let prec_run st min operand operator =
   let value = operand () in
   let frame = State.push_rewind_frame st frame_barrier in
   let start = st.pos in
@@ -2956,6 +2811,336 @@ let precedence ?(min = min_int) ~operand ~operator () =
   | exception exn ->
       State.pop_rewind_frame st frame;
       raise exn
+
+let precedence ?(min = min_int) ~operand ~operator () =
+  match prec_run (get_state ()) min operand operator with
+  | v ->
+      v
+  | exception Prec_build ->
+      raise_notrace Fail
+
+let expr_no_build _ = raise_notrace Fail
+let expr_none = Prefix (fun () -> expr_no_build)
+
+type ('a, 'k) expr_table = {
+  levels : ('a, 'k) operator list list;
+  mutable found : int;
+  mutable binary : 'a -> 'a -> 'a;
+  mutable unary : 'a -> 'a;
+}
+
+let[@inline] expr_clean st frame =
+  st.diag_len = State.frame_diag_len st frame
+  && State.trail_depth st = State.frame_trail_depth st frame
+  && not (State.frame_committed st frame)
+
+let expr_rerun st t frame level op =
+  restore_rewind_frame st frame;
+  t.found <- level lsl 1;
+  op
+
+let rec expr_band st t frame start level stop = function
+  | ops :: rest when level < stop ->
+      expr_ops st t frame start level stop rest ops
+  | _ ->
+      expr_none
+
+and expr_ops st t frame start level stop rest = function
+  | [] ->
+      expr_band st t frame start (level + 1) stop rest
+  | op :: ops -> (
+      match op with
+      | Infix_left f | Infix_right f -> (
+          match f () with
+          | build ->
+              if expr_clean st frame then begin
+                t.found <- (level lsl 1) lor 1;
+                if t.binary != build then t.binary <- build;
+                op
+              end else
+                expr_rerun st t frame level op
+          | exception Fail ->
+              expr_missed st t frame start level stop rest op ops
+        )
+      | Postfix f -> (
+          match f () with
+          | build ->
+              if expr_clean st frame then begin
+                t.found <- (level lsl 1) lor 1;
+                if t.unary != build then t.unary <- build;
+                op
+              end else
+                expr_rerun st t frame level op
+          | exception Fail ->
+              expr_missed st t frame start level stop rest op ops
+        )
+      | Prefix _ ->
+          expr_ops st t frame start level stop rest ops
+    )
+
+and expr_missed st t frame start level stop rest op ops =
+  if State.frame_committed st frame then
+    expr_rerun st t frame level op
+  else begin
+    if
+      st.diag_len = State.frame_diag_len st frame
+      && State.trail_depth st = State.frame_trail_depth st frame
+    then
+      st.pos <- start
+    else
+      restore_rewind_frame st frame;
+    expr_ops st t frame start level stop rest ops
+  end
+
+let rec expr_drop n levels =
+  if n <= 0 then
+    levels
+  else
+    match levels with [] -> [] | _ :: rest -> expr_drop (n - 1) rest
+
+let rec expr_bands st t frame start node stop =
+  let low = imax 0 (prec_min node) in
+  let op =
+    if low < stop then
+      expr_band st t frame start low stop (expr_drop low t.levels)
+    else
+      expr_none
+  in
+  if op != expr_none then
+    op
+  else
+    match node with
+    | Prec_node n ->
+        expr_bands st t frame start n.below low
+    | Prec_base _ ->
+        expr_none
+
+let expr_find st t frame top =
+  State.set_frame_kind st frame frame_choice;
+  let op = expr_bands st t frame st.pos top max_int in
+  State.set_frame_kind st frame frame_barrier;
+  op
+
+let expr_find_from st t frame min =
+  State.set_frame_kind st frame frame_choice;
+  let low = imax 0 min in
+  let op = expr_band st t frame st.pos low max_int (expr_drop low t.levels) in
+  State.set_frame_kind st frame frame_barrier;
+  op
+
+let rec expr_after op = function
+  | [] ->
+      []
+  | o :: ops ->
+      if o == op then
+        ops
+      else
+        expr_after op ops
+
+let expr_resume_in st t frame start top level op =
+  let found =
+    match expr_drop level t.levels with
+    | ops :: rest ->
+        expr_ops st t frame start level max_int rest (expr_after op ops)
+    | [] ->
+        expr_none
+  in
+  if found != expr_none then
+    found
+  else
+    match top with
+    | Prec_node n ->
+        expr_bands st t frame start n.below (imax 0 n.min)
+    | Prec_base _ ->
+        expr_none
+
+let expr_resume st t frame top level op =
+  State.set_frame_kind st frame frame_choice;
+  let found = expr_resume_in st t frame st.pos top level op in
+  State.set_frame_kind st frame frame_barrier;
+  found
+
+let expr_accept st operand t start top prec = function
+  | Infix_left f ->
+      prec_shift st operand start top (prec + 1)
+        ( if t.found land 1 = 1 then
+            t.binary
+          else
+            f ()
+        )
+  | Infix_right f ->
+      prec_shift st operand start top prec
+        ( if t.found land 1 = 1 then
+            t.binary
+          else
+            f ()
+        )
+  | Postfix f ->
+      prec_postfix st start top
+        ( if t.found land 1 = 1 then
+            t.unary
+          else
+            f ()
+        )
+  | Prefix _ ->
+      top
+
+let rec expr_loop st operand t top =
+  expr_look st operand t (State.push_rewind_frame st frame_barrier) top
+
+and expr_look st operand t frame top =
+  let start = st.pos in
+  match expr_find st t frame top with
+  | op ->
+      if op == expr_none then
+        prec_stop st frame top
+      else
+        expr_found st operand t frame start top (t.found lsr 1) op
+  | exception exn ->
+      State.pop_rewind_frame st frame;
+      raise exn
+
+and expr_found st operand t frame start top prec op =
+  if prec >= prec_min top then begin
+    State.set_frame_kind st frame frame_repeat;
+    expr_step st operand t frame start top prec op
+  end else
+    let top = prec_lower st frame start top prec in
+    if st.frames_top = frame then
+      expr_loop st operand t top
+    else begin
+      State.set_frame_kind st frame frame_repeat;
+      expr_step st operand t frame start top prec op
+    end
+
+and expr_step st operand t frame start top prec op =
+  match expr_accept st operand t start top prec op with
+  | next ->
+      if next == top then
+        prec_stop st frame top
+      else begin
+        State.reset_frame st frame frame_barrier;
+        expr_look st operand t frame next
+      end
+  | exception Fail ->
+      if State.frame_committed st frame then begin
+        State.pop_rewind_frame st frame;
+        raise_notrace Fail
+      end;
+      restore_rewind_frame st frame;
+      State.set_frame_kind st frame frame_barrier;
+      expr_retry st operand t frame start top prec op
+  | exception exn ->
+      State.pop_rewind_frame st frame;
+      raise exn
+
+and expr_retry st operand t frame start top prec op =
+  match expr_resume st t frame top prec op with
+  | next ->
+      if next == expr_none then
+        prec_stop st frame top
+      else
+        expr_found st operand t frame start top (t.found lsr 1) next
+  | exception exn ->
+      State.pop_rewind_frame st frame;
+      raise exn
+
+let expr_run st min operand t =
+  let value = operand () in
+  let frame = State.push_rewind_frame st frame_barrier in
+  let start = st.pos in
+  match expr_find_from st t frame min with
+  | op ->
+      if op == expr_none then
+        prec_base_stop st frame start value
+      else
+        expr_found st operand t frame start
+          (Prec_base { min; value })
+          (t.found lsr 1) op
+  | exception exn ->
+      State.pop_rewind_frame st frame;
+      raise exn
+
+let rec expr_has_prefix_op = function
+  | [] ->
+      false
+  | Prefix _ :: _ ->
+      true
+  | _ :: ops ->
+      expr_has_prefix_op ops
+
+let rec expr_has_prefix = function
+  | [] ->
+      false
+  | ops :: rest ->
+      expr_has_prefix_op ops || expr_has_prefix rest
+
+let rec expr_operand st t operand () =
+  let frame = State.push_rewind_frame st frame_choice in
+  match expr_prefix st t operand frame st.pos 0 t.levels with
+  | build, value -> (
+      State.pop_rewind_frame st frame;
+      match build value with
+      | v ->
+          v
+      | exception Fail ->
+          raise_notrace Prec_build
+    )
+  | exception Fail ->
+      State.pop_rewind_frame st frame;
+      if State.frame_committed st frame then raise_notrace Fail;
+      restore_rewind_frame st frame;
+      operand ()
+  | exception exn ->
+      State.pop_rewind_frame st frame;
+      raise exn
+
+and expr_prefix st t operand frame start level = function
+  | [] ->
+      raise_notrace Fail
+  | ops :: rest ->
+      expr_prefix_ops st t operand frame start level rest ops
+
+and expr_prefix_ops st t operand frame start level rest = function
+  | [] ->
+      expr_prefix st t operand frame start (level + 1) rest
+  | Prefix f :: ops -> (
+      match
+        let build = f () in
+        if st.pos = start then begin
+          State.set_frame_kind st frame frame_choice;
+          raise_notrace Fail
+        end;
+        ( build,
+          rec_ (fun () -> expr_run st (level + 1) (expr_operand st t operand) t)
+        )
+      with
+      | r ->
+          r
+      | exception Fail ->
+          if State.frame_committed st frame then raise_notrace Fail;
+          restore_rewind_frame st frame;
+          expr_prefix_ops st t operand frame start level rest ops
+    )
+  | _ :: ops ->
+      expr_prefix_ops st t operand frame start level rest ops
+
+let expression ~operand table () =
+  let st = get_state () in
+  let t =
+    { levels = table; found = 0; binary = expr_no_build; unary = expr_no_build }
+  in
+  let operand =
+    if expr_has_prefix table then
+      expr_operand st t operand
+    else
+      operand
+  in
+  match expr_run st min_int operand t with
+  | v ->
+      v
+  | exception Prec_build ->
+      raise_notrace Fail
 
 let optional (p : unit -> 'a) () : 'a option =
   let st = get_state () in

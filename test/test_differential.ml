@@ -458,11 +458,6 @@ exception M_boom of mst
 exception M_hard of int * mst
 exception M_depth of int * mst
 
-(* The first step of the right operand of an [infix_right] whose operator and
-   operand consumed nothing stops at an [infix_right] operator that consumes
-   nothing, so that the pair does not nest until the depth limit. *)
-exception Expression_stop
-
 type frame =
   | Flag of {
       committed : bool ref;
@@ -798,104 +793,147 @@ and expression m env atom table st =
   let prefixed =
     List.exists (List.exists (function Prefix _ -> true | _ -> false)) table
   in
-  let rec parse_levels env levels st =
+  let size = List.length table in
+  let try_token env st t =
+    let f, envf = flag env st in
+    match ev m envf t st with _ -> true | exception M_fail _ -> !f
+  in
+  let rec scan env st level stop after =
+    if level >= stop then
+      None
+    else
+      ops_of env st level stop after 0 (List.nth table level)
+  and ops_of env st level stop after index = function
+    | [] ->
+        scan env st (level + 1) stop None
+    | op :: ops -> (
+        let next () = ops_of env st level stop after (index + 1) ops in
+        match (op, after) with
+        | _, Some i when index <= i ->
+            next ()
+        | Prefix _, _ ->
+            next ()
+        | (Infix_l t | Infix_r t | Postfix t), _ ->
+            if try_token env st t then
+              Some (level, index, op)
+            else
+              next ()
+      )
+  in
+  let rec bands env st stop = function
+    | [] ->
+        None
+    | (nmin, _, _) :: below -> (
+        let low = max 0 nmin in
+        match scan env st low stop None with
+        | Some found ->
+            Some found
+        | None ->
+            bands env st low below
+      )
+  in
+  let lookup env st stack = bands (push (Barrier st.pos) env) st size stack in
+  let resume env st stack (level, index) =
+    let envl = push (Barrier st.pos) env in
+    match ops_of envl st level size (Some index) 0 (List.nth table level) with
+    | Some found ->
+        Some found
+    | None -> (
+        match stack with
+        | (nmin, _, _) :: below ->
+            bands envl st (max 0 nmin) below
+        | [] ->
+            None
+      )
+  in
+  let rec fold = function
+    | [ (_, _, v) ] ->
+        v
+    | (_, ov, v) :: (bmin, bov, bv) :: rest ->
+        fold ((bmin, bov, Bin (ov, bv, v)) :: rest)
+    | [] ->
+        assert false
+  in
+  let rec reduce level = function
+    | (tmin, ov, v) :: (bmin, bov, bv) :: rest when level < tmin ->
+        reduce level ((bmin, bov, Bin (ov, bv, v)) :: rest)
+    | stack ->
+        stack
+  in
+  let rec run env min st =
     let lhs, st = operand env st in
-    loop env levels lhs st (-1)
+    climb env [ (min, Unit, lhs) ] st
   and operand env st =
     if not prefixed then
       ev m env atom st
     else
       let f, envf = flag env st in
-      let rec try_levels = function
+      let rec try_levels level = function
         | [] ->
             None
         | ops :: rest ->
-            try_ops rest ops
-      and try_ops rest = function
+            try_ops level rest ops
+      and try_ops level rest = function
         | [] ->
-            try_levels rest
+            try_levels (level + 1) rest
         | Prefix t :: ops -> (
             match
               let ov, s1 = ev m envf t st in
               if s1.pos = st.pos then raise (M_fail s1);
-              let v, s2 = rec_ envf s1 (fun env -> parse_levels env rest) in
+              let v, s2 = rec_ envf s1 (fun env -> run env (level + 1)) in
               (Pre (ov, v), s2)
             with
             | r ->
                 Some r
             | exception M_fail s ->
                 if !f then raise (M_fail s);
-                try_ops rest ops
+                try_ops level rest ops
           )
         | _ :: ops ->
-            try_ops rest ops
+            try_ops level rest ops
       in
-      match try_levels table with Some r -> r | None -> ev m env atom st
-  and loop env levels lhs st stop_at =
-    match levels with
-    | [] ->
-        (lhs, st)
-    | _ :: _ -> (
+      match try_levels 0 table with Some r -> r | None -> ev m env atom st
+  and climb env stack st =
+    match lookup env st stack with
+    | None ->
+        (fold stack, st)
+    | Some found ->
+        attempt env stack st found
+  and attempt env stack st (level, index, op) =
+    match reduce level stack with
+    | (tmin, tov, tv) :: below as stack -> (
         let f, envr = flag env st in
-        let rec try_levels = function
-          | [] ->
-              raise (M_fail st)
-          | ops :: rest as here ->
-              try_ops here rest ops
-        and try_ops here rest = function
-          | [] ->
-              try_levels rest
-          | Prefix _ :: ops ->
-              try_ops here rest ops
-          | op :: ops -> (
-              match
-                match op with
-                | Infix_l t ->
-                    let ov, s1 = ev m envr t st in
-                    let rhs, s2 = parse_levels envr rest s1 in
-                    (Bin (ov, lhs, rhs), s2)
-                | Infix_r t ->
-                    let ov, s1 = ev m envr t st in
-                    if s1.pos = stop_at then raise Expression_stop;
-                    let rhs, s2 =
-                      rec_ envr s1 (fun env s1 ->
-                          let o, s2 = operand env s1 in
-                          loop env here o s2
-                            ( if s2.pos = st.pos then
-                                st.pos
-                              else
-                                -1
-                            )
-                      )
-                    in
-                    (Bin (ov, lhs, rhs), s2)
-                | Postfix t ->
-                    let ov, s1 = ev m envr t st in
-                    (Post (ov, lhs), s1)
-                | Prefix _ ->
-                    assert false
-              with
-              | r ->
-                  r
-              | exception M_fail s ->
-                  if !f then raise (M_fail s);
-                  try_ops here rest ops
-            )
-        in
-        match try_levels levels with
-        | v, st' ->
+        match
+          match op with
+          | Infix_l t | Infix_r t ->
+              let ov, s1 = ev m envr t st in
+              let rhs, s2 = operand envr s1 in
+              let nmin = match op with Infix_l _ -> level + 1 | _ -> level in
+              ((nmin, ov, rhs) :: stack, s2)
+          | Postfix t ->
+              let ov, s1 = ev m envr t st in
+              ((tmin, tov, Post (ov, tv)) :: below, s1)
+          | Prefix _ ->
+              assert false
+        with
+        | next, st' ->
             if st'.pos = st.pos then
-              (lhs, back envr st)
+              (fold stack, back envr st)
             else
-              loop env levels v st' (-1)
-        | exception M_fail s ->
+              climb env next st'
+        | exception M_fail s -> (
             if !f then raise (M_fail s);
-            (lhs, st)
-        | exception Expression_stop ->
-            (lhs, back envr st)
+            match resume env st stack (level, index) with
+            | None ->
+                (fold stack, st)
+            | Some found ->
+                attempt env stack st found
+          )
       )
+    | [] ->
+        assert false
   in
-  parse_levels env table st
+  run env min_int st
 
 type model_outcome =
   | M_success of value * mst
