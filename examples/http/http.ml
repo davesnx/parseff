@@ -90,7 +90,7 @@ let version () =
   let major = Parseff.digit () in
   let _ = Parseff.char '.' in
   let minor = Parseff.digit () in
-  (Char.code major - 48, Char.code minor - 48)
+  (major, minor)
 
 let field () =
   let name =
@@ -134,9 +134,7 @@ let response_head () =
   let version = version () in
   let _ = Parseff.char ' ' in
   let status = Parseff.count 3 Parseff.digit () in
-  let status =
-    List.fold_left (fun n d -> (n * 10) + Char.code d - 48) 0 status
-  in
+  let status = List.fold_left (fun n d -> (n * 10) + d) 0 status in
   let _ = Parseff.char ' ' in
   let reason = Parseff.take_while ~at_most:max_value is_field_char in
   crlf ();

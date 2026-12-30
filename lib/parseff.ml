@@ -3977,7 +3977,7 @@ let[@inline] digit () =
     else
       satisfy_slow st is_digit_char label_digit
   in
-  c
+  Char.code c - Char.code '0'
 
 let[@inline always] byte_at st ~keep_from p =
   if p < st.input_len || fill st ~keep_from (p + 1) then

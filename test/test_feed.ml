@@ -1,10 +1,6 @@
 let number () =
   let digits = Parseff.many ~at_least:1 Parseff.digit () in
-  let n =
-    List.fold_left
-      (fun acc d -> (acc * 10) + Char.code d - Char.code '0')
-      0 digits
-  in
+  let n = List.fold_left (fun acc d -> (acc * 10) + d) 0 digits in
   if n <= 255 then
     n
   else

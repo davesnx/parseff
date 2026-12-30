@@ -1,5 +1,3 @@
-let digit_value () = Char.code (Parseff.digit ()) - Char.code '0'
-
 let parse_with_pos input parser =
   Parseff.parse ~consume:`Partial input (fun () ->
       let value = parser () in
@@ -47,8 +45,8 @@ let test_satisfy () =
 
 let test_digit () =
   match Parseff.parse "9" Parseff.digit with
-  | Ok c ->
-      Alcotest.(check char) "parsed digit" '9' c
+  | Ok n ->
+      Alcotest.(check int) "parsed digit" 9 n
   | Error _ ->
       Alcotest.fail "Expected success"
 
@@ -144,7 +142,7 @@ let test_many_empty () =
 let test_many_several () =
   match parse_with_pos "123" (Parseff.many Parseff.digit) with
   | Ok (lst, pos) ->
-      Alcotest.(check (list char)) "digits" [ '1'; '2'; '3' ] lst;
+      Alcotest.(check (list int)) "digits" [ 1; 2; 3 ] lst;
       Alcotest.(check int) "final position" 3 pos
   | Error _ ->
       Alcotest.fail "Expected success"
@@ -152,7 +150,7 @@ let test_many_several () =
 let test_many1_success () =
   match Parseff.parse "456" (Parseff.many ~at_least:1 Parseff.digit) with
   | Ok lst ->
-      Alcotest.(check (list char)) "digits" [ '4'; '5'; '6' ] lst
+      Alcotest.(check (list int)) "digits" [ 4; 5; 6 ] lst
   | Error _ ->
       Alcotest.fail "Expected success"
 
@@ -214,8 +212,8 @@ let test_look_ahead_success () =
     d
   in
   match Parseff.parse "5" parser with
-  | Ok c ->
-      Alcotest.(check char) "digit" '5' c
+  | Ok n ->
+      Alcotest.(check int) "digit" 5 n
   | Error _ ->
       Alcotest.fail "Expected success"
 
@@ -311,7 +309,7 @@ let test_sep_by_empty () =
     Parseff.parse "" (Parseff.sep_by Parseff.digit (fun () -> Parseff.char ','))
   with
   | Ok lst ->
-      Alcotest.(check (list char)) "empty" [] lst
+      Alcotest.(check (list int)) "empty" [] lst
   | Error _ ->
       Alcotest.fail "Expected success"
 
@@ -320,7 +318,7 @@ let test_sep_by_one () =
     Parseff.parse "5" (Parseff.sep_by Parseff.digit (fun () -> Parseff.char ','))
   with
   | Ok lst ->
-      Alcotest.(check (list char)) "one element" [ '5' ] lst
+      Alcotest.(check (list int)) "one element" [ 5 ] lst
   | Error _ ->
       Alcotest.fail "Expected success"
 
@@ -330,7 +328,7 @@ let test_sep_by_several () =
       (Parseff.sep_by Parseff.digit (fun () -> Parseff.char ','))
   with
   | Ok lst ->
-      Alcotest.(check (list char)) "three elements" [ '1'; '2'; '3' ] lst
+      Alcotest.(check (list int)) "three elements" [ 1; 2; 3 ] lst
   | Error _ ->
       Alcotest.fail "Expected success"
 
@@ -342,8 +340,8 @@ let test_between () =
       Parseff.digit
   in
   match parse_with_pos "(7)" parser with
-  | Ok (c, pos) ->
-      Alcotest.(check char) "parsed value" '7' c;
+  | Ok (n, pos) ->
+      Alcotest.(check int) "parsed value" 7 n;
       Alcotest.(check int) "final position" 3 pos
   | Error _ ->
       Alcotest.fail "Expected success"
@@ -371,7 +369,7 @@ let test_end_by () =
   let parser = Parseff.end_by Parseff.digit (fun () -> Parseff.char ',') in
   match parse_with_pos "1,2,3," parser with
   | Ok (lst, pos) ->
-      Alcotest.(check (list char)) "parsed list" [ '1'; '2'; '3' ] lst;
+      Alcotest.(check (list int)) "parsed list" [ 1; 2; 3 ] lst;
       Alcotest.(check int) "final position" 6 pos
   | Error _ ->
       Alcotest.fail "Expected success"
@@ -380,7 +378,7 @@ let test_end_by_empty () =
   let parser = Parseff.end_by Parseff.digit (fun () -> Parseff.char ',') in
   match parse_with_pos "" parser with
   | Ok (lst, pos) ->
-      Alcotest.(check (list char)) "empty" [] lst;
+      Alcotest.(check (list int)) "empty" [] lst;
       Alcotest.(check int) "final position" 0 pos
   | Error _ ->
       Alcotest.fail "Expected success"
@@ -407,13 +405,13 @@ let test_end_by1_success () =
   in
   match parse_with_pos "1,2,3," parser with
   | Ok (lst, pos) ->
-      Alcotest.(check (list char)) "parsed list" [ '1'; '2'; '3' ] lst;
+      Alcotest.(check (list int)) "parsed list" [ 1; 2; 3 ] lst;
       Alcotest.(check int) "final position" 6 pos
   | Error _ ->
       Alcotest.fail "Expected success"
 
 let test_fold_left_left_assoc () =
-  let num = Parseff.integer in
+  let num = Parseff.digit in
   let sub_op () =
     let _ = Parseff.char '-' in
     ( - )
@@ -426,7 +424,7 @@ let test_fold_left_left_assoc () =
       Alcotest.fail "Expected success"
 
 let test_fold_right_right_assoc () =
-  let num = Parseff.integer in
+  let num = Parseff.digit in
   let sub_op () =
     let _ = Parseff.char '-' in
     ( - )
@@ -440,7 +438,7 @@ let test_fold_right_right_assoc () =
 
 let test_fold_left_otherwise () =
   let parser =
-    Parseff.fold_left Parseff.integer
+    Parseff.fold_left Parseff.digit
       (fun () ->
         let _ = Parseff.char '+' in
         ( + )
@@ -456,7 +454,7 @@ let test_fold_left_otherwise () =
 
 let test_fold_left_non_otherwise () =
   let parser =
-    Parseff.fold_left Parseff.integer
+    Parseff.fold_left Parseff.digit
       (fun () ->
         let _ = Parseff.char '+' in
         ( + )
@@ -472,7 +470,7 @@ let test_fold_left_non_otherwise () =
 
 let test_fold_right_otherwise () =
   let parser =
-    Parseff.fold_right Parseff.integer
+    Parseff.fold_right Parseff.digit
       (fun () ->
         let _ = Parseff.char '+' in
         ( + )
@@ -488,7 +486,7 @@ let test_fold_right_otherwise () =
 
 let test_fold_right_non_otherwise () =
   let parser =
-    Parseff.fold_right Parseff.integer
+    Parseff.fold_right Parseff.digit
       (fun () ->
         let _ = Parseff.char '^' in
         fun l r -> int_of_float (float_of_int l ** float_of_int r)
@@ -504,7 +502,7 @@ let test_fold_right_non_otherwise () =
 
 let test_fold_right_failing_build () =
   let parser =
-    Parseff.fold_right digit_value (fun () ->
+    Parseff.fold_right Parseff.digit (fun () ->
         let _ = Parseff.char '^' in
         fun l r ->
           if l = 0 then
@@ -524,7 +522,7 @@ let test_fold_right_long_chain () =
   let n = 10_000 in
   let input = String.concat "^" (List.init n (fun _ -> "1")) in
   let parser =
-    Parseff.fold_right digit_value (fun () ->
+    Parseff.fold_right Parseff.digit (fun () ->
         let _ = Parseff.char '^' in
         ( + )
     )
@@ -537,7 +535,7 @@ let test_fold_right_long_chain () =
 
 let test_fold_left_requires_one () =
   let parser =
-    Parseff.fold_left digit_value (fun () ->
+    Parseff.fold_left Parseff.digit (fun () ->
         let _ = Parseff.char '+' in
         ( + )
     )
@@ -556,7 +554,7 @@ let test_fold_left_requires_one () =
 
 let test_fold_right_requires_one () =
   let parser =
-    Parseff.fold_right digit_value (fun () ->
+    Parseff.fold_right Parseff.digit (fun () ->
         let _ = Parseff.char '+' in
         ( + )
     )
@@ -708,7 +706,7 @@ let test_diagnostics_rollback_on_many_stop () =
   let outcome = Parseff.parse ~diagnostics "12a" parser in
   match outcome with
   | Ok ds ->
-      Alcotest.(check (list char)) "digits" [ '1'; '2' ] ds;
+      Alcotest.(check (list int)) "digits" [ 1; 2 ] ds;
       Alcotest.(check int)
         "only successful iterations" 2
         (Parseff.Diagnostics.length diagnostics)
@@ -1132,8 +1130,8 @@ let test_expect_success () =
   match
     Parseff.parse "5" (fun () -> Parseff.expect "a digit (0-9)" Parseff.digit)
   with
-  | Ok c ->
-      Alcotest.(check char) "digit" '5' c
+  | Ok n ->
+      Alcotest.(check int) "digit value" 5 n
   | Error _ ->
       Alcotest.fail "Expected success"
 
@@ -1146,7 +1144,7 @@ let test_expect_custom_error_passthrough () =
   match
     Parseff.parse "5" (fun () ->
         Parseff.expect "a small number" (fun () ->
-            let n = Parseff.integer () in
+            let n = Parseff.digit () in
             if n > 3 then
               Parseff.error (Too_big n)
             else
@@ -1233,7 +1231,7 @@ let test_one_of_labeled_custom_error_passthrough () =
          [
            ( "validated",
              fun () ->
-               let n = Parseff.integer () in
+               let n = Parseff.digit () in
                if n > 3 then
                  Parseff.error (Too_big n)
                else

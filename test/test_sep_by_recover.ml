@@ -537,7 +537,7 @@ let test_failing_hole () =
            let xs =
              sep_by_recover ?record d
                ~sync:(fun () -> skip_while (fun c -> c <> ',' && c <> ']'))
-               (fun () -> Int (Char.code (digit ()) - 48))
+               (fun () -> Int (digit ()))
                (fun () -> char ',')
                hole ()
            in

@@ -269,7 +269,7 @@ let test_captured () =
            ~sync:(fun () -> Parseff.skip_while (fun c -> c <> ','))
            Parseff.digit
            (fun () -> Parseff.char ',')
-           (fun _ -> '?')
+           (fun _ -> 0)
            ()
         )
     )
@@ -335,7 +335,7 @@ let test_captured_only_when_continued () =
                   ~sync:(fun () -> Parseff.skip_while (fun c -> c <> ','))
                   Parseff.digit
                   (fun () -> Parseff.char ',')
-                  (fun _ -> '?')
+                  (fun _ -> 0)
                   ()
                );
              Parseff.end_of_input ()

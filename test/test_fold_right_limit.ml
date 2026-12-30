@@ -1,9 +1,7 @@
-let digit_value () = Char.code (Parseff.digit ()) - Char.code '0'
-
 let chain n = String.concat "^" (List.init n (fun _ -> "1"))
 
 let parser () =
-  Parseff.fold_right digit_value
+  Parseff.fold_right Parseff.digit
     (fun () ->
       let _ = Parseff.char '^' in
       ( + )

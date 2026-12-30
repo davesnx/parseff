@@ -27,7 +27,7 @@ A parse fails with one of two sorts of error.
 type Parseff.custom_error += Out_of_range of int
 
 let rating () =
-  let n = Char.code (Parseff.digit ()) - Char.code '0' in
+  let n = Parseff.digit () in
   if n < 1 || n > 5 then Parseff.error (Out_of_range n) else n
 
 let () =

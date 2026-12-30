@@ -16,7 +16,7 @@ let test_fold_left_user_exception () =
       else
         a + b
   in
-  ( match Parseff.parse "1+1+1" (Parseff.fold_left Parseff.integer op) with
+  ( match Parseff.parse "1+1+1" (Parseff.fold_left Parseff.digit op) with
   | _ ->
       Alcotest.fail "expected Exit"
   | exception Exit ->
@@ -1997,7 +1997,7 @@ let test_exhaustive_kind_match () =
            (Parseff.or_ Parseff.digit
               (fun () ->
                 ignore (Parseff.char '1');
-                '0'
+                0
               )
               ()
            )

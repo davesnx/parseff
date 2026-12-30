@@ -14,9 +14,9 @@ results. Always succeeds (returns [[]] if the parser fails immediately).
 
 {@ocaml[
 let digits () = Parseff.many Parseff.digit ()
-(* "123"  -> ['1'; '2'; '3'] *)
-(* ""     -> []              *)
-(* "abc"  -> []              *)
+(* "123"  -> [1; 2; 3]  *)
+(* ""     -> []         *)
+(* "abc"  -> []         *)
 ]}
 
 {2 [many ~at_least:1]}
@@ -28,7 +28,7 @@ match. Fails if the parser doesn't succeed at least once.
 
 {@ocaml[
 let digits1 () = Parseff.many ~at_least:1 Parseff.digit ()
-(* "123" -> ['1'; '2'; '3'] *)
+(* "123" -> [1; 2; 3]  *)
 (* ""    -> Error      *)
 (* "abc" -> Error      *)
 ]}
@@ -42,8 +42,8 @@ doesn't match [n] times.
 
 {@ocaml[
 let three_digits () = Parseff.count 3 Parseff.digit ()
-(* "123"  -> ['1'; '2'; '3'] *)
-(* "12"   -> Error           *)
+(* "123"  -> [1; 2; 3]  *)
+(* "12"   -> Error      *)
 ]}
 
 Useful for fixed-width formats:
@@ -136,7 +136,7 @@ let parenthesized_digit () =
   parens
     (fun () ->
       Parseff.skip_whitespace ();
-      let n = Char.code (Parseff.digit ()) - Char.code '0' in
+      let n = Parseff.digit () in
       Parseff.skip_whitespace ();
       n)
     ()
@@ -209,7 +209,7 @@ fallback value.
 (* Parse "1-2-3" as ((1-2)-3) = -4 *)
 let subtraction () =
   Parseff.fold_left
-    (fun () -> Char.code (Parseff.digit ()) - Char.code '0')
+    (fun () -> Parseff.digit ())
     (fun () ->
       let _ = Parseff.char '-' in
       fun a b -> a - b)
@@ -224,7 +224,7 @@ failure of the first element gives the fallback: a later failure after a
 {@ocaml[
 let maybe_subtract () =
   Parseff.fold_left
-    (fun () -> Char.code (Parseff.digit ()) - Char.code '0')
+    (fun () -> Parseff.digit ())
     (fun () ->
       let _ = Parseff.char '-' in
       fun a b -> a - b)
@@ -248,7 +248,7 @@ consume no input, and that pair is not applied.
 (* Parse "2^3^2" as 2^(3^2) = 512 *)
 let power () =
   Parseff.fold_right
-    (fun () -> Char.code (Parseff.digit ()) - Char.code '0')
+    (fun () -> Parseff.digit ())
     (fun () ->
       let _ = Parseff.char '^' in
       fun a b -> int_of_float (float_of_int a ** float_of_int b))

@@ -526,7 +526,7 @@ let test_failing_hole () =
                d
                ~close:(fun () -> peek_char () = Some ']')
                ~sync:(fun () -> skip_while (fun c -> c <> ',' && c <> ']'))
-               (fun () -> Int (Char.code (digit ()) - 48))
+               (fun () -> Int (digit ()))
                hole ()
            in
            ignore (char ']');

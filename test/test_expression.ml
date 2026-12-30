@@ -1,4 +1,3 @@
-let digit_value () = Char.code (Parseff.digit ()) - Char.code '0'
 let ws = Parseff.skip_whitespace
 
 let tok s () =
@@ -28,7 +27,7 @@ and operand table () =
       tok ")" ();
       e
     )
-    (fun () -> String.make 1 (Parseff.digit ()))
+    (fun () -> string_of_int (Parseff.digit ()))
     ()
 
 let chunked_source input =
@@ -136,7 +135,7 @@ and hand_atom () =
       tok ")" ();
       e
     )
-    (fun () -> String.make 1 (Parseff.digit ()))
+    (fun () -> string_of_int (Parseff.digit ()))
     ()
 
 let mul_add = Parseff.[ [ infix_left (bin "+") ]; [ infix_left (bin "*") ] ]
@@ -255,7 +254,7 @@ let test_commit_in_operand () =
   let operand () =
     let d = Parseff.digit () in
     Parseff.commit ();
-    String.make 1 d
+    string_of_int d
   in
   let run first input =
     show
@@ -300,7 +299,7 @@ let test_prefix_no_progress () =
 let maybe_digit () =
   match Parseff.optional Parseff.digit () with
   | Some d ->
-      String.make 1 d
+      string_of_int d
   | None ->
       "_"
 
@@ -368,11 +367,11 @@ let int_table =
       [ infix_left (int_op '*' ( * )) ];
     ]
 
-let int_expr () = Parseff.expression ~operand:digit_value int_table ()
+let int_expr () = Parseff.expression ~operand:Parseff.digit int_table ()
 
 let int_hand () =
   Parseff.fold_left
-    (Parseff.fold_left digit_value (int_op '*' ( * )))
+    (Parseff.fold_left Parseff.digit (int_op '*' ( * )))
     (fun () -> Parseff.or_ (int_op '+' ( + )) (int_op '-' ( - )) ())
     ()
 
@@ -387,7 +386,9 @@ let test_long_flat () =
 let test_long_right_chain () =
   let table = Parseff.[ [ infix_right (int_op '^' ( + )) ] ] in
   let input = String.concat "^" (List.init 100_000 (fun _ -> "1")) in
-  match Parseff.parse input (Parseff.expression ~operand:digit_value table) with
+  match
+    Parseff.parse input (Parseff.expression ~operand:Parseff.digit table)
+  with
   | Ok n ->
       Alcotest.(check int) "sum" 100_000 n
   | Error e ->
@@ -473,10 +474,7 @@ module Annotation_example = struct
 
   let grammar = { table = [ [ Ops.add ]; [ Ops.neg ] ] }
 
-  let expr () =
-    expression
-      ~operand:(fun () -> Char.code (digit ()) - Char.code '0')
-      grammar.table ()
+  let expr () = expression ~operand:digit grammar.table ()
 end
 
 let test_annotation_example () =
@@ -496,11 +494,11 @@ let test_zero_width_steps () =
     raw s ();
     fun a -> "(" ^ a ^ s ^ ")"
   in
-  let digit () = String.make 1 (Parseff.digit ()) in
+  let digit () = string_of_int (Parseff.digit ()) in
   let maybe () =
     match Parseff.optional Parseff.digit () with
     | Some d ->
-        String.make 1 d
+        string_of_int d
     | None ->
         "_"
   in
@@ -569,7 +567,7 @@ let test_commit_in_token_streaming () =
   let rec expr table () = Parseff.expression ~operand:(operand table) table ()
   and operand table () =
     Parseff.or_
-      (fun () -> String.make 1 (Parseff.digit ()))
+      (fun () -> string_of_int (Parseff.digit ()))
       (fun () ->
         ignore (Parseff.char '(');
         let e = Parseff.rec_ (expr table) in
@@ -619,7 +617,7 @@ let test_token_runs_once () =
     let r =
       Parseff.parse ~diagnostics:notes "1!=2!=3"
         (Parseff.expression
-           ~operand:(fun () -> String.make 1 (Parseff.digit ()))
+           ~operand:(fun () -> string_of_int (Parseff.digit ()))
            Parseff.[ [ infix_left token ]; [ infix_left (bin "*") ] ]
         )
     in
@@ -714,7 +712,7 @@ module Doc_example = struct
         token ')' ();
         e
       )
-      (fun () -> Num (digit_value ()))
+      (fun () -> Num (digit ()))
       ()
 end
 
@@ -763,7 +761,7 @@ module Guide_example = struct
         e
       )
       (fun () ->
-        let d = Parseff.expect "a number" digit_value in
+        let d = Parseff.expect "a number" Parseff.digit in
         Num d
       )
       ()
@@ -838,7 +836,7 @@ module Precedence = struct
         tok ")" ();
         e
     | _ ->
-        Parseff.expect "expression" (fun () -> String.make 1 (Parseff.digit ()))
+        Parseff.expect "expression" (fun () -> string_of_int (Parseff.digit ()))
 
   let check ?(operator = peeked table) input expected =
     check ~parser:(fun _ -> expr operator) [] input expected
@@ -936,7 +934,7 @@ module Precedence = struct
           | _ ->
               None
         in
-        let p = Parseff.precedence ~operand:digit_value ~operator in
+        let p = Parseff.precedence ~operand:Parseff.digit ~operator in
         List.iter
           (fun (name, r) ->
             match r with
@@ -983,7 +981,7 @@ module Precedence = struct
              Parseff.precedence
                ~operand:(fun () ->
                  Parseff.optional Parseff.digit ()
-                 |> Option.fold ~none:"_" ~some:(String.make 1)
+                 |> Option.fold ~none:"_" ~some:string_of_int
                )
                ~operator:(empty kind) ()
          )
@@ -1006,7 +1004,7 @@ module Precedence = struct
       show
         (Parseff.parse input
            (Parseff.precedence
-              ~operand:(fun () -> String.make 1 (Parseff.digit ()))
+              ~operand:(fun () -> string_of_int (Parseff.digit ()))
               ~operator
            )
         )
@@ -1053,7 +1051,7 @@ module Precedence = struct
     in
     let digit () =
       ws ();
-      String.make 1 (Parseff.digit ())
+      string_of_int (Parseff.digit ())
     in
     let by_table = Parseff.expression ~operand:digit table in
     let by_lookup = Parseff.precedence ~operand:digit ~operator in
@@ -1117,7 +1115,7 @@ module Precedence = struct
       let r =
         Parseff.parse ~diagnostics:d "1*2+3"
           (Parseff.precedence
-             ~operand:(fun () -> String.make 1 (Parseff.digit ()))
+             ~operand:(fun () -> string_of_int (Parseff.digit ()))
              ~operator
           )
       in
@@ -1242,7 +1240,7 @@ module Precedence = struct
       let expr cell () =
         Parseff.Ref.set cell 1;
         Parseff.precedence
-          ~operand:(fun () -> String.make 1 (Parseff.digit ()))
+          ~operand:(fun () -> string_of_int (Parseff.digit ()))
           ~operator:(operator cell) ()
       in
       let rest () =
@@ -1345,7 +1343,7 @@ module Precedence = struct
       | _ ->
           None
     in
-    let digit () = String.make 1 (Parseff.digit ()) in
+    let digit () = string_of_int (Parseff.digit ()) in
     let run p input =
       show
         (Parseff.parse ~consume:`Partial input (fun () ->
@@ -1406,7 +1404,7 @@ module Precedence = struct
         (Parseff.parse ~consume:`Partial input (fun () ->
              let e =
                Parseff.expression
-                 ~operand:(fun () -> String.make 1 (Parseff.digit ()))
+                 ~operand:(fun () -> string_of_int (Parseff.digit ()))
                  table ()
              in
              e ^ "@" ^ string_of_int (Parseff.position ())
@@ -1461,7 +1459,7 @@ module Precedence = struct
                 Parseff.(
                   fun () ->
                     ws ();
-                    String.make 1 (digit ())
+                    string_of_int (digit ())
                 )
               ~operator ()
         )
@@ -1560,7 +1558,7 @@ module Precedence = struct
             tok ")" ();
             v
           )
-          (fun () -> String.make 1 (Parseff.digit ()))
+          (fun () -> string_of_int (Parseff.digit ()))
           ()
       in
       let outcome r =
@@ -1613,7 +1611,7 @@ module Precedence = struct
           ignore (char ')');
           e
       | _ ->
-          digit_value ()
+          digit ()
   end
 
   let test_doc_example () =

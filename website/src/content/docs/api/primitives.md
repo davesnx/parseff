@@ -56,7 +56,7 @@ let pair () =
   let _ = right_paren () in
   (a, b)
 
-(* Matches "(1,2)" -> ('1', '2') *)
+(* Matches "(1,2)" -> (1, 2) *)
 ```
 **Tip:** Use `char` for single characters and `consume` for multi-character strings. They both match literals, but `char` makes the intent clear and avoids a string allocation for a single byte.
 
@@ -284,7 +284,7 @@ let complete_number () =
   Parseff.end_of_input ();
   n
 
-(* Matches: "5" -> '5' *)
+(* Matches: "5" -> 5 *)
 (* Fails: "52" -> Error: expected end of input *)
 
 (* parse already requires all input by default. end_of_input is for
@@ -371,8 +371,7 @@ type expr =
 let number () =
   let loc = Parseff.location () in
   let digits = Parseff.many ~at_least:1 Parseff.digit () in
-  let value d = Char.code d - Char.code '0' in
-  let n = List.fold_left (fun acc d -> (acc * 10) + value d) 0 digits in
+  let n = List.fold_left (fun acc d -> (acc * 10) + d) 0 digits in
   Num (n, loc)
 
 (* Convert error positions after parsing *)

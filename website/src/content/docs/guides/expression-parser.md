@@ -90,7 +90,7 @@ and factor () =
       e)
     (fun () ->
       let d = Parseff.expect "a number" Parseff.digit in
-      Num (Char.code d - Char.code '0'))
+      Num d)
     ()
 ```
 
@@ -172,7 +172,7 @@ and factor () =
       Parseff.skip_whitespace ();
       let _ = Parseff.char ')' in
       e)
-    (fun () -> Num (Char.code (Parseff.digit ()) - Char.code '0'))
+    (fun () -> Num (Parseff.digit ()))
     ()
 ```
 
@@ -211,7 +211,7 @@ and factor () =
       e)
     (fun () ->
       let d = Parseff.expect "a number" Parseff.digit in
-      Num (Char.code d - Char.code '0'))
+      Num d)
     ()
 ```
 
@@ -242,7 +242,7 @@ and factor () =
       Parseff.skip_whitespace ();
       let _ = Parseff.char ')' in
       e)
-    (fun () -> Num (Char.code (Parseff.digit ()) - Char.code '0'))
+    (fun () -> Num (Parseff.digit ()))
     ()
 ```
 

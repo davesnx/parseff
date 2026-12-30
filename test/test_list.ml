@@ -975,7 +975,7 @@ exception Stop
 
 let test_raising_callbacks () =
   let digit_ws () =
-    let c = digit () in
+    let c = string_of_int (digit ()) in
     ws ();
     c
   in
@@ -1015,11 +1015,10 @@ let test_raising_callbacks () =
     ignore (char ',');
     ws ()
   in
-  let lst ?(record = fun _ _ -> ()) ?(sync = sync) ?(hole = fun _ -> '?')
+  let lst ?(record = fun _ _ -> ()) ?(sync = sync) ?(hole = fun _ -> "?")
       ?(close = fun () -> peek_char () = Some ')') ?(sep = sep_comma)
       ?(element = digit_ws) d =
-    String.of_seq
-      (List.to_seq (list ~record ~sep d ~close ~sync element hole ()))
+    String.concat "" (list ~record ~sep d ~close ~sync element hole ())
   in
   let stop _ = raise Stop in
   guarded "record, missing separator" "1 2)"
@@ -1052,8 +1051,8 @@ let test_trace_order () =
     let c =
       recover d
         ~sync:(fun () -> skip_while (fun c -> c = 'x'))
-        digit
-        (fun _ -> '?')
+        (fun () -> string_of_int (digit ()))
+        (fun _ -> "?")
     in
     ignore (char ';');
     ws ();
@@ -1079,11 +1078,11 @@ let test_trace_order () =
             ~close:(fun () -> peek_char () = Some ')')
             ~sync:(skip_nested [ ('(', ')') ] (fun c -> c = ',' || c = ')'))
             (element d)
-            (fun _ -> '!')
+            (fun _ -> "!")
             ()
         in
         ignore (char ')');
-        String.of_seq (List.to_seq l)
+        String.concat "" l
     )
   in
   Alcotest.(check string) "value" "Ok 1!" (show_result Fun.id r);

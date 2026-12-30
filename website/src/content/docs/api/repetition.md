@@ -23,9 +23,9 @@ val many : (unit -> 'a) -> unit -> 'a list
 ```
 ```ocaml
 let digits () = Parseff.many Parseff.digit ()
-(* "123"  -> ['1'; '2'; '3'] *)
-(* ""     -> []              *)
-(* "abc"  -> []              *)
+(* "123"  -> [1; 2; 3]  *)
+(* ""     -> []         *)
+(* "abc"  -> []         *)
 ```
 
 ### `many ~at_least:1`
@@ -37,7 +37,7 @@ val many : ?at_least:int -> (unit -> 'a) -> unit -> 'a list
 ```
 ```ocaml
 let digits1 () = Parseff.many ~at_least:1 Parseff.digit ()
-(* "123" -> ['1'; '2'; '3'] *)
+(* "123" -> [1; 2; 3]  *)
 (* ""    -> Error      *)
 (* "abc" -> Error      *)
 ```
@@ -51,8 +51,8 @@ val count : int -> (unit -> 'a) -> unit -> 'a list
 ```
 ```ocaml
 let three_digits () = Parseff.count 3 Parseff.digit ()
-(* "123"  -> ['1'; '2'; '3'] *)
-(* "12"   -> Error           *)
+(* "123"  -> [1; 2; 3]  *)
+(* "12"   -> Error      *)
 ```
 Useful for fixed-width formats:
 
@@ -140,7 +140,7 @@ let parenthesized_digit () =
   parens
     (fun () ->
       Parseff.skip_whitespace ();
-      let n = Char.code (Parseff.digit ()) - Char.code '0' in
+      let n = Parseff.digit () in
       Parseff.skip_whitespace ();
       n)
     ()
@@ -209,7 +209,7 @@ val fold_left : (unit -> 'a) -> (unit -> 'a -> 'a -> 'a) -> ?otherwise:'a -> uni
 (* Parse "1-2-3" as ((1-2)-3) = -4 *)
 let subtraction () =
   Parseff.fold_left
-    (fun () -> Char.code (Parseff.digit ()) - Char.code '0')
+    (fun () -> Parseff.digit ())
     (fun () ->
       let _ = Parseff.char '-' in
       fun a b -> a - b)
@@ -221,7 +221,7 @@ With `~otherwise`, returns the fallback if zero elements match. Only a failure o
 ```ocaml
 let maybe_subtract () =
   Parseff.fold_left
-    (fun () -> Char.code (Parseff.digit ()) - Char.code '0')
+    (fun () -> Parseff.digit ())
     (fun () ->
       let _ = Parseff.char '-' in
       fun a b -> a - b)
@@ -242,7 +242,7 @@ val fold_right : (unit -> 'a) -> (unit -> 'a -> 'a -> 'a) -> ?otherwise:'a -> un
 (* Parse "2^3^2" as 2^(3^2) = 512 *)
 let power () =
   Parseff.fold_right
-    (fun () -> Char.code (Parseff.digit ()) - Char.code '0')
+    (fun () -> Parseff.digit ())
     (fun () ->
       let _ = Parseff.char '^' in
       fun a b -> int_of_float (float_of_int a ** float_of_int b))

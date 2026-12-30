@@ -1603,7 +1603,7 @@ val many : ?at_least:int -> ?at_most:int -> (unit -> 'a) -> unit -> 'a list
 
     Example:
     {@ocaml[
-    let digits () = many digit () (* parses "123" -> ['1'; '2'; '3'] *)
+    let digits () = many digit () (* parses "123" -> [1; 2; 3] *)
     let non_empty_digits () = many ~at_least:1 digit ()
     ]} *)
 
@@ -1819,10 +1819,7 @@ type ('a, +'kind) operator
 
     let grammar = { table = [ [ Ops.add ]; [ Ops.neg ] ] }
 
-    let expr () =
-      expression
-        ~operand:(fun () -> Char.code (digit ()) - Char.code '0')
-        grammar.table ()
+    let expr () = expression ~operand:digit grammar.table ()
     ]} *)
 
 val infix_left : (unit -> 'a -> 'a -> 'a) -> ('a, [> `Infix ]) operator
@@ -2016,7 +2013,7 @@ val precedence :
           ignore (char ')');
           e
       | _ ->
-          integer ()
+          digit ()
     ]} *)
 
 val optional : (unit -> 'a) -> unit -> 'a option
@@ -2040,14 +2037,13 @@ val count : int -> (unit -> 'a) -> unit -> 'a list
 
 (** {1 Convenience Combinators} *)
 
-val digit : unit -> char
-(** [digit ()] parses an ASCII decimal digit, ['0'] to ['9'], and returns it.
-    Use {!integer} for the value of a number, or [Char.code c - Char.code '0']
-    for the value of one digit.
+val digit : unit -> int
+(** [digit ()] parses a decimal digit (0-9) and returns its integer value. Use
+    {!integer} for a whole number.
 
     Example:
     {@ocaml[
-    let () = assert (parse "7" digit = Ok '7')
+    let () = assert (parse "7" digit = Ok 7)
     ]} *)
 
 val integer : unit -> int

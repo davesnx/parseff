@@ -110,7 +110,7 @@ let test_many_stops_after_consuming () =
         (fun () ->
           match Parseff.optional Parseff.digit () with
           | Some d ->
-              Char.code d - Char.code '0'
+              d
           | None ->
               -1
         )
@@ -154,7 +154,7 @@ let tree a b = "(" ^ a ^ "^" ^ b ^ ")"
 let digit_or_dash () =
   match Parseff.optional Parseff.digit () with
   | Some d ->
-      String.make 1 d
+      string_of_int d
   | None ->
       "-"
 
@@ -192,7 +192,7 @@ let test_fold_right_right_assoc () =
   both show_string "1^2^3"
     (fun () ->
       Parseff.fold_right
-        (fun () -> String.make 1 (Parseff.digit ()))
+        (fun () -> string_of_int (Parseff.digit ()))
         (fun () ->
           ignore (Parseff.char '^');
           tree
@@ -470,8 +470,6 @@ let test_consume_streaming_slow_source () =
   in
   Alcotest.(check string) "slow source" "Ok \"true\"" (show show_string r)
 
-let fold_digit () = Char.code (Parseff.digit ()) - Char.code '0'
-
 let folds =
   [
     ( "fold_left",
@@ -491,9 +489,9 @@ let test_fold_otherwise_first_element () =
         ignore (Parseff.char '+');
         ( + )
       in
-      both string_of_int "x+1" (fun () -> fold fold_digit plus) "Ok (-1, 0)";
-      both string_of_int "" (fun () -> fold fold_digit plus) "Ok (-1, 0)";
-      both string_of_int "1+2+x" (fun () -> fold fold_digit plus) "Ok (3, 3)"
+      both string_of_int "x+1" (fun () -> fold Parseff.digit plus) "Ok (-1, 0)";
+      both string_of_int "" (fun () -> fold Parseff.digit plus) "Ok (-1, 0)";
+      both string_of_int "1+2+x" (fun () -> fold Parseff.digit plus) "Ok (3, 3)"
     )
     folds
 
@@ -506,7 +504,7 @@ let test_fold_otherwise_commit () =
         ( + )
       in
       both string_of_int "1+2+x"
-        (fun () -> fold fold_digit committed)
+        (fun () -> fold Parseff.digit committed)
         "Error@4 Expected \"expected digit, found 'x'\"";
       let cutting () =
         ignore (Parseff.char '+');
@@ -514,7 +512,7 @@ let test_fold_otherwise_commit () =
         ( + )
       in
       both string_of_int "1+2+x"
-        (fun () -> Parseff.context "sum" (fun () -> fold fold_digit cutting))
+        (fun () -> Parseff.context "sum" (fun () -> fold Parseff.digit cutting))
         "Error@4 Expected \"expected digit, found 'x'\""
     )
     folds
@@ -530,7 +528,7 @@ let test_fold_otherwise_releases_input () =
       in
       let r =
         Parseff.parse_source ~backtrack_window:16 (chunked_source input)
-          (fun () -> fold fold_digit plus
+          (fun () -> fold Parseff.digit plus
         )
       in
       Alcotest.(check string)
@@ -544,7 +542,7 @@ let test_fold_otherwise_releases_input () =
   in
   let r =
     Parseff.parse_source ~backtrack_window:16 (chunked_source input) (fun () ->
-        Parseff.fold_left fold_digit plus ~otherwise:(-1) ()
+        Parseff.fold_left Parseff.digit plus ~otherwise:(-1) ()
     )
   in
   Alcotest.(check string)
