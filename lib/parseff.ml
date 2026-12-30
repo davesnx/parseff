@@ -371,11 +371,6 @@ module State = struct
     else
       invalid_arg "Parseff.State.pop_rewind_frame"
 
-  let[@inline always] frame_committed (t : t) frame =
-    Array.unsafe_get t.frames ((frame * frame_stride) + 1)
-    land frame_committed_bit
-    <> 0
-
   let[@inline always] set_frame_kind (t : t) frame kind =
     Array.unsafe_set t.frames ((frame * frame_stride) + 1) kind
 
@@ -386,19 +381,32 @@ module State = struct
     Array.unsafe_set frames (base + 1) frame_repeat;
     Array.unsafe_set frames (base + 2) t.diag_len
 
-  let restore_rewind_frame (t : t) frame =
+  let[@inline never] drop_diag (t : t) saved =
+    ( match diag t with
+    | Sink c ->
+        c.rev <- drop_entries c.rev (t.diag_len - saved)
+    | No_sink ->
+        ()
+    );
+    t.diag_len <- saved
+
+  let[@inline always] restore_rewind_frame (t : t) frame =
+    let frames = t.frames in
     let base = frame * frame_stride in
-    t.pos <- Array.unsafe_get t.frames base;
-    let saved = Array.unsafe_get t.frames (base + 2) in
-    if t.diag_len > saved then begin
-      ( match diag t with
-      | Sink c ->
-          c.rev <- drop_entries c.rev (t.diag_len - saved)
-      | No_sink ->
-          ()
-      );
-      t.diag_len <- saved
-    end
+    t.pos <- Array.unsafe_get frames base;
+    let saved = Array.unsafe_get frames (base + 2) in
+    if t.diag_len > saved then drop_diag t saved
+
+  let[@inline always] retry_frame (t : t) frame =
+    let frames = t.frames in
+    let base = frame * frame_stride in
+    if Array.unsafe_get frames (base + 1) land frame_committed_bit <> 0 then begin
+      t.frames_top <- frame;
+      raise_notrace Fail
+    end;
+    t.pos <- Array.unsafe_get frames base;
+    let saved = Array.unsafe_get frames (base + 2) in
+    if t.diag_len > saved then drop_diag t saved
 
   let commit_nearest (t : t) =
     let top = t.frames_top in
@@ -1715,28 +1723,24 @@ let or_ left right () =
   let frame = State.push_rewind_frame st frame_choice in
   match left () with
   | v ->
-      State.pop_rewind_frame st frame;
+      st.frames_top <- frame;
       v
   | exception Fail -> (
-      if State.frame_committed st frame then begin
-        State.pop_rewind_frame st frame;
-        raise_notrace Fail
-      end;
-      restore_rewind_frame st frame;
+      State.retry_frame st frame;
       State.set_frame_kind st frame frame_last_branch;
       match right () with
       | v ->
-          State.pop_rewind_frame st frame;
+          st.frames_top <- frame;
           v
       | exception Fail ->
-          State.pop_rewind_frame st frame;
+          st.frames_top <- frame;
           raise_notrace Fail
       | exception exn ->
-          State.pop_rewind_frame st frame;
+          st.frames_top <- frame;
           raise exn
     )
   | exception exn ->
-      State.pop_rewind_frame st frame;
+      st.frames_top <- frame;
       raise exn
 
 let[@inline never] far_merge st saved =
@@ -1876,11 +1880,8 @@ let repeat_stop st frame =
   State.pop_rewind_frame st frame
 
 let repeat_fail st frame =
-  if State.frame_committed st frame then begin
-    State.pop_rewind_frame st frame;
-    raise_notrace Fail
-  end;
-  repeat_stop st frame
+  State.retry_frame st frame;
+  State.pop_rewind_frame st frame
 
 let rec many_required p acc n =
   if n <= 0 then
@@ -2042,18 +2043,14 @@ let optional (p : unit -> 'a) () : 'a option =
   let frame = State.push_rewind_frame st frame_choice in
   match p () with
   | v ->
-      State.pop_rewind_frame st frame;
+      st.frames_top <- frame;
       Some v
   | exception Fail ->
-      if State.frame_committed st frame then begin
-        State.pop_rewind_frame st frame;
-        raise_notrace Fail
-      end;
-      restore_rewind_frame st frame;
-      State.pop_rewind_frame st frame;
+      State.retry_frame st frame;
+      st.frames_top <- frame;
       None
   | exception exn ->
-      State.pop_rewind_frame st frame;
+      st.frames_top <- frame;
       raise exn
 
 let count n (p : unit -> 'a) () : 'a list =
@@ -2098,26 +2095,22 @@ let expect label p =
 let one_of_last st frame p =
   match p () with
   | v ->
-      State.pop_rewind_frame st frame;
+      st.frames_top <- frame;
       v
   | exception Fail ->
-      State.pop_rewind_frame st frame;
+      st.frames_top <- frame;
       raise_notrace Fail
   | exception exn ->
-      State.pop_rewind_frame st frame;
+      st.frames_top <- frame;
       raise exn
 
 let rec one_of_loop st frame p rest =
   match p () with
   | v ->
-      State.pop_rewind_frame st frame;
+      st.frames_top <- frame;
       v
   | exception Fail -> (
-      if State.frame_committed st frame then begin
-        State.pop_rewind_frame st frame;
-        raise_notrace Fail
-      end;
-      restore_rewind_frame st frame;
+      State.retry_frame st frame;
       match rest with
       | [ q ] ->
           State.set_frame_kind st frame frame_last_branch;
@@ -2125,11 +2118,11 @@ let rec one_of_loop st frame p rest =
       | q :: rest ->
           one_of_loop st frame q rest
       | [] ->
-          State.pop_rewind_frame st frame;
+          st.frames_top <- frame;
           raise_notrace Fail
     )
   | exception exn ->
-      State.pop_rewind_frame st frame;
+      st.frames_top <- frame;
       raise exn
 
 let one_of parsers () =
