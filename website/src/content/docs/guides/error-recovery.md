@@ -303,6 +303,24 @@ x = 1
 (Error "expected integer, found end of input", 0)
 ```
 
+**`recover` does not recover while an alternative can still run.** Inside a branch of `or_` that is not the last one, the failure leaves `recover` as if `recover` were not there, and `or_` tries the next branch. A `cut` or `commit` decides the construct, and then `recover` recovers:
+
+```ocaml
+# let errors = Parseff.Diagnostics.create () in
+  let ab () = ignore (Parseff.consume "ab"); "ab" in
+  let ac () = ignore (Parseff.consume "ac"); "ac" in
+  let r =
+    Parseff.parse ~diagnostics:errors "ac"
+      (Parseff.or_
+         (fun () -> Parseff.recover errors ~sync:(fun () -> ()) ab (fun _ -> "<hole>"))
+         ac)
+  in
+  (Result.map_error Parseff.error_message r, Parseff.Diagnostics.length errors);;
+- : (string, string) result * int = (Ok "ac", 0)
+```
+
+A repetition such as `many` does not count, because recovery replaces the end of the loop. That is why the `block` parser in "A list with a closing token" tests for `}` before `recover`.
+
 **`recover` keeps only the error of the parser.** The errors that the parser recorded before it failed are removed, such as an `unfinished string` that then makes the statement fail. To keep them, pass `~record:(fun e inner -> ...)`: it replaces the recording of `e`, and `inner` holds the removed errors. `sep_by_recover` takes the same `~record`.
 
 **A recovered error keeps the contexts around `recover`.** Inside a `context ~delimited:true`, `Parseff.render_error` shows the whole enclosing construct for each recovered error. Pass `~outer:false` to keep only the contexts that the parser opened.

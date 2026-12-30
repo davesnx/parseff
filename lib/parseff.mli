@@ -293,7 +293,8 @@ type trace_event = private
           [capture] gives the event when it returns [Error error]. [recover] and
           [sep_by_recover] give it after [sync], [~record] and [hole] return, so
           the events of [sync] and [hole] come first. When one of them fails,
-          the failure was not recovered and no event is given. *)
+          the failure was not recovered and no event is given. Unstable: this
+          event can change in a 1.x release. *)
 
 val print_trace : Format.formatter -> trace_event -> unit
 (** [print_trace ppf] is a [trace] callback that prints each event on its own
@@ -860,7 +861,24 @@ val recover :
 (** [recover errors ~sync parser hole] runs [parser] with {!capture}. If
     [parser] fails with the error [e], [recover] records [e] in [errors], calls
     [sync ()] to skip to a point where parsing can continue, and returns
-    [hole e].
+    [hole e]. Unstable: this function can change in a 1.x release.
+
+    [recover] does not recover while the parse can still try an alternative:
+    then the failure leaves [recover] unchanged, as if [recover] were not there.
+    The parse can try an alternative when, between [recover] and the innermost
+    enclosing {!val:context} that called {!cut} (or the start of the parse),
+    there is a branch of {!or_}, {!one_of} or {!optional} that is not the last
+    one and that no {!commit} or {!cut} sealed. It can also try one when, at any
+    depth, a {!look_ahead}, {!peek_with}, {!capture} or the operator lookup of
+    {!precedence} is around [recover], because a {!cut} does not seal past them.
+    A repetition ({!many}, {!sep_by}, [fold_*] after the first element, the
+    operator loops of {!expression} and {!precedence}) does not count: recovery
+    replaces the end of the loop. An enclosing [recover] or {!sep_by_recover}
+    does not count either. A {!cut} or {!commit} in [parser] reaches past
+    [recover] as if [recover] were not there, so a construct that [parser]
+    decided is recovered. A [recover] that replaces the end of a repetition can
+    change how valid input parses: test for the token that ends the loop before
+    [recover], as with {!look_ahead}.
 
     The errors that [parser] recorded in [errors] before it failed are removed,
     as with {!capture}: only [e] stays. To keep them, give [~record].
@@ -881,9 +899,10 @@ val recover :
       if inner = [] then warn ~pos:e.range.start errors e
     ]}
 
-    [~release] and [~outer] are given to {!capture}. With [~release:true],
-    [sync] starts at the last {!commit} or {!cut} that reached [recover], and
-    the errors recorded before that call stay.
+    [~outer] is as in {!capture}. With [~release:true], a {!commit} or {!cut} in
+    [parser] also moves the rewind point of [recover] to that call, as in
+    {!capture}: [sync] starts there, and the errors recorded before that call
+    stay.
 
     [errors] must be the collector given to the runner as [~diagnostics];
     otherwise [recover] calls [parser] directly, so the parse fails as without
@@ -931,7 +950,14 @@ val sep_by_recover :
     errors that the element recorded in [errors] before it failed are removed;
     [~release], [~outer] and [~record] are as in {!recover}. With
     [~release:true], a failure goes back to the last {!commit} or {!cut} that
-    reached [sep_by_recover], not to the start of the element.
+    reached [sep_by_recover], not to the start of the element. Unstable: this
+    function can change in a 1.x release.
+
+    [sep_by_recover] follows the rule of {!recover}: it does not recover while
+    the parse can still try an alternative, and a {!cut} or {!commit} in
+    [element] reaches past it. Its own list does not count as an alternative, so
+    an element that fails where the list could end is recovered: make
+    [separator] fail where the list ends.
 
     [sync] must stop before the next separator and before the token that closes
     the list: {!skip_nested} does this for lists in brackets. Unlike {!recover},
@@ -1002,7 +1028,8 @@ val skip_nested :
   ?atom:(unit -> unit) -> (char * char) list -> (char -> bool) -> unit -> unit
 (** [skip_nested pairs stop ()] skips input up to the end of a broken list
     element. It is made for the [~sync] of {!sep_by_recover} and {!recover}:
-    [~sync:(skip_nested pairs stop)].
+    [~sync:(skip_nested pairs stop)]. Unstable: this function can change in a
+    1.x release.
 
     [pairs] gives the brackets of the grammar as [(opening, closing)]
     characters. The skip stops, without consuming, before the first of:
@@ -1295,7 +1322,8 @@ val fold_left :
     values.
 
     When [~otherwise] is specified, returns [otherwise] if there are zero
-    [element] values instead of failing.
+    [element] values instead of failing. Only a failure of the first [element]
+    gives [otherwise].
 
     The loop stops after an [op] and [element] that together consume no input,
     and that pair is not applied. *)
@@ -1307,7 +1335,8 @@ val fold_right :
     values.
 
     When [~otherwise] is specified, returns [otherwise] if there are zero
-    [element] values instead of failing.
+    [element] values instead of failing. Only a failure of the first [element]
+    gives [otherwise].
 
     The loop stops after an [op] and [element] that together consume no input,
     and that pair is not applied. *)

@@ -1787,21 +1787,19 @@ let test_guard_read_raises () =
     ignore (any_char ());
     fail "x"
   in
-  let in_capture p () =
-    ignore (capture p);
+  let in_many p () =
+    ignore (many p ());
     take_while (fun _ -> true)
   in
   let cases =
     [
       ( "recover",
         fun d ->
-          in_capture (fun () ->
-              recover d ~sync:ignore two_then_fail (fun _ -> ())
-          )
+          in_many (fun () -> recover d ~sync:ignore two_then_fail (fun _ -> ()))
       );
       ( "sep_by_recover",
         fun d ->
-          in_capture (fun () ->
+          in_many (fun () ->
               sep_by_recover d ~sync:ignore two_then_fail
                 (fun () -> char ',')
                 (fun _ -> ())
@@ -1858,11 +1856,8 @@ let test_jump_read_raises () =
   let r =
     parse_source ~diagnostics:d ~consume:`Partial (byte_reads ~fail_at:10 input)
       (fun () ->
-        match capture (fun () -> try body d () with Io -> -1) with
-        | Ok p ->
-            (p, position ())
-        | Error _ ->
-            (-2, position ())
+        let p = try body d () with Io -> -1 in
+        (p, position ())
     )
   in
   Alcotest.(check (result (pair int int) string))
@@ -2006,6 +2001,380 @@ let test_streaming_nested_release () =
     (Error "Backtrack_window_exceeded", [])
     (run ())
 
+let spec_ab () =
+  ignore (consume "ab");
+  "ab"
+
+let spec_ac () =
+  ignore (consume "ac");
+  "ac"
+
+let spec_hole _ = "<hole>"
+
+let speculation ?(input = "ac") name expected p =
+  let d = Diagnostics.create () in
+  let r = parse ~diagnostics:d input (p d) in
+  Alcotest.(check (pair string int))
+    name expected
+    ( (match r with Ok v -> "Ok " ^ v | Error e -> "Error " ^ error_message e),
+      Diagnostics.length d
+    )
+
+let test_no_recovery_while_speculating () =
+  let rec_ab d () = recover d ~sync:ignore spec_ab spec_hole in
+  speculation "or_" ("Ok ac", 0) (fun d -> or_ (rec_ab d) spec_ac);
+  speculation "or_, valid left" ~input:"ab" ("Ok ab", 0) (fun d ->
+      or_ (rec_ab d) spec_ac
+  );
+  speculation "or_, nothing matches" ~input:"ad"
+    ("Error expected \"b\" or \"c\", found 'd'", 0) (fun d ->
+      or_ (rec_ab d) spec_ac
+  );
+  speculation "one_of" ("Ok ac", 0) (fun d -> one_of [ rec_ab d; spec_ac ]);
+  speculation "optional" ("Ok -ac", 0) (fun d () ->
+      let v = optional (rec_ab d) () in
+      Option.value v ~default:"-" ^ spec_ac ()
+  );
+  speculation "look_ahead" ("Error expected \"b\", found 'c'", 0) (fun d () ->
+      let v = look_ahead (rec_ab d) in
+      v ^ spec_ac ()
+  );
+  speculation "peek_with" ("Error expected \"b\", found 'c'", 0) (fun d () ->
+      let v, _ = peek_with (rec_ab d) in
+      v ^ spec_ac ()
+  );
+  speculation "capture" ("Ok captured", 0) (fun d () ->
+      match capture (rec_ab d) with
+      | Ok v ->
+          v
+      | Error _ ->
+          ignore (spec_ac ());
+          "captured"
+  );
+  speculation "sep_by_recover in or_" ("Ok ac", 0) (fun d ->
+      or_
+        (fun () ->
+          String.concat ","
+            (sep_by_recover d ~sync:ignore spec_ab
+               (fun () -> char ',')
+               spec_hole ()
+            )
+        )
+        spec_ac
+  );
+  speculation "or_ with many inside" ("Ok ac", 0) (fun d ->
+      or_ (fun () -> String.concat "" (many ~at_least:1 (rec_ab d) ())) spec_ac
+  );
+  speculation "or_ around a nested recover" ("Ok ac", 0) (fun d ->
+      or_
+        (fun () ->
+          recover d ~sync:ignore
+            (fun () -> recover d ~sync:ignore spec_ab spec_hole)
+            spec_hole
+        )
+        spec_ac
+  )
+
+let test_recovery_when_decided () =
+  let skip_rest () = skip_while (fun _ -> true) in
+  let rec_ab d () = recover d ~sync:skip_rest spec_ab spec_hole in
+  speculation "top level" ("Ok <hole>", 1) rec_ab;
+  speculation "many" ("Ok <hole>", 1) (fun d () ->
+      String.concat "" (many (rec_ab d) ())
+  );
+  speculation "sep_by" ("Ok <hole>", 1) (fun d () ->
+      String.concat "," (sep_by (rec_ab d) (fun () -> char ',') ())
+  );
+  speculation "or_ right branch" ~input:"ax" ("Ok <hole>", 1) (fun d ->
+      or_ (fun () -> consume "b") (rec_ab d)
+  );
+  speculation "after cut in a context" ~input:"xac" ("Ok x<hole>", 1) (fun d ->
+      or_
+        (fun () ->
+          context "s" (fun () ->
+              ignore (char 'x');
+              cut ();
+              "x" ^ rec_ab d ()
+          )
+        )
+        (fun () -> consume "xac")
+  );
+  speculation "cut inside the recovered parser" ~input:"xac" ("Ok <hole>", 1)
+    (fun d ->
+      or_
+        (fun () ->
+          recover d ~sync:skip_rest
+            (fun () ->
+              context "s" (fun () ->
+                  ignore (char 'x');
+                  cut ();
+                  spec_ab ()
+              )
+            )
+            spec_hole
+        )
+        (fun () -> consume "xac")
+  );
+  speculation "after commit" ~input:"xac" ("Ok x<hole>", 1) (fun d ->
+      or_
+        (fun () ->
+          ignore (char 'x');
+          commit ();
+          "x" ^ rec_ab d ()
+        )
+        (fun () -> consume "xac")
+  );
+  speculation "commit inside the recovered parser" ~input:"xac" ("Ok <hole>", 1)
+    (fun d ->
+      or_
+        (fun () ->
+          recover d ~sync:skip_rest
+            (fun () ->
+              ignore (char 'x');
+              commit ();
+              spec_ab ()
+            )
+            spec_hole
+        )
+        (fun () -> consume "xac")
+  );
+  speculation "commit inside the recovered parser, release" ~input:"xac"
+    ("Ok <hole>", 1) (fun d ->
+      or_
+        (fun () ->
+          recover ~release:true d ~sync:skip_rest
+            (fun () ->
+              ignore (char 'x');
+              commit ();
+              spec_ab ()
+            )
+            spec_hole
+        )
+        (fun () -> consume "xac")
+  );
+  speculation "fold_right" ~input:"ab+ac" ("Ok ab<hole>", 1) (fun d () ->
+      fold_right (rec_ab d)
+        (fun () ->
+          ignore (char '+');
+          fun a b -> a ^ b
+        )
+        ()
+  );
+  speculation "nested recover" ("Ok <hole>", 1) (fun d () ->
+      recover d ~sync:skip_rest
+        (fun () -> recover d ~sync:skip_rest spec_ab spec_hole)
+        spec_hole
+  )
+
+let state_after ?(input = "abx;") run =
+  let d = Diagnostics.create () in
+  let cell = Ref.create 0 in
+  let r = parse ~diagnostics:d input (run d cell) in
+  ( (match r with Ok v -> "Ok " ^ v | Error e -> "Error " ^ error_message e),
+    List.map
+      (fun (x : _ Diagnostics.entry) -> error_message x.value)
+      (Diagnostics.to_list d),
+    Ref.get cell
+  )
+
+let state = Alcotest.(triple string (list string) int)
+
+let test_release_keeps_inner_rewinds () =
+  let inner_warning =
+    match parse "" (fun () -> fail "inner warning") with
+    | Error e ->
+        e
+    | Ok () ->
+        Alcotest.fail "expected a failure"
+  in
+  let nested ~release decide d cell () =
+    let inner () =
+      recover d
+        ~sync:(fun () -> skip_while (fun c -> c <> ';'))
+        (fun () ->
+          ignore (char 'a');
+          Ref.set cell 1;
+          warn d inner_warning;
+          decide ();
+          ignore (char 'b');
+          ignore (char 'c');
+          "abc"
+        )
+        (fun _ -> "hole")
+    in
+    let v = recover ~release d ~sync:ignore inner (fun _ -> "outer hole") in
+    ignore (char ';');
+    v
+  in
+  List.iter
+    (fun (name, decide) ->
+      Alcotest.check state
+        (name ^ ": an outer release does not keep what the inner recover undoes")
+        (state_after (nested ~release:false decide))
+        (state_after (nested ~release:true decide))
+    )
+    [ ("cut", cut); ("commit", commit) ];
+  Alcotest.check state "the inner recover undoes its own changes"
+    ("Ok hole", [ "expected 'c', found 'x'" ], 0)
+    (state_after (nested ~release:true cut));
+  let item cell () =
+    Ref.set cell 2;
+    cut ();
+    ""
+  in
+  let in_x f d cell () =
+    let v = f d cell in
+    ignore (char 'x');
+    v
+  in
+  let plain _ cell = String.concat "" (many (item cell) ()) in
+  Alcotest.check state
+    "capture ~release: a repetition still undoes an empty step"
+    (state_after ~input:"x" (in_x plain))
+    (state_after ~input:"x"
+       (in_x (fun d cell ->
+            match capture ~release:true (fun () -> plain d cell) with
+            | Ok v ->
+                v
+            | Error _ ->
+                "E"
+        )
+       )
+    );
+  Alcotest.check state "sep_by_recover ~release around a recover in many"
+    (state_after ~input:"x"
+       (in_x (fun _ cell ->
+            String.concat ","
+              (sep_by ~at_least:1
+                 (fun () -> plain () cell)
+                 (fun () -> char ',')
+                 ()
+              )
+        )
+       )
+    )
+    (state_after ~input:"x"
+       (in_x (fun d cell ->
+            String.concat ","
+              (sep_by_recover ~release:true d ~sync:ignore
+                 (fun () ->
+                   String.concat ""
+                     (many
+                        (fun () ->
+                          recover d ~sync:ignore (item cell) (fun _ -> "H")
+                        )
+                        ()
+                     )
+                 )
+                 (fun () -> char ',')
+                 (fun _ -> "OH")
+                 ()
+              )
+        )
+       )
+    )
+
+let test_barrier_outside_cut_context () =
+  let ab () =
+    ignore (consume "ab");
+    "ab"
+  in
+  let ac () =
+    ignore (consume "ac");
+    "ac"
+  in
+  List.iter
+    (fun (name, wrap) ->
+      let run use_recover =
+        state_after ~input:"ac" (fun d _ () ->
+            let body () =
+              if use_recover then
+                recover d ~sync:ignore ab (fun _ -> "H")
+              else
+                ab ()
+            in
+            or_
+              (fun () ->
+                wrap (fun () ->
+                    context "c" (fun () ->
+                        cut ();
+                        body ()
+                    )
+                )
+              )
+              ac ()
+        )
+      in
+      Alcotest.check state
+        (name ^ ": same as without recover")
+        (run false) (run true)
+    )
+    [
+      ("look_ahead", fun p -> look_ahead p);
+      ( "capture",
+        fun p -> match capture p with Ok v -> v | Error _ -> fail "captured"
+      );
+    ]
+
+let test_fold_otherwise () =
+  let op () =
+    ignore (char '+');
+    fun a b -> "(" ^ a ^ "+" ^ b ^ ")"
+  in
+  let element d () =
+    recover d ~sync:ignore (fun () -> String.make 1 (digit ())) (fun _ -> "H")
+  in
+  let run fold otherwise input =
+    state_after ~input (fun d _ () -> fold (element d) op ?otherwise ())
+  in
+  List.iter
+    (fun (name, fold) ->
+      Alcotest.check state
+        (name ^ ": ~otherwise does not stop recovery after the first element")
+        (run fold None "1+x")
+        (run fold (Some "Z") "1+x");
+      Alcotest.check state
+        (name ^ ": ~otherwise applies to a missing first element")
+        ("Ok Z", [], 0) (run fold (Some "Z") "")
+    )
+    [
+      ("fold_left", fun p op ?otherwise () -> fold_left p op ?otherwise ());
+      ("fold_right", fun p op ?otherwise () -> fold_right p op ?otherwise ());
+    ]
+
+let test_commit_forgets_outer_failures () =
+  let run use_recover =
+    state_after ~input:"ax" (fun d _ () ->
+        or_
+          (fun () ->
+            ignore
+              (optional
+                 (fun () ->
+                   ignore (char 'a');
+                   char 'b'
+                 )
+                 ()
+              );
+            let body () =
+              ignore (char 'a');
+              commit ();
+              "a"
+            in
+            let v =
+              if use_recover then
+                recover d ~sync:ignore body (fun _ -> "H")
+              else
+                body ()
+            in
+            ignore (char 'q');
+            v
+          )
+          (fun () -> "R")
+          ()
+    )
+  in
+  Alcotest.check state "same message as without recover" (run false) (run true)
+
 let () =
   let open Alcotest in
   run "Capture"
@@ -2046,6 +2415,20 @@ let () =
           test_case "record: nested recover" `Quick test_recover_record_nested;
           test_case "record: not called on success" `Quick
             test_recover_record_not_called;
+        ]
+      );
+      ( "rule A",
+        [
+          test_case "no recovery while speculating" `Quick
+            test_no_recovery_while_speculating;
+          test_case "recovery when decided" `Quick test_recovery_when_decided;
+          test_case "release keeps inner rewinds" `Quick
+            test_release_keeps_inner_rewinds;
+          test_case "barrier outside the cut context" `Quick
+            test_barrier_outside_cut_context;
+          test_case "fold ~otherwise" `Quick test_fold_otherwise;
+          test_case "commit forgets outer failures" `Quick
+            test_commit_forgets_outer_failures;
         ]
       );
       ( "capture",

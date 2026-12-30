@@ -143,8 +143,12 @@ let frame_committed_bit = 4
 let frame_pin_bit = 8
 let frame_capture_bit = 16
 let frame_capture = frame_barrier lor frame_capture_bit
+let frame_recover_bit = 32
+let frame_kept_bit = 64
+let frame_clamp_bit = 128
+let frame_reset_bit = 256
 let frame_stride = 3
-let frame_trail_shift = 5
+let frame_trail_shift = 9
 
 type backtrack_window_error = { limit : int; oldest : int }
 
@@ -588,6 +592,31 @@ module State = struct
   let[@inline always] frame_pos (t : t) frame =
     Array.unsafe_get t.frames (frame * frame_stride)
 
+  let[@inline never] clamp_below (t : t) frame =
+    let frames = t.frames in
+    let base = frame * frame_stride in
+    let diag = Array.unsafe_get frames (base + 2) in
+    let depth = Array.unsafe_get frames (base + 1) lsr frame_trail_shift in
+    let mask = (1 lsl frame_trail_shift) - 1 in
+    for i = frame - 1 downto 0 do
+      let b = i * frame_stride in
+      if Array.unsafe_get frames (b + 2) > diag then
+        Array.unsafe_set frames (b + 2) diag;
+      let flags = Array.unsafe_get frames (b + 1) in
+      if flags lsr frame_trail_shift > depth then
+        Array.unsafe_set frames (b + 1)
+          (flags land mask lor (depth lsl frame_trail_shift))
+    done
+
+  let[@inline never] undo_frame_trail (t : t) frame saved =
+    undo_trail t saved;
+    if
+      Array.unsafe_get t.frames ((frame * frame_stride) + 1)
+      land frame_clamp_bit
+      <> 0
+    then
+      clamp_below t frame
+
   let restore_rewind_frame (t : t) frame =
     let base = frame * frame_stride in
     t.pos <- Array.unsafe_get t.frames base;
@@ -599,29 +628,52 @@ module State = struct
       | No_sink ->
           ()
       );
-      t.diag_len <- saved
+      t.diag_len <- saved;
+      if Array.unsafe_get t.frames (base + 1) land frame_clamp_bit <> 0 then
+        clamp_below t frame
     end;
     let saved = Array.unsafe_get t.frames (base + 1) lsr frame_trail_shift in
-    if trail_depth t > saved then undo_trail t saved
+    if trail_depth t > saved then undo_frame_trail t frame saved
 
   let[@inline never] advance_capture_frame (t : t) i =
     let base = i * frame_stride in
     let frames = t.frames in
     Array.unsafe_set frames base t.pos;
     Array.unsafe_set frames (base + 1)
-      (frame_capture lor (trail_depth t lsl frame_trail_shift));
+      (Array.unsafe_get frames (base + 1)
+      land (frame_recover_bit lor frame_kept_bit lor frame_clamp_bit
+          lor frame_committed_bit lor frame_reset_bit
+           )
+      lor frame_capture
+      lor (trail_depth t lsl frame_trail_shift)
+      );
     Array.unsafe_set frames (base + 2) t.diag_len
 
-  let[@inline never] keep_recorded_from (t : t) lowest =
+  let[@inline never] keep_before_advance (t : t) advanced =
     let frames = t.frames in
-    let depth = trail_depth t lsl frame_trail_shift in
-    let mask = (1 lsl frame_trail_shift) - 1 in
-    for i = lowest to t.frames_top - 1 do
+    let depth = trail_depth t in
+    let low = ref depth in
+    for i = advanced + 1 to t.frames_top - 1 do
       let base = i * frame_stride in
-      Array.unsafe_set frames (base + 1)
-        (Array.unsafe_get frames (base + 1) land mask lor depth);
-      Array.unsafe_set frames (base + 2) t.diag_len
-    done
+      let flags = Array.unsafe_get frames (base + 1) in
+      let d = flags lsr frame_trail_shift in
+      if d < depth || Array.unsafe_get frames (base + 2) < t.diag_len then begin
+        Array.unsafe_set frames (base + 1) (flags lor frame_clamp_bit);
+        if d < !low then low := d
+      end
+    done;
+    if !low < depth then begin
+      let slot = (advanced * frame_stride) + 1 in
+      Array.unsafe_set frames slot
+        (Array.unsafe_get frames slot lor frame_kept_bit);
+      let rec unmark (Undo u) =
+        if u.depth > !low then begin
+          u.cell.mark <- 0;
+          unmark u.next
+        end
+      in
+      unmark t.trail
+    end
 
   let rec commit_nearest_from (t : t) i =
     i >= 0
@@ -633,15 +685,44 @@ module State = struct
     else if flags land frame_kind_mask <> frame_barrier then begin
       Array.unsafe_set t.frames slot (flags lor frame_committed_bit);
       true
+    end else if flags land frame_recover_bit <> 0 then begin
+      let advanced = flags land frame_capture_bit <> 0 in
+      if advanced then begin
+        advance_capture_frame t i;
+        keep_before_advance t i
+      end;
+      let passed = commit_nearest_from t (i - 1) || advanced in
+      if passed then
+        Array.unsafe_set t.frames slot
+          (Array.unsafe_get t.frames slot lor frame_committed_bit);
+      passed
     end else
       flags land frame_capture_bit <> 0
       && begin
         advance_capture_frame t i;
-        keep_recorded_from t (i + 1);
+        keep_before_advance t i;
         true
       end
 
   let commit_nearest (t : t) = commit_nearest_from t (t.frames_top - 1)
+
+  let mark_far_reset (t : t) =
+    let rec go i =
+      if i >= 0 then begin
+        let slot = (i * frame_stride) + 1 in
+        let flags = Array.unsafe_get t.frames slot in
+        if flags land frame_pin_bit <> 0 then
+          go (i - 1)
+        else if
+          flags land frame_kind_mask = frame_barrier
+          && flags land frame_recover_bit <> 0
+        then begin
+          Array.unsafe_set t.frames slot (flags lor frame_reset_bit);
+          go (i - 1)
+        end
+      end
+    in
+    go (t.frames_top - 1)
 
   let seal_frames (t : t) ~captures ~floor =
     let i = ref (t.frames_top - 1) in
@@ -657,10 +738,12 @@ module State = struct
         advance_capture_frame t !i;
         lowest := !i;
         decr i
-      end else
+      end else if flags land frame_recover_bit <> 0 then
+        decr i
+      else
         reached := false
     done;
-    if !lowest >= 0 then keep_recorded_from t !lowest;
+    if !lowest >= 0 then keep_before_advance t !lowest;
     !reached
 
   let reclaim_floor (t : t) ~keep_from =
@@ -1473,7 +1556,9 @@ let[@inline never] fail_negative_count st n =
 let label_regex = "text matching the pattern"
 let label_varint = "varint up to max_int"
 
-let[@inline never] far_commit_reset st = st.far <- far_none
+let[@inline never] far_commit_reset st =
+  st.far <- far_none;
+  State.mark_far_reset st
 
 let char_start s i =
   let j = ref i in
@@ -2585,10 +2670,9 @@ let end_by ?(at_least = 0) (p : unit -> 'a) (sep : unit -> 'b) () : 'a list =
     )
     ()
 
-let fold_left_one_or_more (p : unit -> 'a) (op : unit -> 'a -> 'a -> 'a) () : 'a
+let fold_left_from st (p : unit -> 'a) (op : unit -> 'a -> 'a -> 'a) first : 'a
     =
-  let st = get_state () in
-  let acc = ref (p ()) in
+  let acc = ref first in
   let frame = State.push_rewind_frame st frame_repeat in
   let base = frame * frame_stride in
   let top = frame + 1 in
@@ -2620,17 +2704,38 @@ let fold_left_one_or_more (p : unit -> 'a) (op : unit -> 'a -> 'a -> 'a) () : 'a
       if st.frames_top > frame then State.pop_rewind_frame st frame;
       raise exn
 
+let[@inline never] no_first st frame otherwise =
+  if State.frame_committed st frame then begin
+    State.pop_rewind_frame st frame;
+    raise_notrace Fail
+  end;
+  restore_rewind_frame st frame;
+  State.pop_rewind_frame st frame;
+  otherwise
+
 let fold_left (p : unit -> 'a) (op : unit -> 'a -> 'a -> 'a) ?otherwise () : 'a
     =
   match otherwise with
   | None ->
-      fold_left_one_or_more p op ()
-  | Some d ->
-      or_ (fold_left_one_or_more p op) (fun () -> d) ()
+      let st = get_state () in
+      fold_left_from st p op (p ())
+  | Some d -> (
+      let st = get_state () in
+      let frame = State.push_rewind_frame st frame_choice in
+      match p () with
+      | first ->
+          State.pop_rewind_frame st frame;
+          fold_left_from st p op first
+      | exception Fail ->
+          no_first st frame d
+      | exception exn ->
+          State.pop_rewind_frame st frame;
+          raise exn
+    )
 
 let rec fold_right_from st (p : unit -> 'a) (op : unit -> 'a -> 'a -> 'a) first
     : 'a =
-  let frame = State.push_rewind_frame st frame_choice in
+  let frame = State.push_rewind_frame st frame_repeat in
   match
     let start = st.pos in
     let f = op () in
@@ -2656,17 +2761,25 @@ let rec fold_right_from st (p : unit -> 'a) (op : unit -> 'a -> 'a -> 'a) first
       State.pop_rewind_frame st frame;
       raise exn
 
-let fold_right_one_or_more p op () =
-  let first = p () in
-  fold_right_from (get_state ()) p op first
-
 let fold_right (p : unit -> 'a) (op : unit -> 'a -> 'a -> 'a) ?otherwise () : 'a
     =
   match otherwise with
   | None ->
-      fold_right_one_or_more p op ()
-  | Some d ->
-      or_ (fold_right_one_or_more p op) (fun () -> d) ()
+      let first = p () in
+      fold_right_from (get_state ()) p op first
+  | Some d -> (
+      let st = get_state () in
+      let frame = State.push_rewind_frame st frame_choice in
+      match p () with
+      | first ->
+          State.pop_rewind_frame st frame;
+          fold_right_from st p op first
+      | exception Fail ->
+          no_first st frame d
+      | exception exn ->
+          State.pop_rewind_frame st frame;
+          raise exn
+    )
 
 type 'a operator =
   | Infix_left of (unit -> 'a -> 'a -> 'a)
@@ -4919,14 +5032,49 @@ let record_error errors st record e inner =
   | Some f ->
       f e inner
 
+let speculating st frame =
+  let rec cut_floor d =
+    if d < 0 then
+      0
+    else
+      let m = d * ctx_stride in
+      if Array.unsafe_get st.ctx (m + 1) land ctx_cut_bit <> 0 then
+        Array.unsafe_get st.ctx m
+      else
+        cut_floor (d - 1)
+  in
+  let floor = cut_floor (st.ctx_top - 1) in
+  let frames = st.frames in
+  let rec walk i =
+    i >= 0
+    &&
+    let flags = Array.unsafe_get frames ((i * frame_stride) + 1) in
+    let kind = flags land frame_kind_mask in
+    if kind = frame_barrier then
+      flags land frame_recover_bit = 0 || walk (i - 1)
+    else if kind = frame_choice && i >= floor then
+      flags land frame_committed_bit = 0 || walk (i - 1)
+    else
+      walk (i - 1)
+  in
+  walk (frame - 1)
+
+let[@inline never] restore_saved_far st frame start (saved : far) =
+  let flags = Array.unsafe_get st.frames ((frame * frame_stride) + 1) in
+  if
+    flags land frame_committed_bit = 0
+    || (flags land frame_reset_bit = 0 && saved.pos < start)
+  then
+    far_merge st saved
+
 let recovering st ~release ~outer ~record ~progress errors ~sync parser hole =
   let start = st.pos in
   let frame =
     State.push_rewind_frame st
       ( if release then
-          frame_capture
+          frame_capture lor frame_recover_bit
         else
-          frame_barrier
+          frame_barrier lor frame_recover_bit
       )
   in
   let saved = st.far in
@@ -4941,7 +5089,8 @@ let recovering st ~release ~outer ~record ~progress errors ~sync parser hole =
     in
     restore_rewind_frame st frame;
     State.pop_rewind_frame st frame;
-    st.far <- saved;
+    st.far <- far_none;
+    if saved != far_none then restore_saved_far st frame start saved;
     let back = st.pos in
     record_error errors st record e inner;
     sync ();
@@ -4962,27 +5111,30 @@ let recovering st ~release ~outer ~record ~progress errors ~sync parser hole =
   in
   let leave exn =
     State.pop_rewind_frame st frame;
-    far_merge st saved;
+    if saved != far_none then restore_saved_far st frame start saved;
     raise exn
   in
   let caught exn pos error =
-    match
-      if more pos then
-        Some (error ())
-      else
-        None
-    with
-    | Some e ->
-        fill_hole e
-    | None ->
-        leave exn
-    | exception other ->
-        leave other
+    if speculating st frame then
+      leave exn
+    else
+      match
+        if more pos then
+          Some (error ())
+        else
+          None
+      with
+      | Some e ->
+          fill_hole e
+      | None ->
+          leave exn
+      | exception other ->
+          leave other
   in
   match parser () with
   | v ->
       State.pop_rewind_frame st frame;
-      far_merge st saved;
+      if saved != far_none then restore_saved_far st frame start saved;
       v
   | exception Fail ->
       caught Fail st.far.pos (fun () ->
@@ -5247,7 +5399,11 @@ module Ref = struct
     then begin
       let next = st.trail in
       let (Undo u) = next in
-      if u.depth <= Array.unsafe_get st.frames 1 lsr frame_trail_shift then
+      let bottom = Array.unsafe_get st.frames 1 in
+      if
+        bottom land frame_kept_bit = 0
+        && u.depth <= bottom lsr frame_trail_shift
+      then
         u.next <- running_empty;
       let depth = u.depth + 1 in
       c.mark <- depth;
