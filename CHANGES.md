@@ -1,6 +1,9 @@
 ## Unreleased
 
 - **Breaking: `warn_at` is removed.** Use `warn ~pos d x`.
+- **Breaking: `digit` returns a `char`.** It returns the ASCII digit, `'0'` to `'9'`, as `letter` and `alphanum` return their character. For the value of a number, use `integer`. For the value of one digit, write `Char.code c - Char.code '0'`.
+- **Breaking: `satisfy` and `Utf8.satisfy` take an optional `?label` before the predicate.** Write `satisfy ~label:"vowel" is_vowel` instead of `satisfy is_vowel ~label:"vowel"`. Without `~label`, the error says `expected at least 1 character`, as for `take_while ~at_least:1`.
+- **Breaking: the `Failure` error kind is now `Failed`, and the `Exit` trace event is now `Return`.** The old names hid `Stdlib.Failure` and `Stdlib.Exit` under `open Parseff`. Match `Error { kind = Failed msg; _ }` and `Return { name; start; stop }`.
 - **Add `Ref`.** A `ref` whose changes are undone when the parser backtracks. Use it for symbol tables, indentation stacks and counters.
 - **Add `capture` and `recover`.** `capture p` returns the failure of `p` as a value. `recover errors ~sync p hole` records the error, skips input with `sync` and returns `hole e`, so one parse can report every error. See the error recovery guide.
 - **Add `sep_by_recover` and `skip_nested`.** `sep_by_recover errors ~sync element separator hole` parses a separated list and puts `hole e` in the place of each element that fails; a hole can be empty, and a failure at the end of the input is not recovered. `skip_nested pairs stop` is a `sync` for it: it skips a broken element up to the next separator or the closing bracket, and matches each kind of bracket with its own kind. A list that allows a separator before the closing token, as in `{1, 2,}`, needs a `separator` that fails when the closing token follows; the documentation of `sep_by_recover` shows how.
