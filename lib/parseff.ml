@@ -98,11 +98,7 @@ type fail_extra = {
   upto : int;
   notes : note_data list;
   help : string option;
-  mutable depth : int;
-  mutable chain : (string * int * bool) list;
 }
-
-exception User_failure of int * string * fail_extra
 
 type over = { opos : int; mutable oitems : (int * string) list }
 
@@ -111,6 +107,7 @@ type far_extra =
   | Over of over
   | Payload of custom_error
   | Payload_ext of custom_error * fail_extra
+  | Payload_failure of string * fail_extra
 type abort_frames = {
   at : int;
   mutable open_frames : (string * int * bool) list;
@@ -2110,18 +2107,14 @@ let[@inline] match_regex ?label re =
 
 let[@inline] fail ?(from = -1) ?(upto = -1) ?(notes = []) ?help msg =
   let st = get_state () in
-  raise
-    (User_failure
-       (st.pos, msg, { from; upto; notes; help; depth = st.ctx_top; chain = [] })
-    )
+  fail_user st st.pos (Payload_failure (msg, { from; upto; notes; help }))
 
 let[@inline] error ?(from = -1) ?(upto = -1) ?(notes = []) ?help e =
   let st = get_state () in
   if from < 0 && upto < 0 && notes == [] && help == None then
     fail_user st st.pos (Payload e)
   else
-    fail_user st st.pos
-      (Payload_ext (e, { from; upto; notes; help; depth = 0; chain = [] }))
+    fail_user st st.pos (Payload_ext (e, { from; upto; notes; help }))
 
 let[@inline always] record_diagnostic (type d) (c : d diagnostics) st pos
     (value : d) =
@@ -2301,9 +2294,6 @@ let[@inline always] context_run st delimited start name p =
       raise_notrace Fail
   | exception exn ->
       ( match exn with
-      | User_failure (pos, _, x) when x.depth = d + 1 ->
-          if pos > start then x.chain <- (name, start, delimited) :: x.chain;
-          x.depth <- d
       | Depth_limit_exceeded a | Backtrack_window_exceeded (_, a) ->
           if a.at > start then
             a.open_frames <- (name, start, delimited) :: a.open_frames
@@ -4776,6 +4766,10 @@ let error_of_far st outer =
       let span = extras_span pos x in
       build st ~pos:span.start ~notes:x.notes ?help:x.help (Custom e) span
         frames
+  | Payload_failure (m, x) when f.special = special_user ->
+      let span = extras_span pos x in
+      build st ~pos:span.start ~notes:x.notes ?help:x.help (Failure m) span
+        frames
   | _ ->
       begin match expected_of_far f with
       | [], _ ->
@@ -4789,11 +4783,6 @@ let error_of_far st outer =
 
 let error_plain st pos kind frames =
   build st ~pos kind { start = pos; stop = pos } frames
-
-let error_failure st pos msg (x : fail_extra) outer =
-  let span = extras_span pos x in
-  build st ~pos:span.start ~notes:x.notes ?help:x.help (Failure msg) span
-    (outer @ x.chain)
 
 let outer_contexts st pos =
   let acc = ref [] in
@@ -4843,9 +4832,6 @@ let capture ?(release = false) ?(outer = true) p =
   | exception Fail ->
       capture_rewind st frame saved
         (error_of_far st (outer_of st outer st.far.pos))
-  | exception User_failure (pos, msg, x) ->
-      capture_rewind st frame saved
-        (error_failure st pos msg x (outer_of st outer pos))
   | exception exn ->
       State.pop_rewind_frame st frame;
       far_merge st saved;
@@ -4891,9 +4877,6 @@ let capture_in st ~release ~outer ~keep c p =
   | exception Fail ->
       let e = error_of_far st (outer_of st outer st.far.pos) in
       capture_entries st frame saved ~keep c e
-  | exception User_failure (pos, msg, x) ->
-      let e = error_failure st pos msg x (outer_of st outer pos) in
-      capture_entries st frame saved ~keep c e
   | exception exn ->
       State.pop_rewind_frame st frame;
       far_merge st saved;
@@ -4911,9 +4894,6 @@ let capture_with ?(outer = true) c p =
       Stdlib.Ok v
   | exception Fail ->
       let e = error_of_far st (outer_of st outer st.far.pos) in
-      capture_entries st frame saved ~keep:true c e
-  | exception User_failure (pos, msg, x) ->
-      let e = error_failure st pos msg x (outer_of st outer pos) in
       capture_entries st frame saved ~keep:true c e
   | exception exn ->
       State.pop_rewind_frame st frame;
@@ -5054,8 +5034,6 @@ let sep_by_recover ?(outer = true) ?record errors ~sync elem sep hole () =
           v
       | exception Fail when more st.far.pos ->
           fill_hole (error_of_far st (outer_of st outer st.far.pos))
-      | exception User_failure (pos, msg, x) when more pos ->
-          fill_hole (error_failure st pos msg x (outer_of st outer pos))
       | exception exn ->
           leave exn
   in
@@ -5073,8 +5051,6 @@ let run_detailed st ~all thunk =
         Stdlib.Ok v
     | exception Fail ->
         Stdlib.Error (error_of_far st [])
-    | exception User_failure (pos, msg, x) ->
-        Stdlib.Error (error_failure st pos msg x [])
     | exception Depth_limit_exceeded a ->
         Stdlib.Error
           (error_plain st a.at

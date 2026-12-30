@@ -7,7 +7,7 @@
 
     {@ocaml[
       let number () =
-        let c = satisfy (fun c -> c >= '0' && c <= '9') ~label:"digit" in
+        let c = Parseff.satisfy (fun c -> c >= '0' && c <= '9') ~label:"digit" in
         Char.code c - Char.code '0'
 
       let ip_address () =
@@ -316,10 +316,10 @@ val parse :
     [trace] stops the parse, and [parse] raises it again.
 
     When a parse fails, the error is the furthest failure: the failure of any
-    primitive that happened at the highest input position, including primitives
-    in branches that [or_], [many], [sep_by], [optional] or [fold_*] abandoned.
-    The [Expected] kind lists everything that was expected at that position,
-    sorted and without duplicates:
+    primitive, {!val:fail} or {!val-error} that happened at the highest input
+    position, including those in branches that [or_], [many], [sep_by],
+    [optional] or [fold_*] abandoned. The [Expected] kind lists everything that
+    was expected at that position, sorted and without duplicates:
     [expected "else", "if", or "while", found 'xyz']. A failure at the end of
     the input says [found end of input] and keeps the expected set.
 
@@ -357,8 +357,8 @@ val consume : string -> string
     Example:
     {@ocaml[
     let parser () =
-      consume "hello";
-      consume " ";
+      let _ = consume "hello" in
+      let _ = consume " " in
       consume "world"
     ]} *)
 
@@ -467,8 +467,7 @@ val fused_sep_take : (char -> bool) -> char -> (char -> bool) -> string
 
 val fail :
   ?from:int -> ?upto:int -> ?notes:note list -> ?help:string -> string -> 'a
-(** [fail ?from ?upto ?notes ?help msg] aborts parsing with a [Failure msg]
-    error.
+(** [fail ?from ?upto ?notes ?help msg] fails with a [Failure msg] error.
 
     [~from] and [~upto] make the error cover the bytes from [from] to [upto]
     instead of a single position, and [~notes] attaches {!type:note}s. Each of
@@ -500,14 +499,21 @@ val fail :
         n
     ]}
 
-    Failures from [fail] are not caught by backtracking combinators ({!val:or_},
-    {!val:many}, {!val:one_of}, {!val:optional}, {!val:look_ahead}) or
-    relabeling combinators ({!val:expect}, {!val:one_of_labeled}). Once raised,
-    a failure propagates all the way to the runner.
+    A failure from [fail] follows the same rules as {!val-error}. Backtracking
+    combinators ({!val:or_}, {!val:many}, {!val:one_of}, {!val:optional},
+    {!val:look_ahead}) catch it like any other failure and try the next option.
+    {!val:expect} and {!val:one_of_labeled} do not relabel it. When the parse
+    fails, it is reported if it is the furthest failure. At the same position,
+    it wins over [Expected], and the first of two [fail] or {!val-error}
+    failures wins.
 
-    For typed errors, see {!val-error}. For errors that should participate in
-    backtracking, the parser should signal failure through the parsing
-    combinators themselves (e.g. {!consume}, {!satisfy}).
+    To make a failure final, call {!cut} before it: [cut (); fail msg]. No
+    enclosing {!val:or_}, {!val:many} or {!val:optional} then tries another
+    option, up to the innermost enclosing {!val:context} and past it when that
+    context fails. A failure at a further position, from a branch abandoned
+    before the [cut], is still reported in place of [msg].
+
+    For typed errors, see {!val-error}.
 
     Example:
     {@ocaml[
@@ -555,10 +561,10 @@ val error :
     like any other parse failure. An absorbed custom error is still reported
     when the parse fails and the error is at the furthest failure position. At
     the same position, a custom error wins over [Expected]. Between two custom
-    errors at the same position, the first one wins.
+    errors at the same position, the first one wins. To make the error final,
+    call {!cut} before it.
 
-    For a simpler string-based alternative that also escapes backtracking, see
-    {!val:fail}. *)
+    For a string message that follows the same rules, see {!val:fail}. *)
 
 val warn : ?pos:int -> 'd Diagnostics.t -> 'd -> unit
 (** [warn diagnostics d] records [d] at the current position and continues
@@ -934,8 +940,8 @@ val sep_by_recover :
     separator and an empty element, which is recorded as an error. When the
     grammar allows it, make [separator] fail when the closing token follows, and
     parse an optional separator before the closing token. The failure must be
-    one that {!sep_by} goes back from, such as a {!look_ahead} of {!satisfy}: a
-    {!fail} is not undone, so the parse fails.
+    one that {!sep_by} goes back from, such as a {!look_ahead} of {!satisfy} or
+    a {!fail} without {!cut}.
     {@ocaml[
     let separator () =
       skip_whitespace ();
@@ -1160,10 +1166,9 @@ val expect : string -> (unit -> 'a) -> 'a
     [expected digit] at offset [3], and [expected key] on ["foo"]. A failure at
     the end of the input keeps its expected items and says [found end of input].
 
-    Failures from {!val:fail} propagate unchanged (there is no way to intercept
-    them). Custom errors raised via {!val-error} propagate unchanged — this lets
-    you use [expect] around parsers that perform validation without losing the
-    structured error:
+    Failures from {!val:fail} and {!val-error} are not relabeled. This lets you
+    use [expect] around parsers that perform validation without losing the
+    error:
 
     {@ocaml[
     type custom_error += Out_of_range of int
@@ -1211,8 +1216,8 @@ val one_of_labeled : (string * (unit -> 'a)) list -> unit -> 'a
 
     Each branch is wrapped by {!expect} with its label, so only failures at the
     position where [one_of_labeled] started are relabeled. A branch that fails
-    deeper keeps its own message. Custom errors raised via {!val-error} inside
-    any branch propagate unchanged.
+    deeper keeps its own message. A branch that fails with {!val:fail} or
+    {!val-error} is not relabeled; the next branch is tried as for {!one_of}.
 
     Example:
     {@ocaml[

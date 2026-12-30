@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Breaking: `fail` follows the backtracking rule of `error`.** `or_`, `one_of`, `many`, `sep_by`, `optional`, `fold_*` and `look_ahead` catch a `fail` like any other failure and try the next option. When the parse fails, the `fail` is reported if it is the furthest failure; at the same position it wins over `Expected`, and the first of two `fail` or `error` failures wins. `expect` and `one_of_labeled` do not relabel it. The error kind is still `Failure msg`. To keep a failure final, as `fail` was before, call `cut` before it: `cut (); fail msg`. A failure at a further position, from a branch abandoned before the `cut`, is then reported in place of `msg`.
 - **Breaking: `warn_at` is removed.** Use `warn ~pos d x`.
 - **Add `Ref`.** A `ref` whose changes are undone when the parser backtracks. Use it for symbol tables, indentation stacks and counters.
 - **Add `capture` and `recover`.** `capture p` returns the failure of `p` as a value. `recover errors ~sync p hole` records the error, skips input with `sync` and returns `hole e`, so one parse can report every error. See the error recovery guide.
