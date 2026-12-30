@@ -121,6 +121,35 @@ let csv_line1 () =
 (* ""      -> Error            *)
 ```
 
+### `sep_by_recover`
+
+`Parseff.sep_by_recover` parses one or more elements separated by a separator, and puts a placeholder in the list for each element that fails. The last argument makes the placeholder: it gets the error and the diagnostics that the failed element recorded, records the errors to keep, and skips the broken element. `~until` ends the list at a closing token, so the list can be empty or end with a separator.
+
+```ocaml
+val sep_by_recover : ?until:(unit -> bool) -> 'd Diagnostics.t -> (unit -> 'a) -> (unit -> 'b) -> (error -> 'd Diagnostics.entry list -> 'a) -> unit -> 'a list
+```
+```ocaml
+let digits errors () =
+  let _ = Parseff.char '[' in
+  let xs =
+    Parseff.sep_by_recover errors
+      ~until:(fun () -> Parseff.peek_char () = Some ']')
+      (fun () -> Some (Parseff.digit ()))
+      (fun () -> Parseff.char ',')
+      (fun e _ ->
+        Parseff.warn ~pos:e.range.start errors e;
+        Parseff.skip_while (fun c -> c <> ',' && c <> ']');
+        None)
+      ()
+  in
+  let _ = Parseff.char ']' in
+  xs
+(* "[1,2,3]" -> [Some 1; Some 2; Some 3]               *)
+(* "[1,?,3]" -> [Some 1; None; Some 3], with one error *)
+(* "[1,2,]"  -> [Some 1; Some 2]                       *)
+(* "[]"      -> []                                     *)
+```
+
 ## Delimiters and terminators
 
 
