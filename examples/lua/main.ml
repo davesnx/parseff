@@ -92,9 +92,11 @@ let analyse path ~on_statement ~on_errors =
     Seq.iter
       (fun r ->
         let errors =
-          List.map
-            (fun (d : _ Parseff.Diagnostics.entry) -> d.value)
-            (Parseff.Diagnostics.to_list Parser.errors)
+          List.filter_map
+            (function
+              | { Parseff.value = Parseff.Recovered e; _ } -> Some e | _ -> None
+              )
+            (Parseff.get_diagnostics ())
         in
         let errors =
           match r with
@@ -107,7 +109,7 @@ let analyse path ~on_statement ~on_errors =
         on_errors (errors @ Lexer.take_fresh_lexical ())
       )
       (Parseff.parse_source_each ~max_depth:100_000 ~backtrack_window
-         ~diagnostics:Parser.errors ~pending:Parser.pending source Parser.top
+         ~pending:Parser.pending source Parser.top
       )
   in
   try

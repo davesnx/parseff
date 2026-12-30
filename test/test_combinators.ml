@@ -1,4 +1,5 @@
 type Parseff.custom_error += Cause_e
+type Parseff.diagnostic += Note of string
 
 let show_error (e : Parseff.error) =
   match e.kind with
@@ -202,14 +203,13 @@ let test_fold_right_right_assoc () =
     {|Ok ("(1^(2^3))", 5)|}
 
 let test_fold_right_dropped_pair_rolled_back () =
-  let d = Parseff.Diagnostics.create () in
   let cell = Parseff.Ref.create 0 in
   let r =
-    Parseff.parse ~consume:`Partial ~diagnostics:d "12" (fun () ->
+    Parseff.parse ~consume:`Partial ~recover:true "12" (fun () ->
         let v =
           Parseff.fold_right (bounded digit_or_dash)
             (fun () ->
-              Parseff.warn d "op";
+              Parseff.warn (Note "op");
               Parseff.Ref.set cell (Parseff.Ref.get cell + 1);
               tree
             )
@@ -219,7 +219,7 @@ let test_fold_right_dropped_pair_rolled_back () =
     )
   in
   Alcotest.(check string) "value" {|Ok "(1^2) 1"|} (show show_string r);
-  Alcotest.(check int) "diagnostics" 1 (Parseff.Diagnostics.length d)
+  Alcotest.(check int) "diagnostics" 1 (List.length (Parseff.get_diagnostics ()))
 
 let test_take_max_int () =
   let r =

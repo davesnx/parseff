@@ -16,38 +16,35 @@ To collect parse errors and continue after them, see the [Error recovery](https:
 ## Types
 
 ```ocaml
-module Diagnostics : sig
-  type 'd entry = { pos : int; value : 'd }
-  type 'd t
-  val create : unit -> 'd t
-  val to_list : 'd t -> 'd entry list
-  val length : 'd t -> int
-  val is_empty : 'd t -> bool
-  val clear : 'd t -> unit
-end
+type diagnostic = ..
+type diagnostic += Recovered of error
+type diagnostic_entry = { pos : int; value : diagnostic }
 ```
-A `Parseff.Diagnostics.t` collects the diagnostics of one parse. Its type parameter is the type of the values given to `Parseff.warn`, and `Parseff.Diagnostics.to_list` returns the same type. The two cannot differ.
+`Parseff.diagnostic` is an extensible variant, as `Parseff.custom_error` is. Add your own cases with `type Parseff.diagnostic += ...`. The case `Recovered` holds an error that `recover`, `require` or `list` recovered from.
 
 
 ## Emitting diagnostics
 
 ```ocaml
-val warn : ?pos:int -> 'd Diagnostics.t -> 'd -> unit
+val warn : ?pos:int -> diagnostic -> unit
 ```
-`Parseff.warn` records a non-fatal diagnostic at the current parser position, or at the byte offset `~pos` when it is given.
+`Parseff.warn` records a non-fatal diagnostic at the current parser position, or at the byte offset `~pos` when it is given. It always records.
 
 
 ## Collecting diagnostics
 
-Create a collector and pass it to the runner with `~diagnostics`. The runner empties it first. The parser must warn into the same collector. When the runner got no collector, `warn` records nothing. When it got one, `warn` into another collector raises `Invalid_argument`. `recover`, `require` and `list` with a collector that the runner did not get do not recover.
+```ocaml
+val get_diagnostics : unit -> diagnostic_entry list
+```
+The result of the parse is the usual `Parseff.error` result. After the parse, call `Parseff.get_diagnostics` to read the diagnostics of the last parse that finished on this domain, in the order they were recorded. They are there for `Ok` and for `Error`. The next parse replaces them. A call during a parse raises `Invalid_argument`.
 
-The result of the parse is the usual `Parseff.error` result. Read the diagnostics from the collector after the parse. They are there for `Ok` and for `Error`.
+Pass `~recover:true` to the runner to let `recover`, `require` and `list` recover from errors. Without it, they do not recover and the parse stops at the first error.
 
 ```ocaml
 val parse :
   ?max_depth:int ->
   ?consume:[ `All | `Partial ] ->
-  ?diagnostics:'d Diagnostics.t ->
+  ?recover:bool ->
   ?trace:(trace_event -> unit) ->
   string ->
   (unit -> 'a) ->
@@ -62,46 +59,40 @@ By default the parse requires that all input is consumed. It is the same as call
 ## Example
 
 ```ocaml
-type validation = [ `Octet_out_of_range of int ]
+type Parseff.diagnostic += Octet_out_of_range of int
 
-let number_lenient diagnostics () =
+let number_lenient () =
   let start = Parseff.position () in
   let digits = Parseff.many ~at_least:1 Parseff.digit () in
   let value d = Char.code d - Char.code '0' in
   let n = List.fold_left (fun acc d -> (acc * 10) + value d) 0 digits in
-  if n > 255 then
-    Parseff.warn ~pos:start diagnostics (`Octet_out_of_range n);
+  if n > 255 then Parseff.warn ~pos:start (Octet_out_of_range n);
   n
 
-let ip_address_lenient diagnostics () =
-  let a = number_lenient diagnostics () in
+let ip_address_lenient () =
+  let a = number_lenient () in
   let _ = Parseff.char '.' in
-  let b = number_lenient diagnostics () in
+  let b = number_lenient () in
   let _ = Parseff.char '.' in
-  let c = number_lenient diagnostics () in
+  let c = number_lenient () in
   let _ = Parseff.char '.' in
-  let d = number_lenient diagnostics () in
+  let d = number_lenient () in
   (a, b, c, d)
 
 let () =
-  let diagnostics : validation Parseff.Diagnostics.t =
-    Parseff.Diagnostics.create ()
-  in
-  let outcome =
-    Parseff.parse ~diagnostics "999.2.3.256"
-      (ip_address_lenient diagnostics)
-  in
+  let outcome = Parseff.parse "999.2.3.256" ip_address_lenient in
   (match outcome with
   | Ok (a, b, c, d) -> Printf.printf "Parsed: %d.%d.%d.%d\n" a b c d
   | Error error ->
       Printf.printf "Parse error at %d: %s\n" error.range.start
         (Parseff.error_message error));
   List.iter
-    (fun ({ pos; value } : validation Parseff.Diagnostics.entry) ->
+    (fun ({ pos; value } : Parseff.diagnostic_entry) ->
       match value with
-      | `Octet_out_of_range n ->
-          Printf.printf "  at %d: octet %d out of range (0-255)\n" pos n)
-    (Parseff.Diagnostics.to_list diagnostics)
+      | Octet_out_of_range n ->
+          Printf.printf "  at %d: octet %d out of range (0-255)\n" pos n
+      | _ -> ())
+    (Parseff.get_diagnostics ())
 ```
 
 ## Backtracking semantics

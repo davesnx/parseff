@@ -2,19 +2,46 @@
 
 open Parseff
 
-let recovering d ~sync ~hole p () = recover d ~sync p (fun _ -> hole)
+type diagnostic += Note of string
 
-let errors d =
-  List.map
-    (fun { Diagnostics.value = e; _ } -> (e.range.start, error_message e))
-    (Diagnostics.to_list d)
+let recovering ~sync ~hole p () = recover ~sync p (fun _ -> hole)
 
-let renders ~input d =
+let recovered_entries l =
   List.map
-    (fun { Diagnostics.value = e; _ } ->
-      render_error ~name:"input" ~source:input e
-    )
-    (Diagnostics.to_list d)
+    (function
+      | { pos; value = Recovered e } ->
+          (pos, e)
+      | { pos; _ } ->
+          Alcotest.failf "unexpected diagnostic at %d" pos
+      )
+    l
+
+let recovered () = recovered_entries (get_diagnostics ())
+
+let recovered_message (x : diagnostic_entry) =
+  match x.value with
+  | Recovered e ->
+      error_message e
+  | _ ->
+      Alcotest.failf "unexpected diagnostic at %d" x.pos
+
+let notes () =
+  List.map
+    (function
+      | { value = Note s; _ } ->
+          s
+      | { pos; _ } ->
+          Alcotest.failf "unexpected diagnostic at %d" pos
+      )
+    (get_diagnostics ())
+
+let errors () =
+  List.map (fun (_, e) -> (e.range.start, error_message e)) (recovered ())
+
+let renders ~input () =
+  List.map
+    (fun (_, e) -> render_error ~name:"input" ~source:input e)
+    (recovered ())
 
 let show_error = function
   | Ok _ ->
@@ -69,16 +96,15 @@ let skip_elem () = skip_while (fun c -> c <> ',' && c <> ']')
 
 let test_grammar1 () =
   let input = "[1, ?, 3, @]" in
-  let d = Diagnostics.create () in
   let r =
-    parse ~diagnostics:d input
-      (array (recovering d ~sync:skip_elem ~hole:Hole int_elem))
+    parse ~recover:true input
+      (array (recovering ~sync:skip_elem ~hole:Hole int_elem))
   in
   Alcotest.(check string)
     "value" "Ok [1; <hole>; 3; <hole>]" (show_list pp_elt r);
   Alcotest.check errs "errors"
     [ (4, "expected integer, found '?'"); (10, "expected integer, found '@'") ]
-    (errors d);
+    (errors ());
   Alcotest.(check (list string))
     "rendered"
     [
@@ -91,28 +117,24 @@ let test_grammar1 () =
       \  |           ^\n\
       \  * while parsing array, from 1:1";
     ]
-    (renders ~input d)
+    (renders ~input ())
 
-let capture_elem d () =
+let capture_elem () =
   match capture int_elem with
   | Ok v ->
       v
   | Error e ->
-      warn ~pos:e.range.start d e;
+      warn ~pos:e.range.start (Recovered e);
       skip_elem ();
       Hole
 
-let entries d =
-  List.map
-    (fun { Diagnostics.pos; value = e } -> (pos, error_message e))
-    (Diagnostics.to_list d)
+let entries () = List.map (fun (pos, e) -> (pos, error_message e)) (recovered ())
 
 let test_empty_element () =
   let case input value errors =
-    let d = Diagnostics.create () in
-    let r = parse ~diagnostics:d input (array (capture_elem d)) in
+    let r = parse ~recover:true input (array capture_elem) in
     Alcotest.(check string) (input ^ ": value") value (show_list pp_elt r);
-    Alcotest.check errs (input ^ ": entries") errors (entries d)
+    Alcotest.check errs (input ^ ": entries") errors (entries ())
   in
   case "[]" "Ok []" [];
   case "[1, , 3]" "Ok [1; <hole>; 3]" [ (4, "expected integer, found ','") ];
@@ -121,22 +143,21 @@ let test_empty_element () =
     [ (4, "expected integer, found '?'"); (10, "expected integer, found '@'") ]
 
 let test_recover_skips_delimiter () =
-  let d = Diagnostics.create () in
   let r =
-    parse ~diagnostics:d "[1, , 3]"
-      (array (recovering d ~sync:skip_elem ~hole:Hole int_elem))
+    parse ~recover:true "[1, , 3]"
+      (array (recovering ~sync:skip_elem ~hole:Hole int_elem))
   in
   Alcotest.(check string)
     "value" "Error at 6: expected ',' or ']', found '3'" (show_list pp_elt r);
   Alcotest.check errs "entries"
     [ (4, "expected integer, found ','") ]
-    (entries d)
+    (entries ())
 
 let test_recover_range_after_input () =
   let input = String.init 50 (fun i -> Char.chr (Char.code 'a' + (i mod 26))) in
-  let body d ahead () =
+  let body ahead () =
     ignore (take 2);
-    recover d
+    recover
       ~sync:(fun () -> ())
       (fun () ->
         let p = position () in
@@ -155,12 +176,10 @@ let test_recover_range_after_input () =
   in
   List.iter
     (fun (ahead, expected) ->
-      let d = Diagnostics.create () in
       Alcotest.(check string)
         (Printf.sprintf "memory, ahead %d" ahead)
         expected
-        (show (parse ~diagnostics:d input (body d ahead)));
-      let d = Diagnostics.create () in
+        (show (parse ~recover:true input (body ahead)));
       let source =
         Source.of_seq (Seq.map (String.make 1) (String.to_seq input))
       in
@@ -168,9 +187,7 @@ let test_recover_range_after_input () =
         (Printf.sprintf "stream, ahead %d" ahead)
         expected
         (show
-           (parse_source ~backtrack_window:16 ~diagnostics:d source
-              (body d ahead)
-           )
+           (parse_source ~backtrack_window:16 ~recover:true source (body ahead))
         )
     )
     [
@@ -246,15 +263,14 @@ let grammar2_errors =
 
 let test_grammar2 () =
   let input = grammar2_input in
-  let d = Diagnostics.create () in
   let r =
-    parse ~diagnostics:d input
-      (program (recovering d ~sync:skip_stmt ~hole:SHole stmt))
+    parse ~recover:true input
+      (program (recovering ~sync:skip_stmt ~hole:SHole stmt))
   in
   Alcotest.(check string)
     "value" "Ok [Let(x,1); <hole>; Let(z,3); <hole>]" (show_list pp_stmt r);
-  Alcotest.check errs "errors" grammar2_errors (errors d);
-  Alcotest.(check (list string)) "rendered" grammar2_renders (renders ~input d)
+  Alcotest.check errs "errors" grammar2_errors (errors ());
+  Alcotest.(check (list string)) "rendered" grammar2_renders (renders ~input ())
 
 let test_grammar2_streaming () =
   let input = grammar2_input in
@@ -262,15 +278,14 @@ let test_grammar2_streaming () =
     List.to_seq
       (List.init (String.length input) (fun i -> String.make 1 input.[i]))
   in
-  let d = Diagnostics.create () in
   let r =
-    parse_source ~diagnostics:d (Source.of_seq chunks)
-      (program (recovering d ~sync:skip_stmt ~hole:SHole stmt))
+    parse_source ~recover:true (Source.of_seq chunks)
+      (program (recovering ~sync:skip_stmt ~hole:SHole stmt))
   in
   Alcotest.(check string)
     "value" "Ok [Let(x,1); <hole>; Let(z,3); <hole>]" (show_list pp_stmt r);
-  Alcotest.check errs "errors" grammar2_errors (errors d);
-  Alcotest.(check (list string)) "rendered" grammar2_renders (renders ~input d)
+  Alcotest.check errs "errors" grammar2_errors (errors ());
+  Alcotest.(check (list string)) "rendered" grammar2_renders (renders ~input ())
 
 let any_elem () =
   or_ int_elem
@@ -284,12 +299,11 @@ let any_elem () =
 
 let test_stale_failure () =
   let run input =
-    let d = Diagnostics.create () in
     let r =
-      parse ~diagnostics:d input
-        (array (recovering d ~sync:skip_elem ~hole:Hole any_elem))
+      parse ~recover:true input
+        (array (recovering ~sync:skip_elem ~hole:Hole any_elem))
     in
-    (show_list pp_elt r, errors d)
+    (show_list pp_elt r, errors ())
   in
   let case input value errors =
     Alcotest.(check (pair string errs)) input (value, errors) (run input)
@@ -412,13 +426,12 @@ let test_success_keeps_failures () =
     (show_error (parse "12x" wrapped))
 
 let test_failure_restores () =
-  let d = Diagnostics.create () in
   let r =
-    parse ~diagnostics:d "ab" (fun () ->
+    parse ~recover:true "ab" (fun () ->
         let e =
           capture (fun () ->
               ignore (char 'a');
-              warn d "inside";
+              warn (Note "inside");
               ignore (char 'b');
               char 'c'
           )
@@ -435,7 +448,9 @@ let test_failure_restores () =
   | _ ->
       Alcotest.fail "expected Error at 2, position 0"
   );
-  Alcotest.(check int) "diagnostics rolled back" 0 (Diagnostics.length d)
+  Alcotest.(check int)
+    "diagnostics rolled back" 0
+    (List.length (get_diagnostics ()))
 
 let test_failure_forgotten () =
   Alcotest.(check string)
@@ -578,10 +593,9 @@ let test_default_keeps_rewind_point () =
     (Ok (0, "abcd"))
     (retried commit);
   let recovered advance =
-    let d = Diagnostics.create () in
     let seen = ref [] in
     let statement () =
-      recover d
+      recover
         ~sync:(fun () ->
           seen := position () :: !seen;
           skip_while (fun c -> c <> ';');
@@ -589,7 +603,7 @@ let test_default_keeps_rewind_point () =
         )
         (fun () ->
           ignore
-            (recover d
+            (recover
                ~sync:(fun () -> skip_while (fun c -> c <> ',' && c <> ';'))
                (fun () -> literal "ab")
                ignore
@@ -602,11 +616,11 @@ let test_default_keeps_rewind_point () =
         ignore
     in
     let r =
-      parse ~diagnostics:d "ab,cd;xx,cd?ab,cd;ab,c;" (fun () ->
+      parse ~recover:true "ab,cd;xx,cd?ab,cd;ab,c;" (fun () ->
           List.length (many statement ())
       )
     in
-    (Result.map_error error_message r, List.rev !seen, errors d)
+    (Result.map_error error_message r, List.rev !seen, errors ())
   in
   let output =
     Alcotest.(triple (result int string) (list int) (list (pair int string)))
@@ -698,13 +712,12 @@ let test_release_cut_passes_capture () =
     (run (fun body -> capture (fun () -> capture ~release:true body)))
 
 let test_release_moves_rewind_point () =
-  let d = Diagnostics.create () in
   let body cell advance () =
-    warn d "before";
+    warn (Note "before");
     Ref.set cell 1;
     literal "ab";
     advance ();
-    warn d "after";
+    warn (Note "after");
     Ref.set cell 2;
     literal "cd";
     char '!'
@@ -712,14 +725,12 @@ let test_release_moves_rewind_point () =
   let run ?release advance =
     let cell = Ref.create 0 in
     let r =
-      parse ~diagnostics:d ~consume:`Partial "abcd?" (fun () ->
+      parse ~recover:true ~consume:`Partial "abcd?" (fun () ->
           let r = capture ?release (body cell advance) in
           (show_error r, position (), Ref.get cell)
       )
     in
-    ( Result.get_ok r,
-      List.map (fun (e : _ Diagnostics.entry) -> e.value) (Diagnostics.to_list d)
-    )
+    (Result.get_ok r, notes ())
   in
   let outcome = Alcotest.(pair (triple string int int) (list string)) in
   let failure = "Error at 4: expected '!', found '?'" in
@@ -779,11 +790,10 @@ let test_release_cut_moves_outer_captures () =
 
 let test_release_recover_syncs_from_commit () =
   let run ?release () =
-    let d = Diagnostics.create () in
     let seen = ref (-1) in
     let r =
-      parse ~diagnostics:d ~consume:`Partial "ab?;z" (fun () ->
-          recover ?release d
+      parse ~recover:true ~consume:`Partial "ab?;z" (fun () ->
+          recover ?release
             ~sync:(fun () ->
               seen := position ();
               skip_while (fun c -> c <> ';')
@@ -797,7 +807,7 @@ let test_release_recover_syncs_from_commit () =
           position ()
       )
     in
-    (Result.map_error error_message r, !seen, entries d)
+    (Result.map_error error_message r, !seen, entries ())
   in
   let outcome = Alcotest.(triple (result int string) int errs) in
   let entry = [ (2, "expected '!', found '?'") ] in
@@ -807,9 +817,8 @@ let test_release_recover_syncs_from_commit () =
     (run ())
 
 let test_inside_or () =
-  let d = Diagnostics.create () in
   let r =
-    parse ~diagnostics:d "a1" (fun () ->
+    parse ~recover:true "a1" (fun () ->
         or_
           (fun () ->
             ( match
@@ -821,7 +830,7 @@ let test_inside_or () =
             | Ok _ ->
                 ()
             | Error e ->
-                warn d e
+                warn (Recovered e)
             );
             char 'z'
           )
@@ -831,31 +840,27 @@ let test_inside_or () =
   in
   Alcotest.(check string)
     "error" "Error at 0: expected 'y' or 'z', found 'a1'" (show_error r);
-  Alcotest.(check int) "diagnostics" 0 (Diagnostics.length d)
+  Alcotest.(check int) "diagnostics" 0 (List.length (get_diagnostics ()))
 
 let test_inside_many () =
-  let d = Diagnostics.create () in
   let r =
-    parse ~diagnostics:d "1 ? 3"
+    parse ~recover:true "1 ? 3"
       (many (fun () ->
            ws ();
-           recovering d
-             ~sync:(fun () -> ignore (char '?'))
-             ~hole:Hole int_elem ()
+           recovering ~sync:(fun () -> ignore (char '?')) ~hole:Hole int_elem ()
        )
       )
   in
   Alcotest.(check string) "value" "Ok [1; <hole>; 3]" (show_list pp_elt r);
-  Alcotest.check errs "errors" [ (2, "expected integer, found '?'") ] (errors d)
+  Alcotest.check errs "errors" [ (2, "expected integer, found '?'") ] (errors ())
 
 let no_sync () = ()
 
 let test_progress_in_many () =
-  let d = Diagnostics.create () in
   let r =
-    parse ~diagnostics:d "1 2 x"
+    parse ~recover:true "1 2 x"
       (many
-         (recovering d ~sync:no_sync ~hole:Hole (fun () ->
+         (recovering ~sync:no_sync ~hole:Hole (fun () ->
               ws ();
               int_elem ()
           )
@@ -863,74 +868,70 @@ let test_progress_in_many () =
       )
   in
   Alcotest.(check string) "value" "Ok [1; 2; <hole>]" (show_list pp_elt r);
-  Alcotest.check errs "errors" [ (4, "expected integer, found 'x'") ] (errors d)
+  Alcotest.check errs "errors" [ (4, "expected integer, found 'x'") ] (errors ())
 
-let ws_int_many d =
+let ws_int_many =
   many (fun () ->
       ws ();
-      recovering d ~sync:no_sync ~hole:Hole int_elem ()
+      recovering ~sync:no_sync ~hole:Hole int_elem ()
   )
 
 let test_progress_whole_character () =
   let input = "1 2 \xc3\xa9 3" in
-  let d = Diagnostics.create () in
-  let r = parse ~diagnostics:d input (ws_int_many d) in
+  let r = parse ~recover:true input ws_int_many in
   Alcotest.(check string) "value" "Ok [1; 2; <hole>; 3]" (show_list pp_elt r);
   Alcotest.check errs "errors"
     [ (4, "expected integer, found '\xc3\xa9'") ]
-    (errors d);
-  let d = Diagnostics.create () in
+    (errors ());
   let r =
-    parse_source ~diagnostics:d
+    parse_source ~recover:true
       (Source.of_seq (Seq.map (String.make 1) (String.to_seq input)))
-      (ws_int_many d)
+      ws_int_many
   in
   Alcotest.(check string)
     "streaming value" "Ok [1; 2; <hole>; 3]" (show_list pp_elt r);
   Alcotest.(check (list int))
     "streaming error positions" [ 4 ]
-    (List.map fst (errors d))
+    (List.map fst (errors ()))
 
 let test_progress_invalid_byte () =
   List.iter
     (fun input ->
-      let d = Diagnostics.create () in
-      let r = parse ~diagnostics:d input (ws_int_many d) in
+      let r = parse ~recover:true input ws_int_many in
       Alcotest.(check string)
         (String.escaped input ^ ": value")
         "Ok [1; <hole>; 3]" (show_list pp_elt r);
       Alcotest.(check (list int))
         (String.escaped input ^ ": error positions")
         [ 2 ]
-        (List.map fst (errors d))
+        (List.map fst (errors ()))
     )
     [ "1 \xff 3"; "1 \xc3 3"; "1 \x80 3" ]
 
 let test_progress_skips_past_error () =
-  let d = Diagnostics.create () in
   let r =
-    parse ~diagnostics:d "let x = 1; let y = ; let z = 3;"
-      (program (recovering d ~sync:no_sync ~hole:SHole stmt))
+    parse ~recover:true "let x = 1; let y = ; let z = 3;"
+      (program (recovering ~sync:no_sync ~hole:SHole stmt))
   in
   Alcotest.(check string)
     "value" "Ok [Let(x,1); <hole>; Let(z,3)]" (show_list pp_stmt r);
-  Alcotest.check errs "errors" [ (19, "expected integer, found ';'") ] (errors d)
+  Alcotest.check errs "errors"
+    [ (19, "expected integer, found ';'") ]
+    (errors ())
 
 let test_progress_to_end () =
-  let d = Diagnostics.create () in
   let r =
-    parse ~diagnostics:d "let x = 1; let y = 2"
-      (program (recovering d ~sync:no_sync ~hole:SHole stmt))
+    parse ~recover:true "let x = 1; let y = 2"
+      (program (recovering ~sync:no_sync ~hole:SHole stmt))
   in
   Alcotest.(check string)
     "value" "Error at 20: expected ';', found end of input" (show_list pp_stmt r);
-  Alcotest.check errs "errors" [] (errors d)
+  Alcotest.check errs "errors" [] (errors ())
 
 let test_end_of_input () =
   let same input p_plain p_recover =
-    let d = Diagnostics.create () in
     let plain = parse input p_plain in
-    let recovered = parse ~diagnostics:d input (p_recover d) in
+    let recovered = parse ~recover:true input p_recover in
     Alcotest.(check string)
       (input ^ ": same result") (show_list pp_elt plain)
       (show_list pp_elt recovered);
@@ -940,39 +941,35 @@ let test_end_of_input () =
     | _ ->
         ()
     );
-    Alcotest.check errs (input ^ ": no errors") [] (errors d)
+    Alcotest.check errs (input ^ ": no errors") [] (errors ())
   in
-  same "[1, " (array int_elem) (fun d ->
-      array (recovering d ~sync:skip_elem ~hole:Hole int_elem)
-  );
+  same "[1, " (array int_elem)
+    (array (recovering ~sync:skip_elem ~hole:Hole int_elem));
   same "1 2 "
     (many (fun () ->
          ws ();
          int_elem ()
      )
     )
-    (fun d ->
-      many (fun () ->
-          ws ();
-          recovering d ~sync:no_sync ~hole:Hole int_elem ()
-      )
+    (many (fun () ->
+         ws ();
+         recovering ~sync:no_sync ~hole:Hole int_elem ()
+     )
     );
-  let d = Diagnostics.create () in
   Alcotest.(check string)
     "parser that succeeds at the end" "Ok [7]"
     (show_list pp_elt
-       (parse ~diagnostics:d "" (fun () ->
-            [ recover d ~sync:no_sync (fun () -> Int 7) (fun _ -> Hole) ]
+       (parse ~recover:true "" (fun () ->
+            [ recover ~sync:no_sync (fun () -> Int 7) (fun _ -> Hole) ]
         )
        )
     )
 
 let test_from_before_start () =
-  let d = Diagnostics.create () in
   let r =
-    parse ~diagnostics:d ~consume:`Partial "xyz!" (fun () ->
+    parse ~recover:true ~consume:`Partial "xyz!" (fun () ->
         ignore (char 'x');
-        recover d ~sync:no_sync
+        recover ~sync:no_sync
           (fun () ->
             ignore (char 'y');
             fail ~from:0 "bad"
@@ -984,12 +981,12 @@ let test_from_before_start () =
   Alcotest.(check (result int string))
     "position after recover" (Ok 2)
     (Result.map_error error_message r);
-  Alcotest.check errs "entries" [ (0, "bad") ] (entries d)
+  Alcotest.check errs "entries" [ (0, "bad") ] (entries ())
 
-let test_wrong_collector () =
+let test_recover_false () =
   let calls = ref 0 in
-  let p d () =
-    recover d
+  let p () =
+    recover
       ~keep:(fun e _ ->
         incr calls;
         [ e ]
@@ -997,25 +994,33 @@ let test_wrong_collector () =
       ~sync:no_sync integer
       (fun _ -> 0)
   in
-  let d = Diagnostics.create () in
   let same name run =
     List.iter
       (fun input ->
+        let expected = show_error (parse input integer) in
+        let got = show_error (run input) in
+        let recorded = List.length (get_diagnostics ()) in
         Alcotest.(check string)
           (name ^ ", " ^ input ^ ": same as without recover")
-          (show_error (parse input integer))
-          (show_error (run input));
+          expected got;
         Alcotest.(check int) (name ^ ": keep not called") 0 !calls;
-        Alcotest.(check int)
-          (name ^ ": nothing recorded")
-          0 (Diagnostics.length d)
+        Alcotest.(check int) (name ^ ": nothing recorded") 0 recorded
       )
       [ "1"; "?"; "1?" ]
   in
-  same "no collector" (fun input -> parse input (p d));
-  same "other collector" (fun input ->
-      parse ~diagnostics:(Diagnostics.create ()) input (p d)
-  )
+  same "default" (fun input -> parse input p);
+  same "~recover:false" (fun input -> parse ~recover:false input p);
+  let r =
+    parse ~recover:false "?" (fun () ->
+        warn (Note "kept");
+        p ()
+    )
+  in
+  Alcotest.(check string)
+    "warn records with ~recover:false, value"
+    "Error at 0: expected integer, found '?'" (show_error r);
+  Alcotest.(check (list string))
+    "warn records with ~recover:false" [ "kept" ] (notes ())
 
 let test_failure_at_end () =
   let paren () =
@@ -1032,11 +1037,10 @@ let test_failure_at_end () =
     Hole
   in
   let same input p =
-    let d = Diagnostics.create () in
     let plain = parse input p in
     let recovered =
-      parse ~diagnostics:d input (fun () ->
-          recover d ~sync:no_sync p (fun _ -> Hole)
+      parse ~recover:true input (fun () ->
+          recover ~sync:no_sync p (fun _ -> Hole)
       )
     in
     Alcotest.(check string)
@@ -1049,14 +1053,13 @@ let test_failure_at_end () =
     | _ ->
         Alcotest.fail (input ^ ": expected a failure")
     );
-    Alcotest.check errs (input ^ ": no errors") [] (errors d)
+    Alcotest.check errs (input ^ ": no errors") [] (errors ())
   in
   same "(2" paren;
   same "(" paren;
-  let d = Diagnostics.create () in
   let r =
-    parse ~diagnostics:d "\"abc" (fun () ->
-        recover d
+    parse ~recover:true "\"abc" (fun () ->
+        recover
           ~sync:(fun () -> skip_while (fun _ -> true))
           unfinished
           (fun _ -> Hole)
@@ -1066,22 +1069,20 @@ let test_failure_at_end () =
     "an error that starts before the end is recovered" "Ok" (show_error r);
   Alcotest.check errs "recorded at its start"
     [ (0, "unfinished string") ]
-    (errors d);
-  let d = Diagnostics.create () in
+    (errors ());
   let r =
-    parse ~diagnostics:d "(2]" (fun () ->
-        recover d ~sync:no_sync paren (fun _ -> Hole)
+    parse ~recover:true "(2]" (fun () ->
+        recover ~sync:no_sync paren (fun _ -> Hole)
     )
   in
   Alcotest.(check string)
     "a failure before the end is recovered" "Ok" (show_error r);
-  Alcotest.check errs "recorded" [ (2, "expected ')', found ']'") ] (errors d)
+  Alcotest.check errs "recorded" [ (2, "expected ')', found ']'") ] (errors ())
 
 let test_failure_in_sync_or_hole () =
-  let d = Diagnostics.create () in
   let r =
-    parse ~diagnostics:d "?x" (fun () ->
-        recover d ~sync:(fun () -> ignore (char ';')) integer (fun _ -> 0)
+    parse ~recover:true "?x" (fun () ->
+        recover ~sync:(fun () -> ignore (char ';')) integer (fun _ -> 0)
     )
   in
   Alcotest.(check string)
@@ -1089,27 +1090,23 @@ let test_failure_in_sync_or_hole () =
     (show_error r);
   Alcotest.check errs "entry stays"
     [ (0, "expected integer, found '?'") ]
-    (errors d);
+    (errors ());
   let r =
-    parse ~diagnostics:d "?x" (fun () ->
-        recover d ~sync:skip_elem integer (fun _ -> fail "no hole")
+    parse ~recover:true "?x" (fun () ->
+        recover ~sync:skip_elem integer (fun _ -> fail "no hole")
     )
   in
   Alcotest.(check string)
     "hole failure is reported" "Error at 2: no hole" (show_error r);
   Alcotest.check errs "entry stays after hole failure"
     [ (0, "expected integer, found '?'") ]
-    (errors d);
+    (errors ());
   let r =
-    parse ~diagnostics:d "?x" (fun () ->
+    parse ~recover:true "?x" (fun () ->
         or_
           (fun () ->
             string_of_int
-              (recover d
-                 ~sync:(fun () -> ignore (char ';'))
-                 integer
-                 (fun _ -> 0)
-              )
+              (recover ~sync:(fun () -> ignore (char ';')) integer (fun _ -> 0))
           )
           (fun () ->
             literal "?x";
@@ -1119,16 +1116,15 @@ let test_failure_in_sync_or_hole () =
     )
   in
   Alcotest.(check string) "other branch" "Ok" (show_error r);
-  Alcotest.check errs "entry removed with the branch" [] (errors d)
+  Alcotest.check errs "entry removed with the branch" [] (errors ())
 
 let test_rollback () =
-  let d = Diagnostics.create () in
   let r =
-    parse ~diagnostics:d "a1" (fun () ->
+    parse ~recover:true "a1" (fun () ->
         or_
           (fun () ->
             ignore
-              (recover d ~sync:no_sync
+              (recover ~sync:no_sync
                  (fun () ->
                    ignore (char 'a');
                    char 'b'
@@ -1147,8 +1143,8 @@ let test_rollback () =
     )
   in
   Alcotest.(check string)
-    "the alternative runs as without a collector" "Ok" (show_error r);
-  Alcotest.check errs "the entry is rolled back" [] (errors d)
+    "the alternative runs as with ~recover:false" "Ok" (show_error r);
+  Alcotest.check errs "the entry is rolled back" [] (errors ())
 
 let lost_input = "x = 1\nprint(\"hi)\n"
 
@@ -1164,17 +1160,17 @@ let lost_string () =
 
 let to_line_end () = skip_while (fun c -> c <> '\n')
 
-let lost_argument d ~pos () =
+let lost_argument ~pos () =
   match capture lost_string with
   | Ok () ->
       ()
   | Error e ->
-      warn ~pos:(pos e) d e;
+      warn ~pos:(pos e) (Recovered e);
       to_line_end ()
 
-let lost_call d ~pos () =
+let lost_call ~pos () =
   literal "print(";
-  lost_argument d ~pos ();
+  lost_argument ~pos ();
   ignore (char ')')
 
 let lost_top statement () =
@@ -1186,39 +1182,33 @@ let at_start (e : error) = e.range.start
 
 let show_entries l =
   List.map
-    (fun { Diagnostics.pos; value = (e : error) } ->
-      (pos, (e.range.start, error_message e))
-    )
-    l
+    (fun (pos, (e : error)) -> (pos, (e.range.start, error_message e)))
+    (recovered_entries l)
 
-let entries d = show_entries (Diagnostics.to_list d)
-let values d = List.map (fun x -> x.Diagnostics.value) (Diagnostics.to_list d)
+let entries () = show_entries (get_diagnostics ())
+let values () = List.map snd (recovered ())
 let entry_list = Alcotest.(list (pair int (pair int string)))
 let unfinished = (12, "unfinished string")
 let no_closer = (16, "expected ')', found '\\n'")
 
 let test_inner_error_removed () =
-  let d = Diagnostics.create () in
   let run statement =
-    let r = parse ~diagnostics:d lost_input (lost_top statement) in
+    let r = parse ~recover:true lost_input (lost_top statement) in
     Alcotest.(check string) "value" "Ok" (show_error r);
-    errors d
+    errors ()
   in
   Alcotest.check errs "the inner error stays when the construct succeeds"
     [ unfinished ]
     (run (fun () ->
          literal "print(";
-         lost_argument d ~pos:at_start ()
+         lost_argument ~pos:at_start ()
      )
     );
   Alcotest.check errs "recover keeps only the outer error" [ no_closer ]
-    (run (fun () ->
-         recover d ~sync:to_line_end (lost_call d ~pos:at_start) ignore
-     )
-    );
+    (run (fun () -> recover ~sync:to_line_end (lost_call ~pos:at_start) ignore));
   Alcotest.check errs "capture removes the inner error" []
     (run (fun () ->
-         match capture (lost_call d ~pos:at_start) with
+         match capture (lost_call ~pos:at_start) with
          | Ok () ->
              ()
          | Error _ ->
@@ -1228,7 +1218,6 @@ let test_inner_error_removed () =
 
 let test_nested_recovery_removed () =
   let input = "let a = [1, ?] let b = [2];" in
-  let d = Diagnostics.create () in
   let arr_stmt () =
     context "statement" (fun () ->
         literal "let";
@@ -1238,32 +1227,31 @@ let test_nested_recovery_removed () =
         ws ();
         ignore (char '=');
         ws ();
-        let xs = array (recovering d ~sync:skip_elem ~hole:Hole int_elem) () in
+        let xs = array (recovering ~sync:skip_elem ~hole:Hole int_elem) () in
         ws ();
         ignore (char ';');
         xs
     )
   in
   let r =
-    parse ~diagnostics:d input
-      (program (recovering d ~sync:skip_stmt ~hole:[ Hole ] arr_stmt))
+    parse ~recover:true input
+      (program (recovering ~sync:skip_stmt ~hole:[ Hole ] arr_stmt))
   in
   Alcotest.(check string)
     "value" "Ok [[<hole>]]"
     (show_list (fun xs -> "[" ^ String.concat "; " (List.map pp_elt xs) ^ "]") r);
   Alcotest.check errs "only the outer error stays"
     [ (15, "expected ';', found 'let'") ]
-    (errors d)
+    (errors ())
 
 let test_inside_look_ahead () =
-  let d = Diagnostics.create () in
   let r =
-    parse ~diagnostics:d "ab" (fun () ->
+    parse ~recover:true "ab" (fun () ->
         let inner =
           look_ahead (fun () ->
               let ok = capture (fun () -> char 'a') in
               let ko = capture (fun () -> char 'x') in
-              (match ko with Error e -> warn d e | Ok _ -> ());
+              (match ko with Error e -> warn (Recovered e) | Ok _ -> ());
               (ok, ko)
           )
         in
@@ -1283,10 +1271,9 @@ let test_inside_look_ahead () =
   | _ ->
       Alcotest.fail "expected (Ok 'a', Error _) at position 0"
   );
-  Alcotest.(check int) "diagnostics" 0 (Diagnostics.length d)
+  Alcotest.(check int) "diagnostics" 0 (List.length (get_diagnostics ()))
 
 let test_nested () =
-  let d = Diagnostics.create () in
   let inner () =
     context "inner" (fun () ->
         ignore (char 'a');
@@ -1300,7 +1287,7 @@ let test_nested () =
         | Ok _ ->
             ()
         | Error e ->
-            warn d e;
+            warn (Recovered e);
             ignore (char 'a')
         );
         char last
@@ -1308,7 +1295,7 @@ let test_nested () =
   in
   let ctxs (e : error) = List.map (fun (c : context) -> c.name) e.contexts in
   let r1 =
-    parse ~consume:`Partial ~diagnostics:d "(ax)" (fun () ->
+    parse ~consume:`Partial ~recover:true "(ax)" (fun () ->
         capture (outer ~last:')')
     )
   in
@@ -1320,11 +1307,13 @@ let test_nested () =
   | _ ->
       Alcotest.fail "expected outer Error"
   );
-  Alcotest.(check int) "inner entry rolled back" 0 (Diagnostics.length d);
-  let r2 = parse ~diagnostics:d "(ax" (fun () -> capture (outer ~last:'x')) in
+  Alcotest.(check int)
+    "inner entry rolled back" 0
+    (List.length (get_diagnostics ()));
+  let r2 = parse ~recover:true "(ax" (fun () -> capture (outer ~last:'x')) in
   (match r2 with Ok (Ok 'x') -> () | _ -> Alcotest.fail "expected outer Ok");
-  match Diagnostics.to_list d with
-  | [ { value = e; _ } ] ->
+  match recovered () with
+  | [ (_, e) ] ->
       Alcotest.(check string)
         "inner error" "expected 'b', found 'x'" (error_message e);
       Alcotest.(check (list string))
@@ -1427,30 +1416,29 @@ let one_byte_reads input =
   Source.of_seq (Seq.map (String.make 1) (String.to_seq input))
 
 let test_recover_record () =
-  let d = Diagnostics.create () in
   let seen = ref [] in
-  let keep_inner (e : error Diagnostics.entry) inner =
-    seen := (e.pos, error_message e.value) :: !seen;
+  let keep_inner (e : diagnostic_entry) inner =
+    seen := (e.pos, recovered_message e) :: !seen;
     if inner = [] then
       [ e ]
     else
       inner
   in
   let statement ?keep () =
-    recover ?keep d ~sync:to_line_end (lost_call d ~pos:at_start) ignore
+    recover ?keep ~sync:to_line_end (lost_call ~pos:at_start) ignore
   in
   let run ?(source = false) ?keep () =
     seen := [];
     let r =
       if source then
-        parse_source ~diagnostics:d
+        parse_source ~recover:true
           (one_byte_reads lost_input)
           (lost_top (statement ?keep))
       else
-        parse ~diagnostics:d lost_input (lost_top (statement ?keep))
+        parse ~recover:true lost_input (lost_top (statement ?keep))
     in
     Alcotest.(check string) "value" "Ok" (show_error r);
-    entries d
+    entries ()
   in
   Alcotest.check entry_list "default records only the failure"
     [ (16, no_closer) ]
@@ -1466,28 +1454,27 @@ let test_recover_record () =
     (run ~keep:(fun _ _ -> []) ())
 
 let test_recover_record_scope () =
-  let d = Diagnostics.create () in
   let seen = ref [] in
   let r =
-    parse ~diagnostics:d "a" (fun () ->
-        warn d (note "before");
-        recover d
+    parse ~recover:true "a" (fun () ->
+        warn (Recovered (note "before"));
+        recover
           ~keep:(fun _ inner ->
-            seen := List.map (fun x -> error_message x.Diagnostics.value) inner;
+            seen := List.map recovered_message inner;
             []
           )
           ~sync:no_sync
           (fun () ->
-            warn d (note "inside");
+            warn (Recovered (note "inside"));
             ignore
               (optional
                  (fun () ->
-                   warn d (note "branch");
+                   warn (Recovered (note "branch"));
                    char 'b'
                  )
                  ()
               );
-            warn d (note "inside 2");
+            warn (Recovered (note "inside 2"));
             ignore (char 'b')
           )
           ignore
@@ -1498,14 +1485,13 @@ let test_recover_record_scope () =
     "only the entries of the failed parser" [ "inside"; "inside 2" ] !seen;
   Alcotest.(check (list string))
     "failure removes the entries" [ "before" ]
-    (List.map error_message (values d))
+    (List.map error_message (values ()))
 
 let test_recover_record_order () =
-  let d = Diagnostics.create () in
   let seen = ref [] in
   let r =
-    parse ~diagnostics:d ~consume:`Partial "abc?" (fun () ->
-        recover d
+    parse ~recover:true ~consume:`Partial "abc?" (fun () ->
+        recover
           ~keep:(fun _ inner ->
             seen := show_entries inner;
             []
@@ -1513,9 +1499,9 @@ let test_recover_record_order () =
           ~sync:(fun () -> ())
           (fun () ->
             ignore (char 'a');
-            warn d (note "first");
+            warn (Recovered (note "first"));
             ignore (char 'b');
-            warn ~pos:0 d (note "second");
+            warn ~pos:0 (Recovered (note "second"));
             ignore (char 'c');
             ignore (char '!')
           )
@@ -1528,26 +1514,25 @@ let test_recover_record_order () =
     !seen
 
 let test_recover_record_release () =
-  let d = Diagnostics.create () in
   let seen = ref [] in
   let run ?keep () =
     let r =
-      parse ~diagnostics:d ~consume:`Partial "ab?;" (fun () ->
-          recover ~release:true ?keep d
+      parse ~recover:true ~consume:`Partial "ab?;" (fun () ->
+          recover ~release:true ?keep
             ~sync:(fun () -> skip_while (fun c -> c <> ';'))
             (fun () ->
               ignore (char 'a');
-              warn d (note "before");
+              warn (Recovered (note "before"));
               commit ();
               ignore (char 'b');
-              warn d (note "after");
+              warn (Recovered (note "after"));
               ignore (char '!')
             )
             ignore
       )
     in
     Alcotest.(check string) "value" "Ok" (show_error r);
-    entries d
+    entries ()
   in
   Alcotest.check entry_list "default"
     [ (1, (1, "before")); (2, (2, "expected '!', found '?'")) ]
@@ -1600,15 +1585,14 @@ let test_outer_false () =
         (kind ^ ": capture ~contexts:`Inner")
         [ "inner" ]
         (captured (capture ~contexts:`Inner) p);
-      let d = Diagnostics.create () in
       let recovered contexts =
         let r =
-          parse ~consume:`Partial ~diagnostics:d "(ax" (fun () ->
-              in_outer (fun () -> recover ?contexts d ~sync:ignore p ignore) ()
+          parse ~consume:`Partial ~recover:true "(ax" (fun () ->
+              in_outer (fun () -> recover ?contexts ~sync:ignore p ignore) ()
           )
         in
         Alcotest.(check string) (kind ^ ": value") "Ok" (show_error r);
-        List.concat_map names (values d)
+        List.concat_map names (values ())
       in
       Alcotest.check ctx
         (kind ^ ": recover default")
@@ -1620,7 +1604,6 @@ let test_outer_false () =
     [ ("expected", inner_expected); ("fail", inner_fail) ]
 
 let issue_62_render contexts =
-  let d = Diagnostics.create () in
   let is_letter c = c >= 'a' && c <= 'z' in
   let statement () =
     ws ();
@@ -1633,7 +1616,7 @@ let issue_62_render contexts =
       (fun () ->
         ws ();
         ignore (look_ahead (fun () -> satisfy ~label:"statement" is_letter));
-        recover ?contexts d
+        recover ?contexts
           ~sync:(fun () ->
             skip_while (fun c -> c <> ';' && c <> '}');
             ignore (optional (fun () -> char ';') ())
@@ -1660,11 +1643,9 @@ let issue_62_render contexts =
     )
   in
   let input = "call(fn {\n  a;\n  b;\n  c;\n  d d;\n})" in
-  match parse ~diagnostics:d input call with
+  match parse ~recover:true input call with
   | Ok () ->
-      List.map
-        (fun { Diagnostics.value = e; _ } -> render_error ~source:input e)
-        (Diagnostics.to_list d)
+      List.map (fun (_, e) -> render_error ~source:input e) (recovered ())
   | Error e ->
       [ render_error ~source:input e ]
 
@@ -1688,11 +1669,10 @@ let test_outer_false_render () =
     (issue_62_render (Some `Inner))
 
 let test_recover_record_nested () =
-  let d = Diagnostics.create () in
   let seen = ref [] in
   let r =
-    parse ~diagnostics:d ~consume:`Partial "a?b?" (fun () ->
-        recover d
+    parse ~recover:true ~consume:`Partial "a?b?" (fun () ->
+        recover
           ~keep:(fun _ inner ->
             seen := show_entries inner;
             []
@@ -1700,7 +1680,7 @@ let test_recover_record_nested () =
           ~sync:(fun () -> ())
           (fun () ->
             ignore (char 'a');
-            recover d ~sync:(fun () -> ()) (fun () -> ignore (char '!')) ignore;
+            recover ~sync:(fun () -> ()) (fun () -> ignore (char '!')) ignore;
             ignore (char 'b');
             ignore (char '!')
           )
@@ -1713,11 +1693,10 @@ let test_recover_record_nested () =
     !seen
 
 let test_recover_record_not_called () =
-  let d = Diagnostics.create () in
   let calls = ref 0 in
   let r =
-    parse ~diagnostics:d "ab" (fun () ->
-        recover d
+    parse ~recover:true "ab" (fun () ->
+        recover
           ~keep:(fun e _ ->
             incr calls;
             [ e ]
@@ -1734,9 +1713,9 @@ let test_recover_record_not_called () =
   Alcotest.(check int) "not called on success" 0 !calls
 
 let test_recover_keep_entries () =
-  let item d () =
+  let item () =
     let v =
-      recover d
+      recover
         ~keep:(fun e _ -> [ e; e ])
         ~sync:ignore
         (fun () -> char 'a')
@@ -1746,26 +1725,24 @@ let test_recover_keep_entries () =
     v
   in
   let run input =
-    let d = Diagnostics.create () in
     let r =
-      parse ~consume:`Partial ~diagnostics:d input (fun () ->
-          String.of_seq (List.to_seq (many (item d) ()))
+      parse ~consume:`Partial ~recover:true input (fun () ->
+          String.of_seq (List.to_seq (many item ()))
       )
     in
     ( (match r with Ok s -> "Ok " ^ s | Error e -> error_message e),
-      Diagnostics.length d
+      List.length (get_diagnostics ())
     )
   in
   Alcotest.(check (pair string int))
     "the entries that keep returns are recorded" ("Ok H", 2) (run "x;");
   Alcotest.(check (pair string int))
     "a step that goes back removes them" ("Ok ", 0) (run "x");
-  let d = Diagnostics.create () in
   Alcotest.(check string)
     "an exception from keep leaves the parse" "raised Exit"
     ( match
-        parse ~diagnostics:d "x" (fun () ->
-            recover d
+        parse ~recover:true "x" (fun () ->
+            recover
               ~keep:(fun _ _ -> raise Exit)
               ~sync:ignore
               (fun () -> char 'a')
@@ -1804,12 +1781,11 @@ let test_outer_false_release () =
     "capture: inner contexts, back at the commit"
     (Ok ([ "inner" ], 2))
     (Result.map_error error_message captured);
-  let d = Diagnostics.create () in
   let r =
-    parse ~consume:`Partial ~diagnostics:d "(ax" (fun () ->
+    parse ~consume:`Partial ~recover:true "(ax" (fun () ->
         in_outer
           (fun () ->
-            recover ~release:true ~contexts:`Inner d ~sync:ignore parser ignore
+            recover ~release:true ~contexts:`Inner ~sync:ignore parser ignore
           )
           ()
     )
@@ -1817,7 +1793,7 @@ let test_outer_false_release () =
   Alcotest.(check string) "value" "Ok" (show_error r);
   Alcotest.(check (list (list string)))
     "recover: inner contexts" [ [ "inner" ] ]
-    (List.map names (values d))
+    (List.map names (values ()))
 
 let kind_name = function
   | Ok _ ->
@@ -1926,29 +1902,25 @@ let test_guard_read_raises () =
   let cases =
     [
       ( "recover",
-        fun d ->
-          in_capture (fun () ->
-              recover d ~sync:ignore two_then_fail (fun _ -> ())
-          )
+        in_capture (fun () -> recover ~sync:ignore two_then_fail (fun _ -> ()))
       );
     ]
   in
   List.iter
     (fun (name, p) ->
-      let d = Diagnostics.create () in
       Alcotest.(check string)
         (name ^ ": window exceeded in the guard")
         "Error backtrack window of 2 bytes exceeded"
         (outcome (fun () ->
-             parse_source ~backtrack_window:2 ~diagnostics:d (byte_reads "abcd")
-               (p d)
+             parse_source ~backtrack_window:2 ~recover:true (byte_reads "abcd")
+               p
          )
         );
       Alcotest.(check string)
         (name ^ ": read raises in the guard")
         "Io"
         (outcome (fun () ->
-             parse_source ~diagnostics:d (byte_reads ~fail_at:2 "abcd") (p d)
+             parse_source ~recover:true (byte_reads ~fail_at:2 "abcd") p
          )
         )
     )
@@ -1956,9 +1928,9 @@ let test_guard_read_raises () =
 
 let test_jump_read_raises () =
   let input = String.make 50 'a' in
-  let body d () =
+  let body () =
     ignore (take 2);
-    recover d ~sync:ignore
+    recover ~sync:ignore
       (fun () ->
         let p = position () in
         fail ~from:(p + 20) ~upto:(p + 21) "ahead"
@@ -1966,10 +1938,7 @@ let test_jump_read_raises () =
       ignore;
     position ()
   in
-  let d = Diagnostics.create () in
-  ( match
-      parse_source ~diagnostics:d (byte_reads ~fail_at:10 input) (body d)
-    with
+  ( match parse_source ~recover:true (byte_reads ~fail_at:10 input) body with
   | exception Io ->
       ()
   | exception exn ->
@@ -1977,11 +1946,10 @@ let test_jump_read_raises () =
   | _ ->
       Alcotest.fail "expected Io"
   );
-  let d = Diagnostics.create () in
   let r =
-    parse_source ~diagnostics:d ~consume:`Partial (byte_reads ~fail_at:10 input)
+    parse_source ~recover:true ~consume:`Partial (byte_reads ~fail_at:10 input)
       (fun () ->
-        let p = try body d () with Io -> -1 in
+        let p = try body () with Io -> -1 in
         (p, position ())
     )
   in
@@ -2079,9 +2047,8 @@ let test_streaming_release_commit_in_recognize () =
 
 let test_streaming_nested_release () =
   let run ?release () =
-    let d = Diagnostics.create () in
     let rec statement () =
-      recover ?release d
+      recover ?release
         ~sync:(fun () ->
           skip_while (fun c -> c <> ';' && c <> '}');
           ignore (optional (fun () -> char ';') ())
@@ -2112,11 +2079,11 @@ let test_streaming_nested_release () =
       "input is larger than the window" true
       (String.length input > 4 * 1024);
     let r =
-      parse_source ~backtrack_window:1024 ~diagnostics:d (chunks 64 input)
+      parse_source ~backtrack_window:1024 ~recover:true (chunks 64 input)
         (fun () -> List.length (many statement ())
       )
     in
-    (Result.map_error (fun e -> kind_name (Error e)) r, errors d)
+    (Result.map_error (fun e -> kind_name (Error e)) r, errors ())
   in
   let outcome = Alcotest.(pair (result int string) errs) in
   Alcotest.check outcome "release parses in a small window"
@@ -2127,17 +2094,16 @@ let test_streaming_nested_release () =
     (run ())
 
 let release_state run =
-  let d = Diagnostics.create () in
   let cell = Ref.create 0 in
   let r =
-    parse ~diagnostics:d "x" (fun () ->
-        let v = run d cell in
+    parse ~recover:true "x" (fun () ->
+        let v = run cell in
         ignore (char 'x');
         v
     )
   in
   ( (match r with Ok v -> "Ok " ^ v | Error e -> "Error " ^ error_message e),
-    Diagnostics.length d,
+    List.length (get_diagnostics ()),
     Ref.get cell
   )
 
@@ -2151,24 +2117,24 @@ let test_release_keeps_inner_rewinds () =
     | Ok () ->
         Alcotest.fail "expected a failure"
   in
-  let empty_steps d cell () =
+  let empty_steps cell () =
     String.concat ""
       (many
          (fun () ->
            Ref.set cell 2;
-           warn d warning;
+           warn (Recovered warning);
            cut ();
            ""
          )
          ()
       )
   in
-  let plain = release_state (fun d cell -> empty_steps d cell ()) in
+  let plain = release_state (fun cell -> empty_steps cell ()) in
   Alcotest.check release_outcome "plain many undoes the empty step"
     ("Ok ", 0, 0) plain;
   Alcotest.check release_outcome "capture ~release:true" plain
-    (release_state (fun d cell ->
-         match capture ~release:true (empty_steps d cell) with
+    (release_state (fun cell ->
+         match capture ~release:true (empty_steps cell) with
          | Ok v ->
              v
          | Error _ ->
@@ -2176,25 +2142,24 @@ let test_release_keeps_inner_rewinds () =
      )
     );
   Alcotest.check release_outcome "recover ~release:true" plain
-    (release_state (fun d cell ->
-         recover ~release:true d ~sync:ignore (empty_steps d cell) (fun _ -> "H")
+    (release_state (fun cell ->
+         recover ~release:true ~sync:ignore (empty_steps cell) (fun _ -> "H")
      )
     );
   Alcotest.check release_outcome "list ~sep ~release:true" plain
-    (release_state (fun d cell ->
+    (release_state (fun cell ->
          String.concat ","
            (list ~release:true
               ~sep:(fun () -> ignore (char ','))
-              d
               ~close:(fun () -> false)
-              ~sync:ignore (empty_steps d cell)
+              ~sync:ignore (empty_steps cell)
               (fun _ -> "H")
               ()
            )
      )
     );
   let other = Ref.create 0 in
-  let set_after_cut d cell () =
+  let set_after_cut cell () =
     String.concat ""
       (many
          (fun () ->
@@ -2206,16 +2171,12 @@ let test_release_keeps_inner_rewinds () =
          ()
       )
     ^ string_of_int (Ref.get other)
-    ^
-    ( ignore d;
-      ""
-    )
   in
   Alcotest.check release_outcome
     "a Ref.set after the cut keeps the undo entries"
-    (release_state (fun d cell -> set_after_cut d cell ()))
-    (release_state (fun d cell ->
-         match capture ~release:true (set_after_cut d cell) with
+    (release_state (fun cell -> set_after_cut cell ()))
+    (release_state (fun cell ->
+         match capture ~release:true (set_after_cut cell) with
          | Ok v ->
              v
          | Error _ ->
@@ -2224,12 +2185,12 @@ let test_release_keeps_inner_rewinds () =
     );
   Alcotest.check release_outcome
     "a commit inside many seals many and does not reach the capture"
-    (release_state (fun d cell ->
+    (release_state (fun cell ->
          String.concat ""
            (many
               (fun () ->
                 Ref.set cell 2;
-                warn d warning;
+                warn (Recovered warning);
                 commit ();
                 ""
               )
@@ -2237,14 +2198,14 @@ let test_release_keeps_inner_rewinds () =
            )
      )
     )
-    (release_state (fun d cell ->
+    (release_state (fun cell ->
          match
            capture ~release:true (fun () ->
                String.concat ""
                  (many
                     (fun () ->
                       Ref.set cell 2;
-                      warn d warning;
+                      warn (Recovered warning);
                       commit ();
                       ""
                     )
@@ -2269,11 +2230,11 @@ let test_release_keeps_effects_before_the_cut () =
   in
   Alcotest.check release_outcome "the capture keeps what came before the cut"
     ("Ok E", 1, 3)
-    (release_state (fun d cell ->
+    (release_state (fun cell ->
          match
            capture ~release:true (fun () ->
                Ref.set cell 3;
-               warn d warning;
+               warn (Recovered warning);
                cut ();
                ignore (char 'y');
                "y"
@@ -2341,19 +2302,18 @@ let release_warning () =
       Alcotest.fail "expected a failure"
 
 let after_failure ~release ?(input = "x") body =
-  let d = Diagnostics.create () in
   let cell = Ref.create 0 in
   let w = release_warning () in
   let effects ~warns () =
     Ref.set cell 1;
-    if warns then warn d w;
+    if warns then warn (Recovered w);
     cut ()
   in
   let r =
-    parse ~diagnostics:d ~consume:`Partial input (fun () ->
+    parse ~recover:true ~consume:`Partial input (fun () ->
         match
           capture ~release (fun () ->
-              body d cell effects;
+              body cell effects;
               (fail "after" : unit)
           )
         with
@@ -2364,7 +2324,7 @@ let after_failure ~release ?(input = "x") body =
     )
   in
   ( (match r with Ok v -> v | Error e -> "parse error " ^ error_message e),
-    Diagnostics.length d,
+    List.length (get_diagnostics ()),
     Ref.get cell
   )
 
@@ -2373,21 +2333,21 @@ let test_release_clamps_the_capture () =
     Alcotest.check release_outcome name ("after", 0, 0)
       (after_failure ~release:true body)
   in
-  check "trail: a Ref.set after an empty step is undone" (fun _ cell effects ->
+  check "trail: a Ref.set after an empty step is undone" (fun cell effects ->
       ignore (many (fun () -> effects ~warns:false ()) ());
       Ref.set cell 2
   );
-  check "diagnostics: a warning after an empty step is removed" (fun d _ _ ->
+  check "diagnostics: a warning after an empty step is removed" (fun _ _ ->
       let w = release_warning () in
       ignore
         (many
            (fun () ->
-             warn d w;
+             warn (Recovered w);
              cut ()
            )
            ()
         );
-      warn d w
+      warn (Recovered w)
   )
 
 let test_release_construct_rewinds () =
@@ -2398,9 +2358,9 @@ let test_release_construct_rewinds () =
   in
   let constructs =
     [
-      ("many", fun _ _ effects -> ignore (many (effects ~warns:true) ()));
+      ("many", fun _ effects -> ignore (many (effects ~warns:true) ()));
       ( "fold_left",
-        fun _ _ effects ->
+        fun _ effects ->
           ignore
             (fold_left num
                (fun () ->
@@ -2411,7 +2371,7 @@ let test_release_construct_rewinds () =
             )
       );
       ( "fold_right",
-        fun _ _ effects ->
+        fun _ effects ->
           ignore
             (fold_right num
                (fun () ->
@@ -2421,9 +2381,9 @@ let test_release_construct_rewinds () =
                ()
             )
       );
-      ("sep_by", fun _ _ effects -> ignore (sep_by num (effects ~warns:true) ()));
+      ("sep_by", fun _ effects -> ignore (sep_by num (effects ~warns:true) ()));
       ( "precedence",
-        fun _ _ effects ->
+        fun _ effects ->
           let seen = ref false in
           ignore
             (precedence
@@ -2443,7 +2403,7 @@ let test_release_construct_rewinds () =
             )
       );
       ( "expression",
-        fun _ _ effects ->
+        fun _ effects ->
           ignore
             (expression
                ~operand:(fun () ->
@@ -2462,7 +2422,7 @@ let test_release_construct_rewinds () =
             )
       );
       ( "one_of",
-        fun _ _ effects ->
+        fun _ effects ->
           ignore
             (one_of
                [
@@ -2476,9 +2436,9 @@ let test_release_construct_rewinds () =
             )
       );
       ( "list",
-        fun d _ effects ->
+        fun _ effects ->
           ignore
-            (list ~release:true d
+            (list ~release:true
                ~close:(fun () -> false)
                ~sync:ignore
                (fun () ->
@@ -2492,17 +2452,16 @@ let test_release_construct_rewinds () =
             )
       );
       ( "recover ~release",
-        fun d _ effects ->
-          recover ~release:true d ~sync:ignore
+        fun _ effects ->
+          recover ~release:true ~sync:ignore
             (fun () -> ignore (many (effects ~warns:true) ()))
             ignore
       );
       ( "sep_by_iter",
-        fun _ _ effects ->
-          sep_by_iter num (effects ~warns:true) (fun _ -> ()) ()
+        fun _ effects -> sep_by_iter num (effects ~warns:true) (fun _ -> ()) ()
       );
       ( "take_while_iter",
-        fun _ _ effects ->
+        fun _ effects ->
           ignore
             (many
                (fun () ->
@@ -2531,13 +2490,13 @@ let test_release_construct_rewinds () =
     )
     constructs;
   Alcotest.check release_outcome "require: under a capture, the parser alone"
-    (after_failure ~release:true (fun _ _ effects ->
+    (after_failure ~release:true (fun _ effects ->
          effects ~warns:true ();
          ignore (char 'q')
      )
     )
-    (after_failure ~release:true (fun d _ effects ->
-         require d
+    (after_failure ~release:true (fun _ effects ->
+         require
            (fun () ->
              effects ~warns:true ();
              ignore (char 'q')
@@ -2571,7 +2530,7 @@ let () =
           test_case "progress to the end" `Quick test_progress_to_end;
           test_case "end of input" `Quick test_end_of_input;
           test_case "fail ~from before the start" `Quick test_from_before_start;
-          test_case "wrong collector" `Quick test_wrong_collector;
+          test_case "recover false" `Quick test_recover_false;
           test_case "failure at the end" `Quick test_failure_at_end;
           test_case "failure in sync or hole" `Quick
             test_failure_in_sync_or_hole;

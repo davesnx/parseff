@@ -1,17 +1,18 @@
 open Parseff
 
+type diagnostic += Note of string
+
 let ok_exn = function Ok v -> v | Error e -> Alcotest.fail (render_error e)
 
 let test_ref_kept_after_backtrack () =
   let r = ref 0 in
-  let d = Diagnostics.create () in
   let bump () =
     incr r;
-    warn d "bump"
+    warn (Note "bump")
   in
   let after_or =
     ok_exn
-      (parse ~consume:`Partial ~diagnostics:d "b"
+      (parse ~consume:`Partial "b"
          (or_
             (fun () ->
               bump ();
@@ -23,7 +24,9 @@ let test_ref_kept_after_backtrack () =
   in
   Alcotest.(check char) "or_ took right" 'b' after_or;
   Alcotest.(check int) "ref kept after or_" 1 !r;
-  Alcotest.(check int) "diagnostic rolled back" 0 (Diagnostics.length d);
+  Alcotest.(check int)
+    "diagnostic rolled back" 0
+    (List.length (get_diagnostics ()));
   r := 0;
   ignore
     (ok_exn
@@ -668,13 +671,12 @@ type custom_error += Escaping
 let test_escaping_exceptions () =
   let run wrap raise_it =
     let c = Ref.create 0 in
-    let d = Diagnostics.create () in
     let outcome =
       match
-        parse ~diagnostics:d "a" (fun () ->
+        parse ~recover:true "a" (fun () ->
             wrap (fun () ->
                 Ref.set c 1;
-                warn d "w";
+                warn (Note "w");
                 raise_it ()
             )
         )
@@ -686,7 +688,7 @@ let test_escaping_exceptions () =
       | exception Exit ->
           "Exit"
     in
-    (outcome, Ref.get c, Diagnostics.length d)
+    (outcome, Ref.get c, List.length (get_diagnostics ()))
   in
   let raise_exit () = raise Exit in
   let call_fail () = fail "stop" in

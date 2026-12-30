@@ -192,11 +192,9 @@ let show_error (e : Parseff.error) =
 
 (* Interpreter (a): the real combinators. *)
 
-type cx = {
-  diags : int Parseff.Diagnostics.t;
-  cell : int Parseff.Ref.t;
-  mutable steps : int;
-}
+type Parseff.diagnostic += Warned of int
+
+type cx = { cell : int Parseff.Ref.t; mutable steps : int }
 
 let rec run cx g =
   cx.steps <- cx.steps + 1;
@@ -316,7 +314,7 @@ let rec run cx g =
           Cap_err (show_error e)
     )
   | Warn k ->
-      Parseff.warn cx.diags k;
+      Parseff.warn (Warned k);
       Unit
   | Set k ->
       Parseff.Ref.set cx.cell k;
@@ -411,14 +409,14 @@ let chunked feed input sizes =
 
 type runner = Memory | Stream of feed * int list * int
 
-let pushed ~backtrack_window ~consume ~diagnostics ?trace input sizes p =
+let pushed ~backtrack_window ~consume ?trace input sizes p =
   let p () =
     let v = p () in
     if consume = `All then Parseff.end_of_input ();
     v
   in
   let t =
-    Parseff.parse_partial ~max_depth ~backtrack_window ~diagnostics ?trace p
+    Parseff.parse_partial ~max_depth ~backtrack_window ~recover:true ?trace p
   in
   let len = String.length input in
   let check fed = function
@@ -455,13 +453,7 @@ let pushed ~backtrack_window ~consume ~diagnostics ?trace input sizes p =
   go 0 0
 
 let run_real ?(traced = false) ~partial runner g input =
-  let cx =
-    {
-      diags = Parseff.Diagnostics.create ();
-      cell = Parseff.Ref.create 0;
-      steps = 0;
-    }
-  in
+  let cx = { cell = Parseff.Ref.create 0; steps = 0 } in
   let events = ref [] in
   let trace =
     if traced then
@@ -486,13 +478,12 @@ let run_real ?(traced = false) ~partial runner g input =
     match
       match runner with
       | Memory ->
-          Parseff.parse ~max_depth ~consume ~diagnostics:cx.diags ?trace input p
+          Parseff.parse ~max_depth ~consume ~recover:true ?trace input p
       | Stream (Push, sizes, backtrack_window) ->
-          pushed ~backtrack_window ~consume ~diagnostics:cx.diags ?trace input
-            sizes p
+          pushed ~backtrack_window ~consume ?trace input sizes p
       | Stream (feed, sizes, backtrack_window) ->
           Parseff.parse_source ~max_depth ~backtrack_window ~consume
-            ~diagnostics:cx.diags ?trace (chunked feed input sizes) p
+            ~recover:true ?trace (chunked feed input sizes) p
     with
     | Ok v ->
         (Success, Ok v)
@@ -510,8 +501,13 @@ let run_real ?(traced = false) ~partial runner g input =
     result;
     diags =
       List.map
-        (fun (d : int Parseff.Diagnostics.entry) -> (d.pos, d.value))
-        (Parseff.Diagnostics.to_list cx.diags);
+        (function
+          | { Parseff.pos; value = Warned k } ->
+              (pos, k)
+          | { pos; _ } ->
+              (pos, -1)
+          )
+        (Parseff.get_diagnostics ());
     cell = Parseff.Ref.get cx.cell;
     trace = List.rev !events;
   }

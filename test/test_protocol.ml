@@ -328,10 +328,10 @@ let test_within_fail_range () =
 
 let test_within_recover_sync_to_end () =
   let input = "abcdefXYZ" in
-  let parser errors () =
+  let parser () =
     let v =
       Parseff.within 6 (fun () ->
-          Parseff.recover errors
+          Parseff.recover
             ~sync:(fun () -> Parseff.skip_while always)
             (fun () ->
               Parseff.literal "abX";
@@ -342,24 +342,21 @@ let test_within_recover_sync_to_end () =
     in
     (v, Parseff.take_while always)
   in
-  let run name result errors =
+  let run name result =
     check_ok name Alcotest.(pair string string) ("hole", "XYZ") result;
-    Alcotest.(check int) (name ^ " errors") 1 (Parseff.Diagnostics.length errors)
+    Alcotest.(check int)
+      (name ^ " errors") 1
+      (List.length (Parseff.get_diagnostics ()))
   in
-  let errors = Parseff.Diagnostics.create () in
-  run "recover (string)"
-    (Parseff.parse ~diagnostics:errors input (parser errors))
-    errors;
+  run "recover (string)" (Parseff.parse ~recover:true input parser);
   List.iter
     (fun chunk_size ->
-      let errors = Parseff.Diagnostics.create () in
       run
         (Printf.sprintf "recover (chunks of %d)" chunk_size)
-        (Parseff.parse_source ~diagnostics:errors
+        (Parseff.parse_source ~recover:true
            (chunked_source ~chunk_size input)
-           (parser errors)
+           parser
         )
-        errors
     )
     chunk_sizes
 
@@ -1050,10 +1047,9 @@ let test_limit_with_a_pause_in_recover () =
         n
     )
   in
-  let errors = Parseff.Diagnostics.create () in
   let parser () =
     ignore (Parseff.optional (fun () -> Parseff.literal "aaaX") ());
-    Parseff.recover errors
+    Parseff.recover
       ~sync:(fun () -> Parseff.skip_while (fun _ -> true))
       (fun () -> Parseff.take_while ~at_most:1 is_a)
       (fun _ -> "hole")
@@ -1061,7 +1057,7 @@ let test_limit_with_a_pause_in_recover () =
   let others = ref 0 in
   let result =
     Effect.Deep.match_with
-      (fun () -> Parseff.parse_source ~diagnostics:errors src parser)
+      (fun () -> Parseff.parse_source ~recover:true src parser)
       ()
       {
         retc = Fun.id;
@@ -1091,9 +1087,14 @@ let test_limit_with_a_pause_in_recover () =
   in
   check_ok "recover" Alcotest.string "hole" result;
   Alcotest.(check bool) "parses ran during the reads" true (!others > 0);
-  match Parseff.Diagnostics.to_list errors with
-  | [ { value = { kind = Custom (Parseff.Limit_exceeded { limit }); _ }; _ } ]
-    ->
+  match Parseff.get_diagnostics () with
+  | [
+   {
+     value =
+       Parseff.Recovered { kind = Custom (Parseff.Limit_exceeded { limit }); _ };
+     _;
+   };
+  ] ->
       Alcotest.(check int) "recorded limit" 1 limit
   | l ->
       Alcotest.failf "expected one limit error, got %d errors" (List.length l)

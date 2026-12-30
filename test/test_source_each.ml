@@ -295,15 +295,16 @@ let test_read_ahead_kept () =
        (Parseff.parse_source_each (Parseff.Source.of_string input) token_value)
     )
 
-let test_diagnostics_per_value () =
-  let diags = Parseff.Diagnostics.create () in
+type Parseff.diagnostic += Value_note of string
+
+let diagnostics_per_value ~recover () =
   let parser () =
     let v = digits () in
-    if String.length v > 1 then Parseff.warn diags v;
+    if String.length v > 1 then Parseff.warn (Value_note v);
     ignore
       (Parseff.or_
          (fun () ->
-           Parseff.warn diags "dropped";
+           Parseff.warn (Value_note "dropped");
            Parseff.char ';'
          )
          (fun () -> Parseff.char '\n')
@@ -313,10 +314,13 @@ let test_diagnostics_per_value () =
   in
   let seen () =
     List.map
-      (fun (d : string Parseff.Diagnostics.entry) ->
-        Printf.sprintf "%d:%s" d.pos d.value
-      )
-      (Parseff.Diagnostics.to_list diags)
+      (function
+        | { Parseff.pos; value = Value_note v } ->
+            Printf.sprintf "%d:%s" pos v
+        | { pos; _ } ->
+            Printf.sprintf "%d:other" pos
+        )
+      (Parseff.get_diagnostics ())
   in
   let rec walk acc seq =
     match seq () with
@@ -335,10 +339,7 @@ let test_diagnostics_per_value () =
       ("end", []);
     ]
     (walk []
-       (Parseff.parse_source_each ~diagnostics:diags
-          (bytes_src "1\n22\n333\n55x")
-          parser
-       )
+       (Parseff.parse_source_each ~recover (bytes_src "1\n22\n333\n55x") parser)
     )
 
 let test_trace_across_values () =
@@ -606,7 +607,11 @@ let () =
         ]
       );
       ( "diagnostics",
-        [ test_case "per value" `Quick test_diagnostics_per_value ]
+        [
+          test_case "per value" `Quick (diagnostics_per_value ~recover:true);
+          test_case "per value without recover" `Quick
+            (diagnostics_per_value ~recover:false);
+        ]
       );
       ("trace", [ test_case "across values" `Quick test_trace_across_values ]);
       ( "concurrency",

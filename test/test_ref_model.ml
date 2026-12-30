@@ -58,7 +58,6 @@ type env = {
   model : int array;
   initial : int array;
   mutable size : int;
-  errors : error Diagnostics.t;
   mutable checks : int;
   mutable mismatch : string option;
 }
@@ -74,7 +73,6 @@ let make_env () =
     model = Array.map Ref.get cells;
     initial = Array.make capacity 0;
     size = 2;
-    errors = Diagnostics.create ();
     checks = 0;
     mismatch = None;
   }
@@ -188,7 +186,7 @@ let rec run env = function
       check env "after capture"
   | Recover (a, sync) ->
       let s = save env in
-      recover env.errors
+      recover
         ~sync:(fun () ->
           restore env s;
           check env "recover sync";
@@ -291,10 +289,9 @@ let run_program ~streaming program input =
   in
   let result =
     if streaming then
-      parse_source ~consume:`Partial ~diagnostics:env.errors
-        (chunked_source input) top
+      parse_source ~consume:`Partial ~recover:true (chunked_source input) top
     else
-      parse ~consume:`Partial ~diagnostics:env.errors input top
+      parse ~consume:`Partial ~recover:true input top
   in
   check env "after the parse";
   ( match result with

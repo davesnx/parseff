@@ -117,6 +117,6 @@ let () =
 | [Convenience](/parseff/api/convenience) | `digit`, `letter`, `alphanum`, `any_char`, `is_whitespace`, `whitespace`, `skip_whitespace`, `integer`, `number`, `hex_integer`, `lexeme`, `keyword` |
 | [Errors](/parseff/api/errors) | `fail`, `error`, `expect`, `context`, `render_error` |
 | [Error recovery](/parseff/guides/error-recovery) | `capture`, `recover`, `require`, `list`, `skip_nested` |
-| [Diagnostics](/parseff/api/diagnostics) | `warn`, `Diagnostics`, `parse ~consume ~diagnostics`, `Ref` |
+| [Diagnostics](/parseff/api/diagnostics) | `warn`, `get_diagnostics`, `parse ~consume ~recover`, `Ref` |
 | [Zero-copy and fused operations](/parseff/api/zero-copy) | `take_while_span`, `sep_by_take_span`, `sep_by_take`, `take_span`, `span_length`, `span_get` |
 | [Streaming](/parseff/api/streaming) | `Source.of_string`, `Source.of_channel`, `Source.of_function`, `Source.of_bigstring_chunks`, `parse_source`, `parse_source_each` |

@@ -140,8 +140,8 @@ let show_start = function
   | Error e ->
       Printf.sprintf "error at %d" e.Parseff.range.start
 
-let feed_chunks ?backtrack_window ?diagnostics ?trace parser chunks =
-  let t = Parseff.parse_partial ?backtrack_window ?diagnostics ?trace parser in
+let feed_chunks ?backtrack_window ?recover ?trace parser chunks =
+  let t = Parseff.parse_partial ?backtrack_window ?recover ?trace parser in
   let rec go = function
     | [] ->
         Parseff.finish t
@@ -461,12 +461,27 @@ let test_feed_from_iter () =
     "own feed from the iter function" "Parseff.feed: called from its own parser"
     !raised
 
+type Parseff.diagnostic += Num of int
+
+let show_entries entries =
+  String.concat "; "
+    (List.map
+       (function
+         | { Parseff.pos; value = Parseff.Recovered e } ->
+             Printf.sprintf "%d %s" pos (Parseff.error_message e)
+         | { pos; value = Num n } ->
+             Printf.sprintf "%d num %d" pos n
+         | { pos; _ } ->
+             Printf.sprintf "%d other" pos
+         )
+       entries
+    )
+
 let test_require_and_list () =
-  let errors = Parseff.Diagnostics.create () in
   let p () =
     let _ = Parseff.char '[' in
     let items =
-      Parseff.list errors
+      Parseff.list
         ~sep:(fun () -> ignore (Parseff.char ','))
         ~close:(fun () ->
           Parseff.or_
@@ -479,28 +494,20 @@ let test_require_and_list () =
         (fun _ -> "?")
         ()
     in
-    Parseff.require errors (fun () -> ignore (Parseff.char ']')) ignore;
+    Parseff.require (fun () -> ignore (Parseff.char ']')) ignore;
     String.concat "," items
   in
-  let show_diags () =
-    String.concat "; "
-      (List.map
-         (fun (d : Parseff.error Parseff.Diagnostics.entry) ->
-           Printf.sprintf "%d %s" d.pos (Parseff.error_message d.value)
-         )
-         (Parseff.Diagnostics.to_list errors)
-      )
-  in
+  let show_diags () = show_entries (Parseff.get_diagnostics ()) in
   List.iter
     (fun input ->
-      let expected = show (Parseff.parse ~diagnostics:errors input p) in
+      let expected = show (Parseff.parse ~recover:true input p) in
       let expected_diags = show_diags () in
       List.iter
         (fun size ->
           let label = Printf.sprintf "%S, chunks of %d" input size in
           let fed =
             Result.map fst
-              (feed_chunks ~diagnostics:errors
+              (feed_chunks ~recover:true
                  (fun () ->
                    let v = p () in
                    Parseff.end_of_input ();
@@ -905,20 +912,28 @@ let test_empty_chunk () =
   Alcotest.(check bool) "result" true (Parseff.finish t = Ok ("1.2.3.4", ""))
 
 let test_dropped_feed () =
-  let diagnostics = Parseff.Diagnostics.create () in
   let cell = Parseff.Ref.create 0 in
   let p () =
-    Parseff.warn diagnostics 1;
+    Parseff.warn (Num 1);
     Parseff.Ref.set cell 1;
     Parseff.literal "abc";
     "abc"
   in
-  let t = Parseff.parse_partial ~diagnostics p in
-  ignore (Parseff.feed t "a");
-  Alcotest.check_raises "diagnostics in use"
-    (Invalid_argument "Parseff: these diagnostics are in use by another parse")
-    (fun () -> ignore (Parseff.parse ~diagnostics "abc" p)
-  );
+  Alcotest.(check string)
+    "before" "ok x"
+    (show
+       (Parseff.parse "x" (fun () ->
+            Parseff.warn (Num 2);
+            Parseff.literal "x";
+            "x"
+        )
+       )
+    );
+  let t = Parseff.parse_partial ~recover:true p in
+  Alcotest.(check bool) "waiting" true (Parseff.feed t "a" = Parseff.Await);
+  Alcotest.(check string)
+    "between feeds: the last finished parse" "0 num 2"
+    (show_entries (Parseff.get_diagnostics ()));
   Alcotest.(check bool)
     "cell in use" true
     ( match Parseff.parse "abc" p with
@@ -927,10 +942,16 @@ let test_dropped_feed () =
     | exception Invalid_argument _ ->
         true
     );
-  ignore (Parseff.finish t);
+  Alcotest.(check bool) "finish fails" true (Result.is_error (Parseff.finish t));
+  Alcotest.(check string)
+    "after finish: the partial parse" "0 num 1"
+    (show_entries (Parseff.get_diagnostics ()));
   Alcotest.(check string)
     "after finish" "ok abc"
-    (show (Parseff.parse ~diagnostics "abc" p))
+    (show (Parseff.parse ~recover:true "abc" p));
+  Alcotest.(check string)
+    "after the next parse" "0 num 1"
+    (show_entries (Parseff.get_diagnostics ()))
 
 let[@inline never] start_dropped finalised =
   let marker = ref 0 in
@@ -953,11 +974,10 @@ let test_dropped_feed_collected () =
   Alcotest.(check bool) "collected" true !finalised
 
 let test_options () =
-  let diagnostics = Parseff.Diagnostics.create () in
   let events = ref 0 in
   let p () =
     Parseff.context "x" (fun () ->
-        Parseff.warn diagnostics 7;
+        Parseff.warn (Num 7);
         Parseff.rec_ (fun () ->
             Parseff.rec_ (fun () ->
                 Parseff.literal "ab";
@@ -967,11 +987,11 @@ let test_options () =
     )
   in
   let r =
-    feed_chunks ~diagnostics ~trace:(fun _ -> incr events) p [ "a"; "b" ]
+    feed_chunks ~recover:true ~trace:(fun _ -> incr events) p [ "a"; "b" ]
   in
   Alcotest.(check bool) "result" true (r = Ok ("ab", ""));
   Alcotest.(check int) "trace events" 2 !events;
-  Alcotest.(check int) "diagnostics" 1 (Parseff.Diagnostics.length diagnostics);
+  Alcotest.(check int) "diagnostics" 1 (List.length (Parseff.get_diagnostics ()));
   let t = Parseff.parse_partial ~max_depth:1 p in
   match Parseff.feed t "a" with
   | Parseff.Done (Error { kind = Depth_limit_exceeded { limit = 1 }; _ }) ->
@@ -1024,8 +1044,7 @@ let () =
           Alcotest.test_case "parse between feeds" `Quick
             test_parse_between_feeds;
           Alcotest.test_case "another domain" `Quick test_other_domain;
-          Alcotest.test_case "dropped feed holds diagnostics and cells" `Quick
-            test_dropped_feed;
+          Alcotest.test_case "dropped feed holds cells" `Quick test_dropped_feed;
           Alcotest.test_case "dropped feed is collected" `Quick
             test_dropped_feed_collected;
         ]

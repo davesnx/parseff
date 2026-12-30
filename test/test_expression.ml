@@ -1,3 +1,11 @@
+type Parseff.diagnostic += Note of string
+
+let note_text = function
+  | { Parseff.value = Note s; _ } ->
+      s
+  | _ ->
+      "unexpected"
+
 let digit_value () = Char.code (Parseff.digit ()) - Char.code '0'
 let ws = Parseff.skip_whitespace
 
@@ -321,10 +329,9 @@ let test_infix_right_no_progress () =
     "1^2" "Ok (1^2)"
 
 let test_infix_right_no_progress_undo () =
-  let notes = Parseff.Diagnostics.create () in
   let count = Parseff.Ref.create 0 in
   let empty () =
-    Parseff.warn notes "empty";
+    Parseff.warn (Note "empty");
     Parseff.Ref.set count (Parseff.Ref.get count + 1);
     fun a b -> "(" ^ a ^ "." ^ b ^ ")"
   in
@@ -332,11 +339,13 @@ let test_infix_right_no_progress_undo () =
     let e = maybe_expr Parseff.[ [ infix_right empty ] ] () in
     (e, Parseff.Ref.get count)
   in
-  match Parseff.parse ~diagnostics:notes "1" parser with
+  match Parseff.parse ~recover:true "1" parser with
   | Ok (e, n) ->
       Alcotest.(check string) "value" "1" e;
       Alcotest.(check int) "sets undone" 0 n;
-      Alcotest.(check int) "warnings undone" 0 (Parseff.Diagnostics.length notes)
+      Alcotest.(check int)
+        "warnings undone" 0
+        (List.length (Parseff.get_diagnostics ()))
   | Error e ->
       Alcotest.fail (Parseff.error_message e)
 
@@ -409,13 +418,12 @@ let test_shared_prefix_levels () =
 
 let test_build_effects_on_retry () =
   let run input =
-    let notes = Parseff.Diagnostics.create () in
     let calls = ref 0 in
     let noted s () =
       tok s ();
       fun a b ->
         incr calls;
-        Parseff.warn notes (a ^ s ^ b);
+        Parseff.warn (Note (a ^ s ^ b));
         "(" ^ a ^ s ^ b ^ ")"
     in
     let table =
@@ -427,18 +435,13 @@ let test_build_effects_on_retry () =
         ]
     in
     let r =
-      Parseff.parse ~consume:`Partial ~diagnostics:notes input (fun () ->
+      Parseff.parse ~consume:`Partial ~recover:true input (fun () ->
           let e = expr table () in
           e ^ "@" ^ string_of_int (Parseff.position ())
       )
     in
     Printf.sprintf "%s, notes [%s], %d calls" (show r)
-      (String.concat "; "
-         (List.map
-            (fun (e : string Parseff.Diagnostics.entry) -> e.value)
-            (Parseff.Diagnostics.to_list notes)
-         )
-      )
+      (String.concat "; " (List.map note_text (Parseff.get_diagnostics ())))
       !calls
   in
   Alcotest.(check string)
@@ -608,23 +611,22 @@ let test_commit_in_token_streaming () =
 let test_token_runs_once () =
   let run act =
     let calls = ref 0 in
-    let notes = Parseff.Diagnostics.create () in
     let cell = Parseff.Ref.create 0 in
     let token () =
       incr calls;
       Parseff.literal "!=";
-      act notes cell;
+      act cell;
       fun a b -> "(" ^ a ^ "!=" ^ b ^ ")"
     in
     let r =
-      Parseff.parse ~diagnostics:notes "1!=2!=3"
+      Parseff.parse ~recover:true "1!=2!=3"
         (Parseff.expression
            ~operand:(fun () -> String.make 1 (Parseff.digit ()))
            Parseff.[ [ infix_left token ]; [ infix_left (bin "*") ] ]
         )
     in
     Printf.sprintf "%s, %d calls, %d notes, ref %d" (show r) !calls
-      (Parseff.Diagnostics.length notes)
+      (List.length (Parseff.get_diagnostics ()))
       (Parseff.Ref.get cell)
   in
   List.iter
@@ -632,17 +634,17 @@ let test_token_runs_once () =
       Alcotest.(check string) name expected (run act)
     )
     [
-      ("no effect", (fun _ _ -> ()), "Ok ((1!=2)!=3), 3 calls, 0 notes, ref 0");
+      ("no effect", (fun _ -> ()), "Ok ((1!=2)!=3), 3 calls, 0 notes, ref 0");
       ( "warn",
-        (fun d _ -> Parseff.warn d "seen"),
+        (fun _ -> Parseff.warn (Note "seen")),
         "Ok ((1!=2)!=3), 3 calls, 2 notes, ref 0"
       );
       ( "Ref.set",
-        (fun _ c -> Parseff.Ref.set c (Parseff.Ref.get c + 1)),
+        (fun c -> Parseff.Ref.set c (Parseff.Ref.get c + 1)),
         "Ok ((1!=2)!=3), 3 calls, 0 notes, ref 2"
       );
       ( "commit",
-        (fun _ _ -> Parseff.commit ()),
+        (fun _ -> Parseff.commit ()),
         "Ok ((1!=2)!=3), 3 calls, 0 notes, ref 0"
       );
     ]
@@ -1110,13 +1112,12 @@ module Precedence = struct
   let test_lookup_again () =
     let run note =
       let count = ref 0 in
-      let d = Parseff.Diagnostics.create () in
       let cell = Parseff.Ref.create 0 in
       let operator () =
         incr count;
         match Parseff.peek_char () with
         | Some '+' ->
-            note d cell;
+            note cell;
             Some (1, Parseff.infix_left (binary "+"))
         | Some '*' ->
             Some (2, Parseff.infix_left (binary "*"))
@@ -1124,7 +1125,7 @@ module Precedence = struct
             None
       in
       let r =
-        Parseff.parse ~diagnostics:d "1*2+3"
+        Parseff.parse ~recover:true "1*2+3"
           (Parseff.precedence
              ~operand:(fun () -> String.make 1 (Parseff.digit ()))
              ~operator
@@ -1134,17 +1135,16 @@ module Precedence = struct
     in
     Alcotest.(check string)
       "no note" "Ok ((1*2)+3), 3 lookups"
-      (run (fun _ _ -> ()));
+      (run (fun _ -> ()));
     Alcotest.(check string)
       "diagnostic" "Ok ((1*2)+3), 4 lookups"
-      (run (fun d _ -> Parseff.warn d "lookup"));
+      (run (fun _ -> Parseff.warn (Note "lookup")));
     Alcotest.(check string)
       "Ref.set" "Ok ((1*2)+3), 4 lookups"
-      (run (fun _ cell -> Parseff.Ref.set cell 1))
+      (run (fun cell -> Parseff.Ref.set cell 1))
 
   let test_commit_in_lookup () =
     let run seal mode ~min ~noisy input =
-      let d = Parseff.Diagnostics.create () in
       let less () = fun a b -> "(" ^ a ^ "<" ^ b ^ ")" in
       let operator () =
         match Parseff.peek_char () with
@@ -1156,7 +1156,7 @@ module Precedence = struct
             for _ = 1 to 7 do
               ignore (Parseff.char '<')
             done;
-            if noisy then Parseff.warn d "seen";
+            if noisy then Parseff.warn (Note "seen");
             match mode with
             | `Low ->
                 Some (1, Parseff.infix_left less)
@@ -1180,9 +1180,9 @@ module Precedence = struct
         done;
         Printf.sprintf "%s@%d %s" v stop (Buffer.contents b)
       in
-      ( show (Parseff.parse ~diagnostics:d input p),
+      ( show (Parseff.parse ~recover:true input p),
         show
-          (Parseff.parse_source ~diagnostics:d ~backtrack_window:16
+          (Parseff.parse_source ~recover:true ~backtrack_window:16
              (chunked_source input) p
           )
       )
@@ -1228,7 +1228,6 @@ module Precedence = struct
 
   let test_lookup_undone () =
     let run lookup_effect mode input =
-      let d = Parseff.Diagnostics.create () in
       let committed () =
         Parseff.commit ();
         binary "+" ()
@@ -1239,7 +1238,7 @@ module Precedence = struct
             Some (1, Parseff.infix_left committed)
         | _ -> (
             ignore (Parseff.any_char ());
-            lookup_effect d cell;
+            lookup_effect cell;
             match mode with
             | `None ->
                 None
@@ -1280,15 +1279,15 @@ module Precedence = struct
         let cell = Parseff.Ref.create 0 in
         let r = parse (p cell) in
         Printf.sprintf "%s, %d notes, ref %d" (show r)
-          (Parseff.Diagnostics.length d)
+          (List.length (Parseff.get_diagnostics ()))
           (Parseff.Ref.get cell)
       in
       List.concat_map
         (fun p ->
           [
-            report p (Parseff.parse ~diagnostics:d input);
+            report p (Parseff.parse ~recover:true input);
             report p
-              (Parseff.parse_source ~diagnostics:d ~backtrack_window:16
+              (Parseff.parse_source ~recover:true ~backtrack_window:16
                  (chunked_source input)
               );
           ]
@@ -1320,11 +1319,11 @@ module Precedence = struct
           [ ("None", `None); ("fails", `Fail) ]
       )
       [
-        ("no effect", fun _ _ -> ());
-        ("warn", fun d _ -> Parseff.warn d "seen");
-        ("Ref.set", fun _ cell -> Parseff.Ref.set cell 2);
-        ("commit", fun _ _ -> Parseff.commit ());
-        ("cut", fun _ _ -> Parseff.cut ());
+        ("no effect", fun _ -> ());
+        ("warn", fun _ -> Parseff.warn (Note "seen"));
+        ("Ref.set", fun cell -> Parseff.Ref.set cell 2);
+        ("commit", fun _ -> Parseff.commit ());
+        ("cut", fun _ -> Parseff.cut ());
       ]
 
   let test_build_fails () =
@@ -1445,18 +1444,17 @@ module Precedence = struct
 
   let test_build_effects () =
     let run ~noisy input =
-      let d = Parseff.Diagnostics.create () in
       let noted s () =
         Parseff.literal s;
         fun a b ->
-          Parseff.warn d (Printf.sprintf "%s%s%s" a s b);
+          Parseff.warn (Note (Printf.sprintf "%s%s%s" a s b));
           "(" ^ a ^ s ^ b ^ ")"
       in
       let operator () =
         ws ();
         match Parseff.peek_char () with
         | Some '+' ->
-            if noisy then Parseff.warn d "lookup +";
+            if noisy then Parseff.warn (Note "lookup +");
             Some (1, Parseff.infix_left (noted "+"))
         | Some '*' ->
             Some (2, Parseff.infix_left (noted "*"))
@@ -1464,7 +1462,7 @@ module Precedence = struct
             None
       in
       let r =
-        Parseff.parse ~consume:`Partial ~diagnostics:d input (fun () ->
+        Parseff.parse ~consume:`Partial ~recover:true input (fun () ->
             Parseff.precedence
               ~operand:
                 Parseff.(
@@ -1477,10 +1475,10 @@ module Precedence = struct
       in
       show r
       :: List.map
-           (fun (e : string Parseff.Diagnostics.entry) ->
-             Printf.sprintf "%d:%s" e.pos e.value
+           (fun (e : Parseff.diagnostic_entry) ->
+             Printf.sprintf "%d:%s" e.pos (note_text e)
            )
-           (Parseff.Diagnostics.to_list d)
+           (Parseff.get_diagnostics ())
       |> String.concat " "
     in
     Alcotest.(check string)

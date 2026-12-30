@@ -2360,21 +2360,22 @@ let test_migration_pattern () =
   Alcotest.(check string)
     "expected" "expected digit, found end of input" (migrate "")
 
+type Parseff.diagnostic += Careful
+
 let test_diagnostics_carry_the_error () =
-  let diagnostics = Parseff.Diagnostics.create () in
   let parser () =
-    Parseff.warn diagnostics "careful";
+    Parseff.warn Careful;
     Parseff.literal "ab";
     Parseff.literal "c";
     "c"
   in
-  match Parseff.parse ~diagnostics "abx" parser with
+  match Parseff.parse "abx" parser with
   | Stdlib.Error error -> (
       Alcotest.(check string)
         "message" "expected \"c\", found 'x'"
         (Parseff.error_message error);
-      match Parseff.Diagnostics.to_list diagnostics with
-      | [ { value = "careful"; pos = 0 } ] ->
+      match Parseff.get_diagnostics () with
+      | [ { value = Careful; pos = 0 } ] ->
           ()
       | _ ->
           Alcotest.fail "expected the diagnostic"

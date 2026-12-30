@@ -36,10 +36,15 @@ let show_result show = function
   | Error e ->
       Printf.sprintf "Error at %d: %s" e.range.start (error_message e)
 
-let entries d =
+let entries () =
   List.map
-    (fun { Diagnostics.value = e; _ } -> (e.range.start, error_message e))
-    (Diagnostics.to_list d)
+    (function
+      | { value = Recovered e; _ } ->
+          (e.range.start, error_message e)
+      | _ ->
+          Alcotest.fail "a diagnostic that is not an error"
+      )
+    (get_diagnostics ())
 
 let errs = Alcotest.(list (pair int string))
 
@@ -87,10 +92,10 @@ let rec expr () =
   end else
     a
 
-let expr_or_hole d () =
-  recover d
+let expr_or_hole () =
+  recover
     ~sync:(skip_nested [ ('(', ')'); ('{', '}') ] (fun c -> c = ';' || c = ','))
-    (fun () -> require d expr (fun _ -> Hole_expr))
+    (fun () -> require expr (fun _ -> Hole_expr))
     (fun _ -> Hole_expr)
 
 let skip_statement () =
@@ -100,27 +105,27 @@ let skip_statement () =
 let skip_argument =
   skip_nested [ ('(', ')'); ('{', '}') ] (fun c -> c = ',' || c = ';')
 
-let let_stmt d () =
+let let_stmt () =
   context "statement" (fun () ->
       kw "let" ();
       cut ();
-      let name = require d ident (fun _ -> "_") in
-      require d (sym '=') ignore;
-      let value = expr_or_hole d () in
-      require d (sym ';') ignore;
+      let name = require ident (fun _ -> "_") in
+      require (sym '=') ignore;
+      let value = expr_or_hole () in
+      require (sym ';') ignore;
       Let (name, value)
   )
 
-let rec if_stmt d () =
+let rec if_stmt () =
   context "if" (fun () ->
       kw "if" ();
       cut ();
-      let c = expr_or_hole d () in
-      require d (kw "then") ignore;
-      If (c, block d ())
+      let c = expr_or_hole () in
+      require (kw "then") ignore;
+      If (c, block ())
   )
 
-and call_stmt d () =
+and call_stmt () =
   context "call" (fun () ->
       let name = ident () in
       sym '(' ();
@@ -128,47 +133,40 @@ and call_stmt d () =
       let args =
         context ~delimited:true "arguments" (fun () ->
             let args =
-              list ~sep:(sym ',') d ~close:(at ')') ~sync:skip_argument expr
+              list ~sep:(sym ',') ~close:(at ')') ~sync:skip_argument expr
                 (fun _ -> Hole_expr)
                 ()
             in
-            require d (sym ')') ignore;
+            require (sym ')') ignore;
             args
         )
       in
-      require d (sym ';') ignore;
+      require (sym ';') ignore;
       Call (name, args)
   )
 
-and statement d () =
+and statement () =
   tick ();
-  one_of [ let_stmt d; if_stmt d; call_stmt d ] ()
+  one_of [ let_stmt; if_stmt; call_stmt ] ()
 
-and block d () =
+and block () =
   context ~delimited:true "block" (fun () ->
       sym '{' ();
       cut ();
       let stmts =
-        list d ~close:(at '}') ~sync:skip_statement (statement d)
-          (fun _ -> Bad)
-          ()
+        list ~close:(at '}') ~sync:skip_statement statement (fun _ -> Bad) ()
       in
-      require d (sym '}') ignore;
+      require (sym '}') ignore;
       stmts
   )
 
-let program d () =
+let program () =
   ws ();
-  list d
-    ~close:(fun () -> false)
-    ~sync:skip_statement (statement d)
-    (fun _ -> Bad)
-    ()
+  list ~close:(fun () -> false) ~sync:skip_statement statement (fun _ -> Bad) ()
 
 let run input =
-  let d = Diagnostics.create () in
-  let r = parse ~diagnostics:d input (program d) in
-  (show_result show_stmts r, entries d)
+  let r = parse ~recover:true input program in
+  (show_result show_stmts r, entries ())
 
 let check input expected =
   Alcotest.(check (pair string errs)) input expected (run input)
@@ -233,27 +231,25 @@ let test_separated () =
   check "f(1 ?, 2);" ("Ok f(1,2)", [ (4, "expected ',', found '?'") ])
 
 let plain_program () =
-  let no_collector = Diagnostics.create () in
   ws ();
-  many (statement no_collector) ()
+  many statement ()
 
-let braces ?trailing d () =
+let braces ?trailing () =
   sym '{' ();
   let xs =
-    list ~sep:(sym ',') ?trailing d ~close:(at '}') ~sync:skip_argument expr
+    list ~sep:(sym ',') ?trailing ~close:(at '}') ~sync:skip_argument expr
       (fun _ -> Hole_expr)
       ()
   in
-  require d (sym '}') ignore;
+  require (sym '}') ignore;
   xs
 
 let show_exprs l = String.concat "," (List.map show_expr l)
 
 let test_braces () =
   let run ?trailing input =
-    let d = Diagnostics.create () in
-    let r = parse ~diagnostics:d input (braces ?trailing d) in
-    (show_result show_exprs r, entries d)
+    let r = parse ~recover:true input (braces ?trailing) in
+    (show_result show_exprs r, entries ())
   in
   let check ?trailing input expected =
     Alcotest.(check (pair string errs)) input expected (run ?trailing input)
@@ -291,7 +287,6 @@ let loose_braces () =
   xs
 
 let test_skip_past_the_error () =
-  let d = Diagnostics.create () in
   let element () =
     ignore (char 'a');
     ignore (char 'b');
@@ -299,27 +294,27 @@ let test_skip_past_the_error () =
     "ab"
   in
   let r =
-    parse ~diagnostics:d "{ac ab}" (fun () ->
+    parse ~recover:true "{ac ab}" (fun () ->
         sym '{' ();
-        let l = list d ~close:(at '}') ~sync:ignore element (fun _ -> "_") () in
-        require d (sym '}') ignore;
+        let l = list ~close:(at '}') ~sync:ignore element (fun _ -> "_") () in
+        require (sym '}') ignore;
         l
     )
   in
   Alcotest.(check string) "value" "Ok _,_,ab" (show_result (String.concat ",") r);
   Alcotest.check errs "the skip goes past the error, as with recover"
     [ (2, "expected 'b', found 'c'"); (3, "expected 'a', found ' '") ]
-    (entries d)
+    (entries ())
 
-let opt_braces ?trailing d () =
+let opt_braces ?trailing () =
   sym '{' ();
   let xs =
-    list ~sep:(sym ',') ?trailing d ~close:(at '}') ~sync:skip_argument
+    list ~sep:(sym ',') ?trailing ~close:(at '}') ~sync:skip_argument
       (fun () -> optional expr ())
       (fun _ -> Some Hole_expr)
       ()
   in
-  require d (sym '}') ignore;
+  require (sym '}') ignore;
   xs
 
 let opt_strict () =
@@ -335,17 +330,17 @@ let test_never_accepts_invalid () =
   let rs = Random.State.make [| 2026; 11; 15 |] in
   let pieces = [| "{"; "}"; ","; ", "; "1"; "2 "; "+"; " "; "?"; "(" |] in
   let compare_with show listed plain input =
-    let d = Diagnostics.create () in
-    let r = parse ~diagnostics:d input (listed d) in
+    let r = parse ~recover:true input listed in
+    let recorded = entries () in
     match parse input plain with
     | Ok v ->
         Alcotest.(check string)
           (input ^ ": same value")
           ("Ok " ^ show v)
           (show_result show r);
-        Alcotest.check errs (input ^ ": nothing recorded") [] (entries d)
+        Alcotest.check errs (input ^ ": nothing recorded") [] recorded
     | Error _ ->
-        if Result.is_ok r && Diagnostics.is_empty d then
+        if Result.is_ok r && recorded = [] then
           Alcotest.failf "%S: rejected by sep_by, accepted by list" input
   in
   for _ = 1 to 5000 do
@@ -364,9 +359,8 @@ let test_never_accepts_invalid () =
   done;
   List.iter
     (fun input ->
-      let d = Diagnostics.create () in
       let plain = parse input plain_program in
-      let r = parse ~diagnostics:d input (program d) in
+      let r = parse ~recover:true input program in
       match plain with
       | Ok _ ->
           Alcotest.(check string)
@@ -374,7 +368,7 @@ let test_never_accepts_invalid () =
             (show_result show_stmts plain)
             (show_result show_stmts r)
       | Error _ ->
-          if Result.is_ok r && Diagnostics.is_empty d then
+          if Result.is_ok r && get_diagnostics () = [] then
             Alcotest.failf "%S: rejected without recovery, accepted with it"
               input
     )
@@ -393,7 +387,7 @@ let plain_items close () =
   sym close ();
   xs
 
-let list_items d close () =
+let list_items close () =
   sym
     ( if close = ')' then
         '('
@@ -402,12 +396,12 @@ let list_items d close () =
     )
     ();
   let xs =
-    list ~sep:(sym ',') ~trailing:true d ~close:(at close) ~sync:skip_argument
+    list ~sep:(sym ',') ~trailing:true ~close:(at close) ~sync:skip_argument
       expr
       (fun _ -> Hole_expr)
       ()
   in
-  require d (sym close) ignore;
+  require (sym close) ignore;
   xs
 
 let valid_inputs =
@@ -423,25 +417,22 @@ let valid_inputs =
 let test_valid_same () =
   List.iter
     (fun input ->
-      let d = Diagnostics.create () in
       let expected = show_result show_stmts (parse input plain_program) in
       Alcotest.(check string)
         (input ^ ": many") expected
-        (show_result show_stmts (parse ~diagnostics:d input (program d)));
-      Alcotest.check errs (input ^ ": nothing recorded") [] (entries d)
+        (show_result show_stmts (parse ~recover:true input program));
+      Alcotest.check errs (input ^ ": nothing recorded") [] (entries ())
     )
     valid_inputs;
   List.iter
     (fun (input, close) ->
-      let d = Diagnostics.create () in
       let show =
         show_result (fun l -> String.concat "," (List.map show_expr l))
       in
-      Alcotest.(check string)
-        (input ^ ": sep_by")
-        (show (parse input (plain_items close)))
-        (show (parse ~diagnostics:d input (list_items d close)));
-      Alcotest.check errs (input ^ ": nothing recorded") [] (entries d)
+      let expected = show (parse input (plain_items close)) in
+      let listed = show (parse ~recover:true input (list_items close)) in
+      Alcotest.(check string) (input ^ ": sep_by") expected listed;
+      Alcotest.check errs (input ^ ": nothing recorded") [] (entries ())
     )
     [
       ("()", ')');
@@ -452,16 +443,16 @@ let test_valid_same () =
       ("{ 1, 2, }", '}');
     ]
 
-let test_no_collector () =
+let test_recover_false () =
   List.iter
     (fun (input, expected) ->
-      let d = Diagnostics.create () in
       Alcotest.(check string)
         input expected
-        (show_result show_stmts (parse input (program d)));
+        (show_result show_stmts (parse input program));
       Alcotest.(check int)
         (input ^ ": nothing recorded")
-        0 (Diagnostics.length d)
+        0
+        (List.length (get_diagnostics ()))
     )
     [
       ("let x = 1; f(1, 2);", "Ok x=1; f(1,2)");
@@ -474,23 +465,17 @@ let test_no_collector () =
     ]
 
 let test_require () =
-  let run ?(diagnostics = true) input p =
-    let d = Diagnostics.create () in
-    let r =
-      if diagnostics then
-        parse ~diagnostics:d input (p d)
-      else
-        parse input (p d)
-    in
-    (show_result Fun.id r, entries d)
+  let run ?(recovering = true) input p =
+    let r = parse ~recover:recovering input p in
+    (show_result Fun.id r, entries ())
   in
   let check name expected actual =
     Alcotest.(check (pair string errs)) name expected actual
   in
-  let close_paren d () =
+  let close_paren () =
     sym '(' ();
     let x = ident () in
-    require d (sym ')') ignore;
+    require (sym ')') ignore;
     x ^ "!"
   in
   check "present" ("Ok x!", []) (run "(x)" close_paren);
@@ -502,11 +487,11 @@ let test_require () =
       [ (3, "expected ')', found ']'") ]
     )
     (run "(x ]" close_paren);
-  check "no collector"
+  check "~recover:false"
     ("Error at 2: expected ')', found end of input", [])
-    (run ~diagnostics:false "(x" close_paren);
-  let pair d () =
-    require d
+    (run ~recovering:false "(x" close_paren);
+  let pair () =
+    require
       (fun () ->
         sym '(' ();
         sym ')' ();
@@ -520,10 +505,10 @@ let test_require () =
   check "a failure where it started is inserted"
     ("Ok missing", [ (0, "expected '(', found end of input") ])
     (run "" pair);
-  let inner d () =
-    require d
+  let inner () =
+    require
       (fun () ->
-        warn d (Result.get_error (capture (fun () -> fail "inner")));
+        warn (Recovered (Result.get_error (capture (fun () -> fail "inner"))));
         ignore (char ';')
       )
       ignore;
@@ -534,11 +519,10 @@ let test_require () =
     (run "" inner)
 
 let test_require_expected_set () =
-  let d = Diagnostics.create () in
   let r =
-    parse ~diagnostics:d "a" (fun () ->
+    parse ~recover:true "a" (fun () ->
         ignore (optional (fun () -> char 'b') ());
-        require d (fun () -> ignore (char 'c')) ignore;
+        require (fun () -> ignore (char 'c')) ignore;
         ignore (char 'a')
     )
   in
@@ -547,11 +531,10 @@ let test_require_expected_set () =
     (show_result (fun () -> "") r |> String.trim);
   Alcotest.check errs "the set holds what was tried at the position"
     [ (0, "expected 'b' or 'c', found 'a'") ]
-    (entries d)
+    (entries ())
 
 let test_trace () =
   let events = ref [] in
-  let d = Diagnostics.create () in
   let trace = function
     | Captured { start; error } ->
         events := (start, error_message error) :: !events
@@ -559,9 +542,8 @@ let test_trace () =
         ()
   in
   ignore
-    (parse ~trace ~diagnostics:d "f(1 2, , 3" (fun () -> ignore (statement d ()))
-    );
-  Alcotest.check errs "one event for each recorded error" (entries d)
+    (parse ~trace ~recover:true "f(1 2, , 3" (fun () -> ignore (statement ())));
+  Alcotest.check errs "one event for each recorded error" (entries ())
     (List.rev !events)
 
 let test_sync_before_element () =
@@ -582,10 +564,9 @@ let test_sync_before_element () =
     ws ();
     v
   in
-  let d = Diagnostics.create () in
   let r =
-    parse ~consume:`Partial ~diagnostics:d "a (b; c" (fun () ->
-        list ~sep:(sym ',') d ~close:(at ';')
+    parse ~consume:`Partial ~recover:true "a (b; c" (fun () ->
+        list ~sep:(sym ',') ~close:(at ';')
           ~sync:(fun () -> skip_while (fun c -> c <> '(' && c <> ','))
           element
           (fun _ -> '_')
@@ -597,7 +578,7 @@ let test_sync_before_element () =
     (show_result (fun l -> String.of_seq (List.to_seq l)) r);
   Alcotest.check errs "errors"
     [ (4, "expected ')', found ';'"); (2, "expected ',', found '('") ]
-    (entries d)
+    (entries ())
 
 type item = Num of int | Sum of int * int | Gap
 
@@ -614,11 +595,11 @@ let int_item () =
   ws ();
   n
 
-let item d () =
+let item () =
   if at '(' () then begin
     sym '(' ();
     let v =
-      recover d
+      recover
         ~sync:(fun () -> skip_while (fun c -> c <> ')'))
         (fun () ->
           let a = int_item () in
@@ -627,27 +608,26 @@ let item d () =
         )
         (fun _ -> Gap)
     in
-    require d (sym ')') ignore;
+    require (sym ')') ignore;
     v
   end else
     Num (int_item ())
 
-let items d () =
+let items () =
   sym '[' ();
   let xs =
-    list ~sep:(sym ',') d ~close:(at ']')
+    list ~sep:(sym ',') ~close:(at ']')
       ~sync:(skip_nested [ ('(', ')'); ('[', ']') ] (fun c -> c = ','))
-      (item d)
+      item
       (fun _ -> Gap)
       ()
   in
-  require d (sym ']') ignore;
+  require (sym ']') ignore;
   xs
 
 let run_items input =
-  let d = Diagnostics.create () in
-  let r = parse ~diagnostics:d input (items d) in
-  (show_result (fun l -> String.concat "," (List.map show_item l)) r, entries d)
+  let r = parse ~recover:true input items in
+  (show_result (fun l -> String.concat "," (List.map show_item l)) r, entries ())
 
 let test_recover_in_element () =
   let check input expected =
@@ -661,10 +641,9 @@ let test_recover_in_element () =
     )
 
 let test_list_in_or_branch () =
-  let d = Diagnostics.create () in
   let parser () =
     or_
-      (fun () -> String.concat "," (List.map show_item (items d ())))
+      (fun () -> String.concat "," (List.map show_item (items ())))
       (fun () ->
         literal "[a]";
         "letter"
@@ -672,8 +651,8 @@ let test_list_in_or_branch () =
       ()
   in
   let run input =
-    let r = parse ~diagnostics:d input parser in
-    (show_result Fun.id r, entries d)
+    let r = parse ~recover:true input parser in
+    (show_result Fun.id r, entries ())
   in
   let check input expected =
     Alcotest.(check (pair string errs)) input expected (run input)
@@ -693,25 +672,22 @@ let test_element_without_progress () =
   in
   let run input element =
     calls := 0;
-    let d = Diagnostics.create () in
     let r =
-      parse ~diagnostics:d input (fun () ->
+      parse ~recover:true input (fun () ->
           sym '{' ();
-          let l =
-            list d ~close:(at '}') ~sync:ignore (element d) (fun _ -> -2) ()
-          in
-          require d (sym '}') ignore;
+          let l = list ~close:(at '}') ~sync:ignore element (fun _ -> -2) () in
+          require (sym '}') ignore;
           l
       )
     in
     ( show_result (fun l -> String.concat "," (List.map string_of_int l)) r,
-      entries d
+      entries ()
     )
   in
-  let only_require d () =
+  let only_require () =
     guard ();
     let e =
-      require d
+      require
         (fun () ->
           let v = integer () in
           ws ();
@@ -719,13 +695,13 @@ let test_element_without_progress () =
         )
         (fun _ -> -1)
     in
-    require d (sym ';') ignore;
+    require (sym ';') ignore;
     e
   in
-  let warns d () =
+  let warns () =
     guard ();
     if at '@' () then begin
-      warn d (note "empty statement");
+      warn (Recovered (note "empty statement"));
       0
     end else begin
       let v = integer () in
@@ -769,20 +745,19 @@ let test_element_without_progress () =
 let test_empty_element_is_a_value () =
   List.iter
     (fun input ->
-      let d = Diagnostics.create () in
-      Alcotest.(check string)
-        input
-        (show_result show_opts (parse input opt_strict))
-        (show_result show_opts (parse ~diagnostics:d input (opt_braces d)));
-      Alcotest.check errs (input ^ ": nothing recorded") [] (entries d)
+      let expected = show_result show_opts (parse input opt_strict) in
+      let listed =
+        show_result show_opts (parse ~recover:true input opt_braces)
+      in
+      Alcotest.(check string) input expected listed;
+      Alcotest.check errs (input ^ ": nothing recorded") [] (entries ())
     )
     [ "{1, , 3}"; "{, 1}"; "{1,}"; "{}"; "{,}"; "{ , , }"; "{1}" ]
 
 let test_record_separator () =
-  let d = Diagnostics.create () in
   let calls = ref [] in
   let r =
-    parse ~diagnostics:d "{1 2, x}" (fun () ->
+    parse ~recover:true "{1 2, x}" (fun () ->
         sym '{' ();
         let xs =
           list ~sep:(sym ',')
@@ -790,16 +765,16 @@ let test_record_separator () =
               calls := e.pos :: !calls;
               []
             )
-            d ~close:(at '}') ~sync:skip_argument expr
+            ~close:(at '}') ~sync:skip_argument expr
             (fun _ -> Hole_expr)
             ()
         in
-        require d (sym '}') ignore;
+        require (sym '}') ignore;
         xs
     )
   in
   Alcotest.(check string) "value" "Ok 1,2,_" (show_result show_exprs r);
-  Alcotest.check errs "keep replaces every recording" [] (entries d);
+  Alcotest.check errs "keep replaces every recording" [] (entries ());
   Alcotest.(check (list int)) "keep gets both errors" [ 3; 6 ] (List.rev !calls)
 
 let paren_item () =
@@ -811,16 +786,16 @@ let paren_item () =
   end else
     int_item ()
 
-let paren_list d () =
+let paren_list () =
   sym '[' ();
   let xs =
-    list ~sep:(sym ',') d ~close:(at ']')
+    list ~sep:(sym ',') ~close:(at ']')
       ~sync:(skip_nested [ ('(', ')'); ('[', ']') ] (fun c -> c = ','))
       paren_item
       (fun _ -> -1)
       ()
   in
-  require d (sym ']') ignore;
+  require (sym ']') ignore;
   xs
 
 let test_failed_step_leaves_nothing () =
@@ -831,22 +806,20 @@ let test_failed_step_leaves_nothing () =
     | _ ->
         ()
   in
-  let d = Diagnostics.create () in
-  let r = parse ~trace ~diagnostics:d "[1 (2" (paren_list d) in
+  let r = parse ~trace ~recover:true "[1 (2" paren_list in
   Alcotest.(check string)
     "value" "Error at 3: expected end of input, found '('"
     (show_result (fun _ -> "") r);
   Alcotest.check errs "the list ends before the element, as sep_by does"
     [ (3, "expected ',' or ']', found '('") ]
-    (entries d);
+    (entries ());
   Alcotest.check errs "one event"
     [ (3, "expected ',' or ']', found '('") ]
     !events;
-  let d = Diagnostics.create () in
   let r =
-    parse_source ~backtrack_window:3 ~diagnostics:d
+    parse_source ~backtrack_window:3 ~recover:true
       (bytes_source "[1 (2 3) 4]")
-      (paren_list d)
+      paren_list
   in
   Alcotest.(check string)
     "window" "Backtrack_window_exceeded"
@@ -856,15 +829,14 @@ let test_failed_step_leaves_nothing () =
     | r ->
         show_result (fun _ -> "") r
     );
-  Alcotest.check errs "no entry after the abort" [] (entries d)
+  Alcotest.check errs "no entry after the abort" [] (entries ())
 
 let test_require_commit () =
-  let d = Diagnostics.create () in
   let r =
-    parse ~diagnostics:d "x" (fun () ->
-        require d
+    parse ~recover:true "x" (fun () ->
+        require
           (fun () ->
-            warn d (note "inner");
+            warn (Recovered (note "inner"));
             commit ();
             ignore (char ')')
           )
@@ -877,11 +849,11 @@ let test_require_commit () =
     (show_result (fun () -> "") r |> String.trim);
   Alcotest.check errs "an insertion undoes what the parser did"
     [ (0, "expected ')', found 'x'") ]
-    (entries d);
-  let branch d () =
+    (entries ());
+  let branch () =
     or_
       (fun () ->
-        require d
+        require
           (fun () ->
             ignore (char 'a');
             commit ()
@@ -897,22 +869,20 @@ let test_require_commit () =
       )
       ()
   in
-  let d = Diagnostics.create () in
   Alcotest.(check string)
-    "commit in require: without the collector"
+    "commit in require: with ~recover:false"
     "Error at 1: expected 'b', found 'c'"
-    (show_result Fun.id (parse "ac" (branch d)));
+    (show_result Fun.id (parse "ac" branch));
   Alcotest.(check string)
-    "commit in require: with the collector, it reaches the or_"
+    "commit in require: with ~recover:true, it reaches the or_"
     "Error at 1: expected 'b', found 'c'"
-    (show_result Fun.id (parse ~diagnostics:d "ac" (branch d)))
+    (show_result Fun.id (parse ~recover:true "ac" branch))
 
 let test_require_undoes_parser () =
-  let d = Diagnostics.create () in
   let cut_in_require () =
     or_
       (fun () ->
-        require d
+        require
           (fun () ->
             cut ();
             ignore (char 'x')
@@ -929,13 +899,12 @@ let test_require_undoes_parser () =
   in
   Alcotest.(check string)
     "a cut in require reaches the or_" "Error at 0: expected 'z', found 'y'"
-    (show_result Fun.id (parse ~diagnostics:d "y" cut_in_require));
+    (show_result Fun.id (parse ~recover:true "y" cut_in_require));
   let r = Ref.create 0 in
-  let d = Diagnostics.create () in
   let value =
-    parse ~diagnostics:d "q" (fun () ->
+    parse ~recover:true "q" (fun () ->
         Ref.set r 0;
-        require d
+        require
           (fun () ->
             Ref.set r 1;
             commit ();
@@ -953,11 +922,10 @@ let test_require_undoes_parser () =
 let test_dropped_element_undoes_ref () =
   let run ?sep input element =
     let cell = Ref.create 0 in
-    let d = Diagnostics.create () in
     show_result string_of_int
-      (parse ~consume:`Partial ~diagnostics:d input (fun () ->
+      (parse ~consume:`Partial ~recover:true input (fun () ->
            ignore
-             (list ?sep d
+             (list ?sep
                 ~close:(fun () -> false)
                 ~sync:ignore (element cell) ignore ()
              );
@@ -994,10 +962,9 @@ type custom_error += Probe_error
 
 let test_require_fail_rule () =
   let run p =
-    let d = Diagnostics.create () in
     let r =
-      parse ~diagnostics:d "ac" (fun () ->
-          require d
+      parse ~recover:true "ac" (fun () ->
+          require
             (fun () ->
               or_
                 (fun () ->
@@ -1010,7 +977,7 @@ let test_require_fail_rule () =
           ignore (take 2)
       )
     in
-    (Result.is_ok r, entries d)
+    (Result.is_ok r, entries ())
   in
   Alcotest.(check (pair bool errs))
     "fail after a branch that read further: no insertion" (false, [])
@@ -1032,13 +999,12 @@ let test_raising_callbacks () =
   in
   let sync = skip_nested [ ('(', ')') ] (fun c -> c = ',' || c = ')') in
   let guarded name input body =
-    let d = Diagnostics.create () in
     let r =
-      parse ~diagnostics:d input (fun () ->
+      parse ~recover:true input (fun () ->
           let v =
             match
               capture (fun () ->
-                  match body d with s -> s | exception Stop -> "stop"
+                  match body () with s -> s | exception Stop -> "stop"
               )
             with
             | Ok s ->
@@ -1047,7 +1013,8 @@ let test_raising_callbacks () =
                 "error"
           in
           let w =
-            try or_ (fun () -> body d) (fun () -> "or") () with Stop -> "stop"
+            try or_ (fun () -> body ()) (fun () -> "or") ()
+            with Stop -> "stop"
           in
           ignore w;
           ignore (take_while (fun _ -> true));
@@ -1068,8 +1035,8 @@ let test_raising_callbacks () =
   in
   let lst ?(keep = fun e _ -> [ e ]) ?(sync = sync) ?(hole = fun _ -> '?')
       ?(close = fun () -> peek_char () = Some ')') ?(sep = sep_comma)
-      ?(element = digit_ws) d =
-    String.of_seq (List.to_seq (list ~keep ~sep d ~close ~sync element hole ()))
+      ?(element = digit_ws) () =
+    String.of_seq (List.to_seq (list ~keep ~sep ~close ~sync element hole ()))
   in
   let stop _ = raise Stop in
   guarded "keep, missing separator" "1 2)" (lst ~keep:(fun _ _ -> raise Stop));
@@ -1087,19 +1054,19 @@ let test_raising_callbacks () =
            digit_ws ()
      )
     );
-  guarded "require: parser" "x" (fun d ->
-      require d (fun () -> raise Stop) ignore;
+  guarded "require: parser" "x" (fun () ->
+      require (fun () -> raise Stop) ignore;
       "r"
   );
-  guarded "require: missing" "x" (fun d ->
-      require d (fun () -> ignore (char ')')) stop;
+  guarded "require: missing" "x" (fun () ->
+      require (fun () -> ignore (char ')')) stop;
       "r"
   )
 
 let test_trace_order () =
-  let element d () =
+  let element () =
     let c =
-      recover d
+      recover
         ~sync:(fun () -> skip_while (fun c -> c = 'x'))
         digit
         (fun _ -> '?')
@@ -1115,19 +1082,17 @@ let test_trace_order () =
     | _ ->
         ()
   in
-  let d = Diagnostics.create () in
   let r =
-    parse ~trace ~diagnostics:d "1; x)" (fun () ->
+    parse ~trace ~recover:true "1; x)" (fun () ->
         let l =
           list
             ~sep:(fun () ->
               ignore (char ',');
               ws ()
             )
-            d
             ~close:(fun () -> peek_char () = Some ')')
             ~sync:(skip_nested [ ('(', ')') ] (fun c -> c = ',' || c = ')'))
-            (element d)
+            element
             (fun _ -> '!')
             ()
         in
@@ -1138,7 +1103,7 @@ let test_trace_order () =
   Alcotest.(check string) "value" "Ok 1!" (show_result Fun.id r);
   Alcotest.check errs "entries"
     [ (4, "expected ';', found ')'"); (3, "expected ',', found 'x'") ]
-    (entries d);
+    (entries ());
   Alcotest.(check (list string))
     "the event of the inner recover, then one event for each entry, in order"
     [
@@ -1156,13 +1121,11 @@ let test_first_element_fail () =
     else
       fail "not a digit"
   in
-  let run diagnostics =
-    let d = Diagnostics.create () in
+  let run recovering =
     let parser () =
       let l =
         list
           ~sep:(fun () -> ignore (char ','))
-          d
           ~close:(fun () -> peek_char () = Some ')')
           ~sync:ignore element
           (fun _ -> '!')
@@ -1171,18 +1134,13 @@ let test_first_element_fail () =
       ignore (char ')');
       String.of_seq (List.to_seq l)
     in
-    let r =
-      if diagnostics then
-        parse ~diagnostics:d ")" parser
-      else
-        parse ")" parser
-    in
-    (show_result Fun.id r, entries d)
+    let r = parse ~recover:recovering ")" parser in
+    (show_result Fun.id r, entries ())
   in
   Alcotest.(check (pair string errs))
-    "with the collector: an empty list and no entry" ("Ok ", []) (run true);
+    "with ~recover:true: an empty list and no entry" ("Ok ", []) (run true);
   Alcotest.(check (pair string errs))
-    "without the collector: as sep_by" ("Ok ", []) (run false)
+    "with ~recover:false: as sep_by" ("Ok ", []) (run false)
 
 let test_fail_at_close_ends_list () =
   let element () =
@@ -1192,9 +1150,9 @@ let test_fail_at_close_ends_list () =
     else
       fail "not a digit"
   in
-  let parser ?sep ?trailing d () =
+  let parser ?sep ?trailing () =
     let l =
-      list ?sep ?trailing d
+      list ?sep ?trailing
         ~close:(fun () -> peek_char () = Some ')')
         ~sync:ignore element
         (fun _ -> '!')
@@ -1204,15 +1162,11 @@ let test_fail_at_close_ends_list () =
     String.of_seq (List.to_seq l)
   in
   let run ?sep ?trailing input =
-    let unused = Diagnostics.create () in
-    let plain =
-      show_result Fun.id (parse input (parser ?sep ?trailing unused))
-    in
-    let d = Diagnostics.create () in
+    let plain = show_result Fun.id (parse input (parser ?sep ?trailing)) in
     let collected =
-      show_result Fun.id (parse ~diagnostics:d input (parser ?sep ?trailing d))
+      show_result Fun.id (parse ~recover:true input (parser ?sep ?trailing))
     in
-    (plain, collected, entries d)
+    (plain, collected, entries ())
   in
   let check name input ?sep ?trailing expected =
     Alcotest.(check (triple string string errs))
@@ -1224,10 +1178,9 @@ let test_fail_at_close_ends_list () =
     ~sep:(fun () -> ignore (char ','))
     ~trailing:true "Ok 12"
 
-let test_no_collector_is_plain () =
+let test_recover_false_is_plain () =
   let rs = Random.State.make [| 2026; 11; 17 |] in
   let pieces = [| "{"; "}"; ","; ", "; "1"; "2 "; "+"; " "; "?"; "(" |] in
-  let unused = Diagnostics.create () in
   let many_braces () =
     sym '{' ();
     let xs = many expr () in
@@ -1236,10 +1189,8 @@ let test_no_collector_is_plain () =
   in
   let list_many () =
     sym '{' ();
-    let xs =
-      list unused ~close:(at '}') ~sync:ignore expr (fun _ -> Hole_expr) ()
-    in
-    require unused (sym '}') ignore;
+    let xs = list ~close:(at '}') ~sync:ignore expr (fun _ -> Hole_expr) () in
+    require (sym '}') ignore;
     xs
   in
   let same show input listed plain =
@@ -1258,22 +1209,21 @@ let test_no_collector_is_plain () =
            )
           )
     in
-    same show_exprs input (braces unused) strict_braces;
-    same show_exprs input (braces ~trailing:true unused) loose_braces;
-    same show_opts input (opt_braces unused) opt_strict;
+    same show_exprs input braces strict_braces;
+    same show_exprs input (braces ~trailing:true) loose_braces;
+    same show_opts input opt_braces opt_strict;
     same show_exprs input list_many many_braces
   done
 
 let test_require_furthest_failure () =
   let run p =
-    let d = Diagnostics.create () in
     let r =
-      parse ~diagnostics:d "ax" (fun () ->
-          require d p ignore;
+      parse ~recover:true "ax" (fun () ->
+          require p ignore;
           literal "ax"
       )
     in
-    (show_result (fun () -> "") r |> String.trim, entries d)
+    (show_result (fun () -> "") r |> String.trim, entries ())
   in
   let a_then_b () =
     ignore (char 'a');
@@ -1315,18 +1265,17 @@ let test_progress () =
     steps := 0;
     max_steps := (20 * len) + 20;
     input_length := len;
-    let d = Diagnostics.create () in
-    ( match parse ~diagnostics:d input (program d) with
+    ( match parse ~recover:true input program with
     | Ok _ | Error _ ->
         ()
     | exception e ->
         Alcotest.failf "%S: %s" input (Printexc.to_string e)
     );
     List.iter
-      (fun { Diagnostics.pos; _ } ->
+      (fun { pos; _ } ->
         if pos < 0 || pos > len then Alcotest.failf "%S: entry at %d" input pos
       )
-      (Diagnostics.to_list d)
+      (get_diagnostics ())
   done;
   max_steps := max_int;
   input_length := max_int
@@ -1370,14 +1319,13 @@ let same_but_found on_string on_stream =
 let test_streaming () =
   List.iter
     (fun input ->
-      let d = Diagnostics.create () in
       let r =
-        parse_source ~backtrack_window:64 ~diagnostics:d (bytes_source input)
-          (program d)
+        parse_source ~backtrack_window:64 ~recover:true (bytes_source input)
+          program
       in
+      let streamed = entries () in
       let value, expected = run input in
       Alcotest.(check string) input value (show_result show_stmts r);
-      let streamed = entries d in
       Alcotest.(check int)
         (input ^ ": count") (List.length expected) (List.length streamed);
       List.iter2
@@ -1401,14 +1349,12 @@ let test_streaming () =
     String.concat " "
       (List.init 2000 (fun i -> Printf.sprintf "let x = %d;" (i mod 10)))
   in
-  let d = Diagnostics.create () in
   match
-    parse_source ~backtrack_window:32 ~diagnostics:d (bytes_source long)
-      (program d)
+    parse_source ~backtrack_window:32 ~recover:true (bytes_source long) program
   with
   | Ok l ->
       Alcotest.(check int) "long input in a small window" 2000 (List.length l);
-      Alcotest.check errs "nothing recorded" [] (entries d)
+      Alcotest.check errs "nothing recorded" [] (entries ())
   | Error e ->
       Alcotest.fail (error_message e)
 
@@ -1422,21 +1368,20 @@ let iter_a () =
 let comma_only () = ignore (char ',')
 let rest () = take_while (fun _ -> true)
 
-let run_iter ?(window = 4) ~collector ~stream input p =
+let run_iter ?(window = 4) ~recovering ~stream input p =
   Buffer.clear given;
-  let d = Diagnostics.create () in
   let r =
     match
-      match (stream, collector) with
+      match (stream, recovering) with
       | false, true ->
-          parse ~diagnostics:d input (p d)
+          parse ~recover:true input p
       | false, false ->
-          parse input (p d)
+          parse input p
       | true, true ->
-          parse_source ~backtrack_window:window ~diagnostics:d
-            (bytes_source input) (p d)
+          parse_source ~backtrack_window:window ~recover:true
+            (bytes_source input) p
       | true, false ->
-          parse_source ~backtrack_window:window (bytes_source input) (p d)
+          parse_source ~backtrack_window:window (bytes_source input) p
     with
     | Ok s ->
         "Ok " ^ s
@@ -1448,14 +1393,17 @@ let run_iter ?(window = 4) ~collector ~stream input p =
   Printf.sprintf "f got %d; %s; entries [%s]" (Buffer.length given) r
     (String.concat "; "
        (List.map
-          (fun (x : _ Diagnostics.entry) ->
-            Printf.sprintf "%d:%s" x.pos (error_message x.value)
-          )
-          (Diagnostics.to_list d)
+          (function
+            | { pos; value = Recovered e } ->
+                Printf.sprintf "%d:%s" pos (error_message e)
+            | _ ->
+                Alcotest.fail "a diagnostic that is not an error"
+            )
+          (get_diagnostics ())
        )
     )
 
-let check_iter name input p ~collector ~plain =
+let check_iter name input p ~recovering ~plain =
   List.iter
     (fun stream ->
       let where =
@@ -1465,19 +1413,19 @@ let check_iter name input p ~collector ~plain =
           "string"
       in
       Alcotest.(check string)
-        (Printf.sprintf "%s, %s, with the collector" name where)
-        collector
-        (run_iter ~collector:true ~stream input p);
+        (Printf.sprintf "%s, %s, with ~recover:true" name where)
+        recovering
+        (run_iter ~recovering:true ~stream input p);
       Alcotest.(check string)
-        (Printf.sprintf "%s, %s, without the collector" name where)
+        (Printf.sprintf "%s, %s, with ~recover:false" name where)
         plain
-        (run_iter ~collector:false ~stream input p)
+        (run_iter ~recovering:false ~stream input p)
     )
     [ false; true ]
 
-let at_closer failure d () =
+let at_closer failure () =
   let l =
-    list ~sep:comma_only d
+    list ~sep:comma_only
       ~close:(fun () -> peek_char () = Some 'a')
       ~sync:ignore
       (fun () ->
@@ -1495,11 +1443,11 @@ let a20b = String.make 20 'a' ^ "b"
 let test_iter_first_at_closer () =
   check_iter "first element at the closer, then fail" a20b
     (at_closer (fun () -> fail "u"))
-    ~collector:"f got 20; Error at 20: u; entries []"
+    ~recovering:"f got 20; Error at 20: u; entries []"
     ~plain:"f got 20; Error at 20: u; entries []";
   check_iter "first element at the closer, then a primitive failure" a20b
     (at_closer (fun () -> ignore (char 'z')))
-    ~collector:"f got 20; Error at 20: expected 'z', found 'b'; entries []"
+    ~recovering:"f got 20; Error at 20: expected 'z', found 'b'; entries []"
     ~plain:"f got 20; Error at 20: expected 'z', found 'b'; entries []"
 
 let iter_element () =
@@ -1518,7 +1466,7 @@ let iter_in_element ~release =
     else
       ""
   in
-  let collector value =
+  let recovering value =
     if release then
       Printf.sprintf "f got 2; Ok %s|; entries []" value
     else
@@ -1527,10 +1475,10 @@ let iter_in_element ~release =
   check_iter
     (name "an element without ~sep")
     "baab"
-    (fun d () ->
+    (fun () ->
       ignore (char 'b');
       let l =
-        list ~release d
+        list ~release
           ~close:(fun () -> false)
           ~sync:ignore iter_element
           (fun _ -> "H")
@@ -1538,14 +1486,14 @@ let iter_in_element ~release =
       in
       String.concat "," l ^ "|" ^ rest ()
     )
-    ~collector:(collector "e") ~plain:"f got 2; Ok e|; entries []";
+    ~recovering:(recovering "e") ~plain:"f got 2; Ok e|; entries []";
   check_iter
     (name "an element after a separator")
     "b,aab"
-    (fun d () ->
+    (fun () ->
       ignore (char 'b');
       let l =
-        list ~release ~sep:comma_only d
+        list ~release ~sep:comma_only
           ~close:(fun () -> false)
           ~sync:ignore iter_element
           (fun _ -> "H")
@@ -1553,17 +1501,17 @@ let iter_in_element ~release =
       in
       String.concat "," l ^ "|" ^ rest ()
     )
-    ~collector:(collector "e,e") ~plain:"f got 2; Ok e,e|; entries []"
+    ~recovering:(recovering "e,e") ~plain:"f got 2; Ok e,e|; entries []"
 
 let test_iter_element () = iter_in_element ~release:false
 let test_iter_element_release () = iter_in_element ~release:true
 
 let test_iter_missing_separator () =
   check_iter "an element after a missing separator" "b aab"
-    (fun d () ->
+    (fun () ->
       ignore (char 'b');
       let l =
-        list ~sep:comma_only d
+        list ~sep:comma_only
           ~close:(fun () -> false)
           ~sync:ignore
           (fun () ->
@@ -1575,15 +1523,15 @@ let test_iter_missing_separator () =
       in
       String.concat "," l ^ "|" ^ rest ()
     )
-    ~collector:"f got 0; Invalid_argument; entries []"
+    ~recovering:"f got 0; Invalid_argument; entries []"
     ~plain:"f got 2; Ok e|; entries []"
 
 let test_iter_at_end () =
   check_iter "an element after a separator at the end of the input" "b1,"
-    (fun d () ->
+    (fun () ->
       ignore (char 'b');
       let l =
-        list ~sep:comma_only d
+        list ~sep:comma_only
           ~close:(fun () -> false)
           ~sync:ignore
           (fun () ->
@@ -1600,14 +1548,14 @@ let test_iter_at_end () =
       in
       String.concat "," l ^ "|" ^ rest ()
     )
-    ~collector:"f got 0; Ok e|,; entries []"
+    ~recovering:"f got 0; Ok e|,; entries []"
     ~plain:"f got 0; Ok e|,; entries []"
 
 let test_iter_close () =
   check_iter "close" "aab"
-    (fun d () ->
+    (fun () ->
       let l =
-        list ~sep:comma_only d
+        list ~sep:comma_only
           ~close:(fun () ->
             iter_a ();
             true
@@ -1619,13 +1567,13 @@ let test_iter_close () =
       in
       String.concat "," l ^ "|" ^ rest ()
     )
-    ~collector:"f got 0; Invalid_argument; entries []"
+    ~recovering:"f got 0; Invalid_argument; entries []"
     ~plain:"f got 0; Ok e|aab; entries []"
 
 let test_iter_require () =
   check_iter "require" "aab"
-    (fun d () ->
-      require d
+    (fun () ->
+      require
         (fun () ->
           iter_a ();
           (fail "u" : unit)
@@ -1633,11 +1581,11 @@ let test_iter_require () =
         ignore;
       rest ()
     )
-    ~collector:"f got 0; Invalid_argument; entries []"
+    ~recovering:"f got 0; Invalid_argument; entries []"
     ~plain:"f got 2; Error at 2: u; entries []";
   check_iter "require at the end of the input" ""
-    (fun d () ->
-      require d
+    (fun () ->
+      require
         (fun () ->
           iter_a ();
           ignore (char ')')
@@ -1645,12 +1593,12 @@ let test_iter_require () =
         ignore;
       rest ()
     )
-    ~collector:"f got 0; Invalid_argument; entries []"
+    ~recovering:"f got 0; Invalid_argument; entries []"
     ~plain:"f got 0; Error at 0: expected ')', found end of input; entries []"
 
-let commit_at_end ~release tail d () =
+let commit_at_end ~release tail () =
   let l =
-    list ~release ~sep:comma_only d
+    list ~release ~sep:comma_only
       ~close:(fun () -> peek_char () = Some ')')
       ~sync:ignore
       (fun () ->
@@ -1687,8 +1635,8 @@ let test_commit_at_end () =
     (fun release ->
       List.iter
         (fun (name, tail, later, in_or, in_optional) ->
-          let left d () =
-            let s = commit_at_end ~release tail d () in
+          let left () =
+            let s = commit_at_end ~release tail () in
             if later then ignore (char 'q');
             s
           in
@@ -1703,39 +1651,39 @@ let test_commit_at_end () =
           check_iter
             ("commit at the end of the input, in or_, " ^ name)
             "n,"
-            (fun d () ->
+            (fun () ->
               or_
-                (fun () -> left d ())
+                (fun () -> left ())
                 (fun () ->
                   ignore (rest ());
                   "ALT"
                 )
                 ()
             )
-            ~collector:(Printf.sprintf "f got 0; %s; entries []" in_or)
+            ~recovering:(Printf.sprintf "f got 0; %s; entries []" in_or)
             ~plain:(Printf.sprintf "f got 0; %s; entries []" in_or);
           check_iter
             ("commit at the end of the input, in optional, " ^ name)
             "n,"
-            (fun d () ->
-              match optional (fun () -> left d ()) () with
+            (fun () ->
+              match optional (fun () -> left ()) () with
               | Some s ->
                   s
               | None ->
                   ignore (rest ());
                   "NONE"
             )
-            ~collector:(Printf.sprintf "f got 0; %s; entries []" in_optional)
+            ~recovering:(Printf.sprintf "f got 0; %s; entries []" in_optional)
             ~plain:(Printf.sprintf "f got 0; %s; entries []" in_optional)
         )
         tails
     )
     [ false; true ]
 
-let committing_braces d () =
+let committing_braces () =
   sym '{' ();
   let xs =
-    list ~sep:(sym ',') d
+    list ~sep:(sym ',')
       ~close:(fun () -> peek_char () = Some '}' || peek_char () = Some '^')
       ~sync:skip_argument
       (fun () ->
@@ -1760,7 +1708,7 @@ let committing_braces d () =
       (fun _ -> "H")
       ()
   in
-  require d (sym '}') ignore;
+  require (sym '}') ignore;
   end_of_input ();
   String.concat "," xs
 
@@ -1778,14 +1726,14 @@ let test_commit_never_reaches_the_caller () =
     in
     List.iter
       (fun stream ->
-        let run collector p =
-          run_iter ~window:64 ~collector ~stream input (fun d () -> p d)
+        let run recovering p =
+          run_iter ~window:64 ~recovering ~stream input p
         in
-        let alone collector = run collector (fun d -> committing_braces d ()) in
-        let in_or collector =
-          run collector (fun d ->
+        let alone recovering = run recovering committing_braces in
+        let in_or recovering =
+          run recovering (fun () ->
               or_
-                (fun () -> committing_braces d ())
+                (fun () -> committing_braces ())
                 (fun () ->
                   ignore (rest ());
                   "ALT"
@@ -1796,7 +1744,7 @@ let test_commit_never_reaches_the_caller () =
         let ok r = String.length r > 13 && String.sub r 0 12 = "f got 0; Ok " in
         let a = alone false in
         List.iter
-          (fun collector ->
+          (fun recovering ->
             let expected =
               if ok a then
                 a
@@ -1804,10 +1752,10 @@ let test_commit_never_reaches_the_caller () =
                 "f got 0; Ok ALT; entries []"
             in
             Alcotest.(check string)
-              (Printf.sprintf "%S, collector %b, stream %b: or_ around list"
-                 input collector stream
+              (Printf.sprintf "%S, recovering %b, stream %b: or_ around list"
+                 input recovering stream
               )
-              expected (in_or collector)
+              expected (in_or recovering)
           )
           [ true; false ];
         let plain = alone false in
@@ -1820,9 +1768,9 @@ let test_commit_never_reaches_the_caller () =
   done
 
 let test_commit_in_first_at_closer () =
-  let first element d () =
+  let first element () =
     let l =
-      list ~sep:comma_only d
+      list ~sep:comma_only
         ~close:(fun () -> peek_char () = Some 'a')
         ~sync:ignore element
         (fun _ -> "H")
@@ -1830,8 +1778,8 @@ let test_commit_in_first_at_closer () =
     in
     String.concat "," l ^ "|" ^ rest ()
   in
-  let pin name element ~collector ~plain =
-    check_iter name "ab" (first element) ~collector ~plain
+  let pin name element ~recovering ~plain =
+    check_iter name "ab" (first element) ~recovering ~plain
   in
   pin "commit after a, then fail"
     (fun () ->
@@ -1839,7 +1787,7 @@ let test_commit_in_first_at_closer () =
       commit ();
       fail "u"
     )
-    ~collector:"f got 0; Error at 1: u; entries []"
+    ~recovering:"f got 0; Error at 1: u; entries []"
     ~plain:"f got 0; Error at 1: u; entries []";
   pin "cut after a, then fail"
     (fun () ->
@@ -1847,21 +1795,21 @@ let test_commit_in_first_at_closer () =
       cut ();
       fail "u"
     )
-    ~collector:"f got 0; Error at 1: u; entries []"
+    ~recovering:"f got 0; Error at 1: u; entries []"
     ~plain:"f got 0; Error at 1: u; entries []";
   pin "commit at the start, then fail"
     (fun () ->
       commit ();
       fail "u"
     )
-    ~collector:"f got 0; Error at 0: u; entries []"
+    ~recovering:"f got 0; Error at 0: u; entries []"
     ~plain:"f got 0; Error at 0: u; entries []";
   pin "no commit, then fail"
     (fun () ->
       ignore (char 'a');
       fail "u"
     )
-    ~collector:"f got 0; Ok |ab; entries []"
+    ~recovering:"f got 0; Ok |ab; entries []"
     ~plain:"f got 0; Ok |ab; entries []";
   pin "cut inside a context, then fail"
     (fun () ->
@@ -1871,7 +1819,7 @@ let test_commit_in_first_at_closer () =
           fail "u"
       )
     )
-    ~collector:"f got 0; Error at 1: u; entries []"
+    ~recovering:"f got 0; Error at 1: u; entries []"
     ~plain:"f got 0; Error at 1: u; entries []"
 
 let () =
@@ -1885,7 +1833,7 @@ let () =
             test_never_accepts_invalid;
           test_case "valid input: same as many and sep_by" `Quick
             test_valid_same;
-          test_case "no collector" `Quick test_no_collector;
+          test_case "~recover:false" `Quick test_recover_false;
           test_case "require" `Quick test_require;
           test_case "require: expected set" `Quick test_require_expected_set;
           test_case "trace" `Quick test_trace;
@@ -1911,8 +1859,8 @@ let () =
             test_first_element_fail;
           test_case "fail at the closer ends the list" `Quick
             test_fail_at_close_ends_list;
-          test_case "without the collector: the plain parser" `Quick
-            test_no_collector_is_plain;
+          test_case "with ~recover:false: the plain parser" `Quick
+            test_recover_false_is_plain;
           test_case "iter: first element at the closer" `Quick
             test_iter_first_at_closer;
           test_case "iter: an element" `Quick test_iter_element;

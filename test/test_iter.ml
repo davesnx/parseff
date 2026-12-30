@@ -477,24 +477,28 @@ let raises_invalid name run =
 
 let elements f () = Parseff.sep_by_iter number comma f ()
 
+type Parseff.diagnostic += Iter_note of string
+
 let test_zero_width_effects_kept () =
-  let d = Parseff.Diagnostics.create () in
   let z = Parseff.Ref.create 0 in
   let result =
-    Parseff.parse ~diagnostics:d "" (fun () ->
+    Parseff.parse ~recover:true "" (fun () ->
         let _ =
           Parseff.many
             (fun () ->
               Parseff.Ref.set z 7;
-              Parseff.warn d "w";
+              Parseff.warn (Iter_note "w");
               Parseff.sep_by_iter
                 (fun () -> Parseff.take_while (fun c -> c = 'a'))
                 comma ignore ()
             )
             ()
         in
-        (Parseff.Ref.get z, Parseff.Diagnostics.length d)
+        Parseff.Ref.get z
     )
+  in
+  let result =
+    Result.map (fun v -> (v, List.length (Parseff.get_diagnostics ()))) result
   in
   Alcotest.(check (result (pair int int) string))
     "Ref change and diagnostic before the value are kept"
@@ -545,11 +549,10 @@ let test_ref_in_callback_unowned () =
   Alcotest.(check (list int)) "Ref.get in f" [ 1; 0 ] !seen
 
 let test_warn_in_callback () =
-  let d = Parseff.Diagnostics.create () in
   let msg =
     message_of (fun () ->
-        Parseff.parse ~diagnostics:d "1" (fun () ->
-            Parseff.take_iter 1 (fun _ -> Parseff.warn d "w")
+        Parseff.parse ~recover:true "1" (fun () ->
+            Parseff.take_iter 1 (fun _ -> Parseff.warn (Iter_note "w"))
         )
     )
   in
@@ -557,8 +560,7 @@ let test_warn_in_callback () =
     ("names the *_iter functions: " ^ msg)
     true (contains msg "_iter")
 
-let test_recover_raises_with_collector () =
-  let errs = Parseff.Diagnostics.create () in
+let test_recover_raises_with_recover () =
   let got = ref 0 in
   let items () =
     Parseff.many_iter
@@ -571,7 +573,7 @@ let test_recover_raises_with_collector () =
       ()
   in
   let in_recover () =
-    Parseff.recover errs ~sync:ignore
+    Parseff.recover ~sync:ignore
       (fun () ->
         items ();
         "ok"
@@ -582,7 +584,6 @@ let test_recover_raises_with_collector () =
     String.concat ","
       (Parseff.list
          ~sep:(fun () -> ignore (comma ()))
-         errs
          ~close:(fun () -> false)
          ~sync:ignore
          (fun () ->
@@ -597,23 +598,22 @@ let test_recover_raises_with_collector () =
     (fun (name, p) ->
       got := 0;
       Alcotest.(check (result string string))
-        (name ^ " without the collector")
+        (name ^ " with ~recover:false")
         (Ok "ok")
         (Result.map_error Parseff.error_message (Parseff.parse "1;2;" p));
       Alcotest.(check int) (name ^ " values") 2 !got;
-      raises_invalid (name ^ " with the collector") (fun () ->
-          Parseff.parse ~diagnostics:errs "1;2;" p
+      raises_invalid (name ^ " with ~recover:true") (fun () ->
+          Parseff.parse ~recover:true "1;2;" p
       )
     )
     [ ("recover", in_recover); ("list ~sep", in_list) ]
 
 let test_barriers_raise () =
-  let d = Parseff.Diagnostics.create () in
   let ignore_value _ = () in
   List.iter
     (fun (name, wrap) ->
       raises_invalid name (fun () ->
-          Parseff.parse ~diagnostics:d ~consume:`Partial "1,2" (fun () ->
+          Parseff.parse ~recover:true ~consume:`Partial "1,2" (fun () ->
               wrap (elements ignore_value)
           )
       )
@@ -622,7 +622,7 @@ let test_barriers_raise () =
       ("look_ahead", fun p -> Parseff.look_ahead p);
       ("peek_with", fun p -> ignore (Parseff.peek_with p));
       ("capture", fun p -> ignore (Parseff.capture p));
-      ("recover", fun p -> Parseff.recover d ~sync:ignore p ignore);
+      ("recover", fun p -> Parseff.recover ~sync:ignore p ignore);
       ( "take_iter in look_ahead",
         fun _ -> Parseff.look_ahead (fun () -> Parseff.take_iter 1 ignore_value)
       );
@@ -651,11 +651,10 @@ let test_released_capture () =
   Alcotest.(check int) "values" 2 !got
 
 let test_released_recover () =
-  let d = Parseff.Diagnostics.create () in
   let got = ref 0 in
   let r =
-    Parseff.parse ~diagnostics:d "1,2,x" (fun () ->
-        Parseff.recover ~release:true d
+    Parseff.parse ~recover:true "1,2,x" (fun () ->
+        Parseff.recover ~release:true
           ~sync:(fun () -> ignore (Parseff.take_while (fun _ -> true)))
           (fun () ->
             Parseff.sep_by_iter number comma (fun _ -> incr got) ();
@@ -666,7 +665,7 @@ let test_released_recover () =
   in
   Alcotest.(check string) "result" "ok" (show r);
   Alcotest.(check int) "values" 2 !got;
-  Alcotest.(check int) "errors" 1 (Parseff.Diagnostics.length d)
+  Alcotest.(check int) "errors" 1 (List.length (Parseff.get_diagnostics ()))
 
 let test_callback_raises () =
   let calls = ref 0 in
@@ -742,8 +741,8 @@ let () =
           test_case "or_ is sealed" `Quick test_inside_or_seals;
           test_case "optional is sealed" `Quick test_inside_optional_seals;
           test_case "barriers raise" `Quick test_barriers_raise;
-          test_case "recover raises only with its collector" `Quick
-            test_recover_raises_with_collector;
+          test_case "recover raises only with ~recover:true" `Quick
+            test_recover_raises_with_recover;
           test_case "capture ~release" `Quick test_released_capture;
           test_case "Ref undone in a failed element" `Quick
             test_ref_undone_in_element;

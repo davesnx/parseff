@@ -622,9 +622,8 @@ let test_parse_partial () =
       Alcotest.fail "Expected success"
 
 let test_parse_consume_all_requires_eof () =
-  let diagnostics = Parseff.Diagnostics.create () in
   let outcome =
-    Parseff.parse ~diagnostics "abcXYZ" (fun () -> Parseff.literal "abc")
+    Parseff.parse ~recover:true "abcXYZ" (fun () -> Parseff.literal "abc")
   in
   match outcome with
   | Ok _ ->
@@ -639,28 +638,34 @@ let test_parse_consume_all_requires_eof () =
       Alcotest.(check int) "error position" 3 pos;
       Alcotest.(check int)
         "no diagnostics" 0
-        (Parseff.Diagnostics.length diagnostics)
+        (List.length (Parseff.get_diagnostics ()))
   | Error _ ->
       Alcotest.fail "Unexpected error type"
 
-let diag_list d =
+type Parseff.diagnostic += Note of string | Duplicate_key of string
+
+let diag_list () =
   List.map
-    (fun ({ pos; value } : string Parseff.Diagnostics.entry) -> (pos, value))
-    (Parseff.Diagnostics.to_list d)
+    (function
+      | { Parseff.pos; value = Note s } ->
+          (pos, s)
+      | _ ->
+          Alcotest.fail "a diagnostic that is not a Note"
+      )
+    (Parseff.get_diagnostics ())
 
 let test_parse_consume_all_collects_diagnostics () =
-  let diagnostics = Parseff.Diagnostics.create () in
   let parser () =
-    Parseff.warn diagnostics "start";
+    Parseff.warn (Note "start");
     Parseff.literal "ok";
-    Parseff.warn ~pos:0 diagnostics "forced";
+    Parseff.warn ~pos:0 (Note "forced");
     42
   in
-  let outcome = Parseff.parse ~diagnostics "ok" parser in
+  let outcome = Parseff.parse "ok" parser in
   match outcome with
   | Ok n ->
       Alcotest.(check int) "value" 42 n;
-      let got = diag_list diagnostics in
+      let got = diag_list () in
       Alcotest.(check (list (pair int string)))
         "diagnostics"
         [ (0, "start"); (0, "forced") ]
@@ -669,54 +674,51 @@ let test_parse_consume_all_collects_diagnostics () =
       Alcotest.fail "Expected success"
 
 let test_diagnostics_rollback_on_or () =
-  let diagnostics = Parseff.Diagnostics.create () in
   let parser () =
     Parseff.or_
       (fun () ->
-        Parseff.warn diagnostics "left";
+        Parseff.warn (Note "left");
         Parseff.literal "x"
       )
       (fun () ->
-        Parseff.warn diagnostics "right";
+        Parseff.warn (Note "right");
         Parseff.literal "b"
       )
       ()
   in
-  let outcome = Parseff.parse ~diagnostics "b" parser in
+  let outcome = Parseff.parse "b" parser in
   match outcome with
   | Ok _ ->
-      let got = List.map snd (diag_list diagnostics) in
+      let got = List.map snd (diag_list ()) in
       Alcotest.(check (list string)) "only right diagnostic" [ "right" ] got
   | Error _ ->
       Alcotest.fail "Expected success"
 
 let test_diagnostics_rollback_on_look_ahead () =
-  let diagnostics = Parseff.Diagnostics.create () in
   let parser () =
     let _ =
       Parseff.look_ahead (fun () ->
-          Parseff.warn diagnostics "peek";
+          Parseff.warn (Note "peek");
           Parseff.literal "a"
       )
     in
     Parseff.literal "a"
   in
-  let outcome = Parseff.parse ~diagnostics "a" parser in
+  let outcome = Parseff.parse "a" parser in
   match outcome with
   | Ok _ ->
       Alcotest.(check int)
         "no leaked diagnostics" 0
-        (Parseff.Diagnostics.length diagnostics)
+        (List.length (Parseff.get_diagnostics ()))
   | Error _ ->
       Alcotest.fail "Expected success"
 
 let test_diagnostics_rollback_on_many_stop () =
-  let diagnostics = Parseff.Diagnostics.create () in
   let parser () =
     let ds =
       Parseff.many
         (fun () ->
-          Parseff.warn diagnostics "iter";
+          Parseff.warn (Note "iter");
           Parseff.digit ()
         )
         ()
@@ -724,40 +726,38 @@ let test_diagnostics_rollback_on_many_stop () =
     let _ = Parseff.char 'a' in
     ds
   in
-  let outcome = Parseff.parse ~diagnostics "12a" parser in
+  let outcome = Parseff.parse "12a" parser in
   match outcome with
   | Ok ds ->
       Alcotest.(check (list char)) "digits" [ '1'; '2' ] ds;
       Alcotest.(check int)
         "only successful iterations" 2
-        (Parseff.Diagnostics.length diagnostics)
+        (List.length (Parseff.get_diagnostics ()))
   | Error _ ->
       Alcotest.fail "Expected success"
 
 let test_diagnostics_rollback_on_zero_width_stop () =
-  let diagnostics = Parseff.Diagnostics.create () in
   let parser () =
     Parseff.many
       (fun () ->
-        Parseff.warn diagnostics "iter";
+        Parseff.warn (Note "iter");
         Parseff.optional (fun () -> Parseff.char 'x') ()
       )
       ()
   in
-  match Parseff.parse ~diagnostics "xx" parser with
+  match Parseff.parse "xx" parser with
   | Ok items ->
       Alcotest.(check int) "items" 2 (List.length items);
       Alcotest.(check int)
         "the stopping iteration leaves no diagnostic" 2
-        (Parseff.Diagnostics.length diagnostics)
+        (List.length (Parseff.get_diagnostics ()))
   | Error _ ->
       Alcotest.fail "Expected success"
 
 let test_error_contains_diagnostics () =
-  let diagnostics = Parseff.Diagnostics.create () in
   let outcome =
-    Parseff.parse ~diagnostics "y" (fun () ->
-        Parseff.warn diagnostics "before-failure";
+    Parseff.parse "y" (fun () ->
+        Parseff.warn (Note "before-failure");
         Parseff.literal "x"
     )
   in
@@ -767,7 +767,7 @@ let test_error_contains_diagnostics () =
   | Error ({ kind = Expected { found = Text _; _ }; _ } as e) ->
       let pos = e.range.start in
       Alcotest.(check int) "error position" 0 pos;
-      let got = List.map snd (diag_list diagnostics) in
+      let got = List.map snd (diag_list ()) in
       Alcotest.(check (list string))
         "diagnostics preserved" [ "before-failure" ] got
   | Error _ ->
@@ -907,117 +907,208 @@ let test_one_of_success () =
   | Error _ ->
       Alcotest.fail "Expected success"
 
-let raises_invalid_argument f =
-  match f () with _ -> false | exception Invalid_argument _ -> true
+let during_parse =
+  Invalid_argument "Parseff.get_diagnostics: called during a parse"
 
-let test_warn_into_other_collector_raises () =
-  let given = Parseff.Diagnostics.create () in
-  let other = Parseff.Diagnostics.create () in
-  let raises label run =
-    match run () with
-    | exception Invalid_argument _ ->
-        ()
-    | _ ->
-        Alcotest.failf "%s: expected Invalid_argument" label
+let test_get_diagnostics_during_a_parse_raises () =
+  Alcotest.check_raises "from a parser" during_parse (fun () ->
+      ignore
+        (Parseff.parse "" (fun () ->
+             Parseff.warn (Note "w");
+             ignore (Parseff.get_diagnostics ())
+         )
+        )
+  );
+  let seen = ref None in
+  let trace _ =
+    if !seen = None then
+      seen :=
+        Some
+          ( match Parseff.get_diagnostics () with
+          | _ ->
+              "returned"
+          | exception Invalid_argument msg ->
+              msg
+          )
   in
-  raises "other collector" (fun () ->
-      Parseff.parse ~diagnostics:given "" (fun () ->
-          Parseff.warn given "z";
-          Parseff.warn other "x"
+  ignore
+    (Parseff.parse ~trace "a" (fun () ->
+         Parseff.context "c" (fun () -> Parseff.char 'a')
+     )
+    );
+  Alcotest.(check (option string))
+    "from a ~trace callback"
+    (Some "Parseff.get_diagnostics: called during a parse") !seen
+
+let test_get_diagnostics_after_ok_and_error () =
+  ( match
+      Parseff.parse "ab" (fun () ->
+          Parseff.warn (Note "first");
+          Parseff.literal "a";
+          Parseff.warn (Note "second");
+          Parseff.literal "b";
+          Parseff.warn ~pos:0 (Note "third")
       )
+    with
+  | Ok () ->
+      Alcotest.(check (list (pair int string)))
+        "after Ok"
+        [ (0, "first"); (1, "second"); (0, "third") ]
+        (diag_list ())
+  | Error _ ->
+      Alcotest.fail "Expected success"
   );
-  raises "other collector with ~pos" (fun () ->
-      Parseff.parse ~diagnostics:given "" (fun () ->
-          Parseff.warn ~pos:3 other "y"
-      )
-  );
-  Alcotest.(check int) "other is empty" 0 (Parseff.Diagnostics.length other);
+  match
+    Parseff.parse "ax" (fun () ->
+        Parseff.literal "a";
+        Parseff.warn (Note "before");
+        Parseff.literal "b"
+    )
+  with
+  | Ok () ->
+      Alcotest.fail "Expected failure"
+  | Error e ->
+      Alcotest.(check int) "error position" 1 e.range.start;
+      Alcotest.(check (list (pair int string)))
+        "after Error"
+        [ (1, "before") ]
+        (diag_list ())
+
+let test_next_parse_replaces_diagnostics () =
+  let run () = ignore (Parseff.parse "" (fun () -> Parseff.warn (Note "w"))) in
+  run ();
+  run ();
+  Alcotest.(check (list (pair int string)))
+    "one per parse"
+    [ (0, "w") ]
+    (diag_list ());
+  ignore (Parseff.parse "" (fun () -> ()));
+  Alcotest.(check (list (pair int string))) "a parse with none" [] (diag_list ())
+
+let test_nested_parse_diagnostics () =
+  let inner_raised = ref false in
   ( match
       Parseff.parse "" (fun () ->
-          Parseff.warn other "x";
-          2
+          Parseff.warn (Note "outer");
+          ignore (Parseff.parse "" (fun () -> Parseff.warn (Note "inner")));
+          match Parseff.get_diagnostics () with
+          | _ ->
+              ()
+          | exception Invalid_argument _ ->
+              inner_raised := true
       )
     with
-  | Ok n ->
-      Alcotest.(check int) "no collector given: value" 2 n
+  | Ok () ->
+      ()
   | Error _ ->
       Alcotest.fail "Expected success"
   );
-  Alcotest.(check int)
-    "no collector given: nothing recorded" 0
-    (Parseff.Diagnostics.length other);
+  Alcotest.(check bool)
+    "get_diagnostics in the outer parse raises" true !inner_raised;
+  Alcotest.(check (list (pair int string)))
+    "the outer parse finished last"
+    [ (0, "outer") ]
+    (diag_list ())
+
+let test_warn_records_without_recover () =
   ( match
-      Parseff.parse ~diagnostics:given "" (fun () ->
-          Parseff.warn given "z";
-          1
+      Parseff.parse ~recover:false "a" (fun () ->
+          Parseff.warn (Note "w");
+          Parseff.char 'a'
       )
     with
-  | Ok n ->
-      Alcotest.(check int) "value" 1 n
+  | Ok _ ->
+      ()
   | Error _ ->
       Alcotest.fail "Expected success"
   );
-  Alcotest.(check int) "given has one" 1 (Parseff.Diagnostics.length given)
+  Alcotest.(check (list (pair int string)))
+    "recorded"
+    [ (0, "w") ]
+    (diag_list ())
 
-let test_collector_is_reset_by_each_parse () =
-  let diagnostics = Parseff.Diagnostics.create () in
-  let run () =
-    ignore
-      (Parseff.parse ~diagnostics "" (fun () -> Parseff.warn diagnostics "w"))
+let test_recover_false_stops_at_first_error () =
+  let item () =
+    Parseff.recover
+      ~sync:(fun () -> Parseff.skip_while (fun c -> c <> ';'))
+      (fun () -> Parseff.digit ())
+      (fun _ -> '?')
   in
-  run ();
-  run ();
-  Alcotest.(check int) "one per parse" 1 (Parseff.Diagnostics.length diagnostics)
+  let program () =
+    let xs =
+      Parseff.list
+        ~sep:(fun () -> ignore (Parseff.char ';'))
+        ~close:(fun () -> Parseff.peek_char () = Some ')')
+        ~sync:(fun () -> Parseff.skip_while (fun c -> c <> ';' && c <> ')'))
+        item
+        (fun _ -> '!')
+        ()
+    in
+    Parseff.require (fun () -> ignore (Parseff.char ')')) ignore;
+    String.of_seq (List.to_seq xs)
+  in
+  let recovered () =
+    List.map
+      (function
+        | { Parseff.pos; value = Parseff.Recovered e } ->
+            (pos, Parseff.error_message e)
+        | _ ->
+            Alcotest.fail "a diagnostic that is not Recovered"
+        )
+      (Parseff.get_diagnostics ())
+  in
+  let show = function
+    | Ok s ->
+        "Ok " ^ s
+    | Error e ->
+        Printf.sprintf "Error at %d: %s" e.Parseff.range.start
+          (Parseff.error_message e)
+  in
+  let input = "1;x;2" in
+  Alcotest.(check string)
+    "recover:true value" "Ok 1?2"
+    (show (Parseff.parse ~recover:true input program));
+  Alcotest.(check (list (pair int string)))
+    "recover:true records"
+    [
+      (2, "expected digit, found 'x'");
+      (5, "expected ')' or ';', found end of input");
+    ]
+    (recovered ());
+  Alcotest.(check string)
+    "recover:false fails at the first error"
+    "Error at 2: expected digit, found 'x'"
+    (show (Parseff.parse ~recover:false input program));
+  Alcotest.(check (list (pair int string)))
+    "recover:false records nothing" [] (recovered ());
+  Alcotest.(check string)
+    "default is recover:false" "Error at 2: expected digit, found 'x'"
+    (show (Parseff.parse input program))
 
-let test_collector_in_use_by_a_nested_parse () =
-  let diagnostics = Parseff.Diagnostics.create () in
-  Alcotest.(check bool)
-    "nested parse" true
-    (raises_invalid_argument (fun () ->
-         Parseff.parse ~diagnostics "" (fun () ->
-             Parseff.parse ~diagnostics "" (fun () -> ())
-         )
-     )
-    );
-  Alcotest.(check bool)
-    "clear while in use" true
-    (raises_invalid_argument (fun () ->
-         Parseff.parse ~diagnostics "" (fun () ->
-             Parseff.Diagnostics.clear diagnostics
-         )
-     )
-    );
-  Parseff.Diagnostics.clear diagnostics;
-  ignore (Parseff.parse ~diagnostics "" (fun () -> ()));
-  Alcotest.(check bool)
-    "usable again" true
-    (Parseff.Diagnostics.is_empty diagnostics)
-
-type duplicate_key = Duplicate_key of string
-
-let key_value diagnostics () =
+let key_value () =
   let seen = ref [] in
   let pair () =
     let k = Parseff.take_while ~at_least:1 ~label:"key" (fun c -> c <> '=') in
     ignore (Parseff.char '=');
     let v = Parseff.take_while ~at_least:1 ~label:"value" (fun c -> c <> ';') in
-    if List.mem k !seen then Parseff.warn diagnostics (Duplicate_key k);
+    if List.mem k !seen then Parseff.warn (Duplicate_key k);
     seen := k :: !seen;
     (k, v)
   in
   Parseff.sep_by pair (fun () -> ignore (Parseff.char ';')) ()
 
-let duplicates diagnostics =
+let duplicates () =
   List.map
-    (fun ({ pos; value = Duplicate_key k } :
-           duplicate_key Parseff.Diagnostics.entry
-           ) -> (pos, k)
-    )
-    (Parseff.Diagnostics.to_list diagnostics)
+    (function
+      | { Parseff.pos; value = Duplicate_key k } ->
+          (pos, k)
+      | _ ->
+          Alcotest.fail "a diagnostic that is not Duplicate_key"
+      )
+    (Parseff.get_diagnostics ())
 
 let test_key_value_duplicates_on_ok () =
-  let diagnostics = Parseff.Diagnostics.create () in
-  match Parseff.parse ~diagnostics "a=1;b=2;a=3" (key_value diagnostics) with
+  match Parseff.parse "a=1;b=2;a=3" key_value with
   | Ok pairs ->
       Alcotest.(check (list (pair string string)))
         "pairs"
@@ -1026,13 +1117,12 @@ let test_key_value_duplicates_on_ok () =
       Alcotest.(check (list (pair int string)))
         "warnings"
         [ (11, "a") ]
-        (duplicates diagnostics)
+        (duplicates ())
   | Error _ ->
       Alcotest.fail "Expected success"
 
 let test_key_value_duplicates_on_error () =
-  let diagnostics = Parseff.Diagnostics.create () in
-  match Parseff.parse ~diagnostics "a=1;a=2;b" (key_value diagnostics) with
+  match Parseff.parse "a=1;a=2;b" key_value with
   | Ok _ ->
       Alcotest.fail "Expected failure"
   | Error e ->
@@ -1040,7 +1130,7 @@ let test_key_value_duplicates_on_error () =
       Alcotest.(check (list (pair int string)))
         "warnings survive the failure"
         [ (7, "a") ]
-        (duplicates diagnostics)
+        (duplicates ())
 
 type Parseff.custom_error += Bad_value of string
 
@@ -1123,18 +1213,17 @@ let test_consume_default_and_partial () =
       Alcotest.fail "Expected success"
 
 let test_warn_pos_nonzero () =
-  let diagnostics = Parseff.Diagnostics.create () in
   let outcome =
-    Parseff.parse ~diagnostics "ab" (fun () ->
+    Parseff.parse "ab" (fun () ->
         Parseff.literal "ab";
-        Parseff.warn ~pos:5 diagnostics "at-five";
+        Parseff.warn ~pos:5 (Note "at-five");
         42
     )
   in
   match outcome with
   | Ok n ->
       Alcotest.(check int) "value" 42 n;
-      let got = diag_list diagnostics in
+      let got = diag_list () in
       Alcotest.(check (list (pair int string)))
         "diagnostics"
         [ (5, "at-five") ]
@@ -2159,12 +2248,17 @@ let () =
           test_case "preserves end_of_input semantics" `Quick
             test_parse_consume_all_preserves_end_of_input_semantics;
           test_case "warn ~pos nonzero" `Quick test_warn_pos_nonzero;
-          test_case "warn into another collector raises" `Quick
-            test_warn_into_other_collector_raises;
-          test_case "collector reset by each parse" `Quick
-            test_collector_is_reset_by_each_parse;
-          test_case "collector in use by a nested parse" `Quick
-            test_collector_in_use_by_a_nested_parse;
+          test_case "get_diagnostics during a parse raises" `Quick
+            test_get_diagnostics_during_a_parse_raises;
+          test_case "get_diagnostics after Ok and after Error" `Quick
+            test_get_diagnostics_after_ok_and_error;
+          test_case "the next parse replaces the diagnostics" `Quick
+            test_next_parse_replaces_diagnostics;
+          test_case "nested parse" `Quick test_nested_parse_diagnostics;
+          test_case "warn records with ~recover:false" `Quick
+            test_warn_records_without_recover;
+          test_case "~recover:false stops at the first error" `Quick
+            test_recover_false_stops_at_first_error;
           test_case "key=value duplicates on Ok" `Quick
             test_key_value_duplicates_on_ok;
           test_case "key=value duplicates on Error" `Quick

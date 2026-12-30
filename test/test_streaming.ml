@@ -630,9 +630,8 @@ let test_take_while_span_streaming () =
 
 let test_parse_source_consume_all_requires_eof () =
   let src = Parseff.Source.of_string "abcXYZ" in
-  let diagnostics = Parseff.Diagnostics.create () in
   let outcome =
-    Parseff.parse_source ~diagnostics src (fun () ->
+    Parseff.parse_source ~recover:true src (fun () ->
         Parseff.literal "abc";
         "abc"
     )
@@ -645,16 +644,17 @@ let test_parse_source_consume_all_requires_eof () =
       Alcotest.(check int) "error position" 3 pos;
       Alcotest.(check int)
         "no diagnostics" 0
-        (Parseff.Diagnostics.length diagnostics)
+        (List.length (Parseff.get_diagnostics ()))
   | Error _ ->
       Alcotest.fail "Unexpected error type"
 
+type Parseff.diagnostic += Streaming_note of string
+
 let test_parse_source_consume_all_error_has_diagnostics () =
   let src = chunked_source ~chunk_size:1 "x" in
-  let diagnostics = Parseff.Diagnostics.create () in
   let outcome =
-    Parseff.parse_source ~diagnostics src (fun () ->
-        Parseff.warn diagnostics "streaming-warning";
+    Parseff.parse_source ~recover:true src (fun () ->
+        Parseff.warn (Streaming_note "streaming-warning");
         Parseff.literal "y";
         "y"
     )
@@ -665,8 +665,10 @@ let test_parse_source_consume_all_error_has_diagnostics () =
   | Error { kind = Expected { found = Text _; _ }; _ } ->
       let got =
         List.map
-          (fun ({ value; _ } : string Parseff.Diagnostics.entry) -> value)
-          (Parseff.Diagnostics.to_list diagnostics)
+          (function
+            | { Parseff.value = Streaming_note s; _ } -> s | _ -> "other"
+            )
+          (Parseff.get_diagnostics ())
       in
       Alcotest.(check (list string))
         "diagnostics preserved" [ "streaming-warning" ] got

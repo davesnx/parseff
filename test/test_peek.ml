@@ -1,5 +1,7 @@
 open Parseff
 
+type diagnostic += Note of string
+
 let chunked ~chunk_size input =
   let pos = ref 0 in
   Source.of_function (fun buf off len ->
@@ -17,12 +19,12 @@ let show pp = function
 
 let modes = [ ("string", None); ("chunk 1", Some 1); ("chunk 3", Some 3) ]
 
-let run ?diagnostics ?backtrack_window mode input p =
+let run ?recover ?backtrack_window mode input p =
   match mode with
   | None ->
-      parse ?diagnostics ~consume:`Partial input p
+      parse ?recover ~consume:`Partial input p
   | Some chunk_size ->
-      parse_source ?diagnostics ?backtrack_window ~consume:`Partial
+      parse_source ?recover ?backtrack_window ~consume:`Partial
         (chunked ~chunk_size input)
         p
 
@@ -130,26 +132,27 @@ let test_earlier_failure_kept () =
       "c"
   )
 
-let entries d =
+let entries () =
   List.map
-    (fun { Diagnostics.pos; value } -> (pos, value))
-    (Diagnostics.to_list d)
+    (function
+      | { pos; value = Note s } -> (pos, s) | { pos; _ } -> (pos, "unexpected")
+      )
+    (get_diagnostics ())
 
 let test_diagnostics_removed () =
   List.iter
     (fun (mode_name, mode) ->
-      let d = Diagnostics.create () in
       let result =
-        run ~diagnostics:d mode "ab" (fun () ->
-            warn d "before";
+        run ~recover:true mode "ab" (fun () ->
+            warn (Note "before");
             let c, stop =
               peek_with (fun () ->
-                  warn d "inside";
+                  warn (Note "inside");
                   char 'a'
               )
             in
             skip_to stop;
-            warn d "after";
+            warn (Note "after");
             c
         )
       in
@@ -159,7 +162,7 @@ let test_diagnostics_removed () =
       Alcotest.(check (list (pair int string)))
         ("diagnostics, " ^ mode_name)
         [ (0, "before"); (1, "after") ]
-        (entries d)
+        (entries ())
     )
     modes
 
@@ -285,9 +288,8 @@ let test_exception_passes () =
 let test_nested_rollback () =
   List.iter
     (fun (mode_name, mode) ->
-      let d = Diagnostics.create () in
       let result =
-        run ~diagnostics:d mode "ab" (fun () ->
+        run ~recover:true mode "ab" (fun () ->
             let cell = Ref.create 0 in
             let (seen_inside, inner_stop), outer_stop =
               peek_with (fun () ->
@@ -295,12 +297,12 @@ let test_nested_rollback () =
                   Ref.set cell 1;
                   let _, inner_stop =
                     peek_with (fun () ->
-                        warn d "inner";
+                        warn (Note "inner");
                         Ref.set cell 2;
                         char 'b'
                     )
                   in
-                  warn d "outer";
+                  warn (Note "outer");
                   (Ref.get cell, inner_stop)
               )
             in
@@ -312,22 +314,21 @@ let test_nested_rollback () =
         ("result, " ^ mode_name) "Ok 1 2 1 0 0" (show Fun.id result);
       Alcotest.(check (list (pair int string)))
         ("diagnostics, " ^ mode_name)
-        [] (entries d)
+        [] (entries ())
     )
     modes
 
 let test_failure_inside_capture () =
   List.iter
     (fun (mode_name, mode) ->
-      let d = Diagnostics.create () in
       let result =
-        run ~diagnostics:d mode "ab" (fun () ->
+        run ~recover:true mode "ab" (fun () ->
             ignore (char 'a');
             let cell = Ref.create 0 in
             let failed =
               capture (fun () ->
                   peek_with (fun () ->
-                      warn d "inside";
+                      warn (Note "inside");
                       Ref.set cell 1;
                       literal "x"
                   )
@@ -346,7 +347,7 @@ let test_failure_inside_capture () =
         "Ok Error at 1: expected \"x\", found 'b' | 1 0 2" (show Fun.id result);
       Alcotest.(check (list (pair int string)))
         ("diagnostics, " ^ mode_name)
-        [] (entries d)
+        [] (entries ())
     )
     modes
 
@@ -426,15 +427,15 @@ let test_rule_in_token_loop () =
     skip_while (fun c -> c = ' ');
     take_while is_alpha
   in
-  let p d () =
+  let p () =
     let cell = Ref.create 0 in
     let raised_at = ref [] in
     let rec go n =
       let start = position () in
-      warn d "outside";
+      warn (Note "outside");
       ignore
         (peek_with (fun () ->
-             warn d "inside";
+             warn (Note "inside");
              word ()
          )
         );
@@ -518,23 +519,20 @@ let test_rule_in_token_loop () =
     Printf.sprintf "%d words, raised at %d positions" n (List.length !raised_at)
   in
   let expected = Printf.sprintf "Ok %d words, raised at 0 positions" words in
-  let check name result d =
+  let check name result =
     Alcotest.(check string) name expected (show Fun.id result);
     let outside =
-      List.for_all (fun (_, v) -> v = "outside") (entries d)
-      && List.length (entries d) = words + 1
+      List.for_all (fun (_, v) -> v = "outside") (entries ())
+      && List.length (entries ()) = words + 1
     in
     Alcotest.(check bool) (name ^ ", diagnostics") true outside
   in
-  let d = Diagnostics.create () in
-  check "string" (parse ~diagnostics:d ~consume:`Partial input (p d)) d;
+  check "string" (parse ~recover:true ~consume:`Partial input p);
   List.iter
     (fun chunk_size ->
-      let d = Diagnostics.create () in
       check
         (Printf.sprintf "chunk %d" chunk_size)
-        (run ~diagnostics:d ~backtrack_window:16 (Some chunk_size) input (p d))
-        d
+        (run ~recover:true ~backtrack_window:16 (Some chunk_size) input p)
     )
     [ 1; 3; 64 ]
 

@@ -20,7 +20,7 @@ val parse_source :
   ?max_depth:int ->
   ?backtrack_window:int ->
   ?consume:[ `All | `Partial ] ->
-  ?diagnostics:'d Diagnostics.t ->
+  ?recover:bool ->
   Source.t ->
   (unit -> 'a) ->
   ('a, error) Stdlib.result
@@ -48,7 +48,7 @@ To parse a leading part of the source and leave the rest unread, pass `` ~consum
 ```ocaml
 Parseff.parse_source ~consume:`Partial source parser
 ```
-`~diagnostics` collects the diagnostics of the parse. See [`diagnostics`](./diagnostics.md).
+`~recover:true` lets `recover`, `require` and `list` recover from errors. Read the diagnostics with `Parseff.get_diagnostics` after the parse. See [`diagnostics`](./diagnostics.md).
 
 ```ocaml
   let ic = open_in "data.json" in
@@ -66,7 +66,7 @@ Parseff.parse_source ~consume:`Partial source parser
 val parse_source_each :
   ?max_depth:int ->
   ?backtrack_window:int ->
-  ?diagnostics:'d Diagnostics.t ->
+  ?recover:bool ->
   ?trace:(trace_event -> unit) ->
   ?pending:(unit -> bool) ->
   Source.t ->

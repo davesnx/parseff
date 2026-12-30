@@ -1,6 +1,6 @@
 open Ast
 
-let errors : Parseff.error Parseff.Diagnostics.t = Parseff.Diagnostics.create ()
+let reported : int Parseff.Ref.t = Parseff.Ref.create 0
 
 type opener = { kind : string; at : range; indent : int }
 type closer = Chunk | End_only | If_branch | Until
@@ -59,7 +59,10 @@ let report ?word ?region (e : Parseff.error) =
     | None ->
         false
   in
-  if not consequence then Parseff.warn ~pos:e.range.start errors e
+  if not consequence then begin
+    Parseff.warn ~pos:e.range.start (Parseff.Recovered e);
+    Parseff.Ref.set reported (Parseff.Ref.get reported + 1)
+  end
 
 let fail_here ?notes ?help msg : 'a =
   match st.tok with
@@ -1278,7 +1281,7 @@ and local_stat () =
 and parses_as_statement () =
   let snap = Lexer.save () in
   let cut = !last_cut in
-  let before = Parseff.Diagnostics.length errors in
+  let before = Parseff.Ref.get reported in
   let valid =
     Parseff.look_ahead (fun () ->
         match
@@ -1287,7 +1290,7 @@ and parses_as_statement () =
           )
         with
         | Ok parsed ->
-            parsed && Parseff.Diagnostics.length errors = before
+            parsed && Parseff.Ref.get reported = before
         | Error _ ->
             false
     )
@@ -1480,8 +1483,7 @@ let started = ref false
 
 let reset () =
   started := false;
-  returned := None;
-  Parseff.Diagnostics.clear errors
+  returned := None
 
 let one () =
   Parseff.Ref.set unclosed_hints [];

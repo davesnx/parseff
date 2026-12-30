@@ -232,26 +232,52 @@ val render_error :
 
 (** {1 Diagnostics} *)
 
-module Diagnostics : sig
-  type 'd entry = { pos : int; value : 'd }
-  (** A non-fatal diagnostic and the byte offset it refers to. *)
+type diagnostic = ..
+(** The type of the values given to {!val:warn}. It is extensible, as
+    {!type:custom_error}: declare your own cases with
+    [type Parseff.diagnostic += Deprecated of string] and match them after the
+    parse. *)
 
-  type 'd t
-  (** Collects the diagnostics of one parse. ['d] is the type of the values
-      given to {!val:Parseff.warn}. *)
+type diagnostic +=
+  | Recovered of error
+        (** An error that {!recover}, {!require} or {!list} recovered from. They
+            record it only when the runner got [~recover:true]. *)
 
-  val create : unit -> 'd t
+type diagnostic_entry = { pos : int; value : diagnostic }
+(** A diagnostic and the byte offset it refers to. *)
 
-  val to_list : 'd t -> 'd entry list
-  (** Diagnostics in emission order. Available after the parse, on [Ok] and on
-      [Error]. *)
+val get_diagnostics : unit -> diagnostic_entry list
+(** [get_diagnostics ()] is the list of diagnostics of the last parse that
+    finished on this domain, in emission order. It works after an [Ok] result
+    and after an [Error] result. The next parse replaces them. For
+    {!parse_source_each}, it is the diagnostics of the last element that was
+    forced.
 
-  val length : 'd t -> int
-  val is_empty : 'd t -> bool
+    Raises [Invalid_argument] when called during a parse, for example from a
+    parser or from a [~trace] callback.
 
-  val clear : 'd t -> unit
-  (** Empties the collector. Raises [Invalid_argument] while a parse uses it. *)
-end
+    {@ocaml[
+    type Parseff.diagnostic += Deprecated of string
+
+    let declaration () =
+      let k = take_while ~at_least:1 (fun c -> c >= 'a' && c <= 'z') in
+      if k = "var" then warn (Deprecated "use let");
+      k
+
+    let () =
+      match parse "var" declaration with
+      | Ok _ ->
+          List.iter
+            (function
+              | { pos; value = Deprecated msg } ->
+                  Printf.printf "%d: %s\n" pos msg
+              | _ ->
+                  ()
+              )
+            (get_diagnostics ())
+      | Error _ ->
+          ()
+    ]} *)
 
 (** {1 Ref} *)
 
@@ -361,7 +387,7 @@ val print_trace : Format.formatter -> trace_event -> unit
 val parse :
   ?max_depth:int ->
   ?consume:[ `All | `Partial ] ->
-  ?diagnostics:'d Diagnostics.t ->
+  ?recover:bool ->
   ?trace:(trace_event -> unit) ->
   string ->
   (unit -> 'a) ->
@@ -376,14 +402,13 @@ val parse :
     from the start of a buffer. With [`Partial], the result does not say where
     the parser stopped; call {!position} at the end of the parser to read it.
 
-    [diagnostics] is the collector given to {!warn}, {!recover}, {!require} and
-    {!list}. The runner empties it before the parser starts. Read it with
-    {!Diagnostics.to_list} after the parse, whether the result is [Ok] or
-    [Error]. With any other collector, {!recover}, {!require} and {!list} do not
-    recover: the parse fails at the first error, as without them. Thus the same
-    parser can report every error with [~diagnostics] and stop at the first one
-    without it. {!warn} records nothing when the runner got no [~diagnostics],
-    and raises [Invalid_argument] when it got another collector.
+    [recover] is [false] by default. With [~recover:true], {!recover},
+    {!require} and {!list} recover from errors and record each one as a
+    {!Recovered} diagnostic. With [~recover:false], they do not recover: the
+    parse fails at the first error, as without them. Thus the same parser can
+    report every error with [~recover:true] and stop at the first one without
+    it. {!warn} records its diagnostic in both cases. Read the diagnostics with
+    {!get_diagnostics} after the parse, whether the result is [Ok] or [Error].
 
     [trace] receives a {!type:trace_event} when a {!val:context} starts, returns
     and fails. {!print_trace} prints the events as a tree. An exception from
@@ -689,13 +714,10 @@ val error :
 
     For a string message with the same rules, see {!val:fail}. *)
 
-val warn : ?pos:int -> 'd Diagnostics.t -> 'd -> unit
-(** [warn diagnostics d] records [d] at the current position and continues
-    parsing. [warn ~pos diagnostics d] records it at the byte offset [pos]. When
-    the runner got no [~diagnostics], [warn] records nothing, so a parser that
-    warns also runs without a collector. When the runner got a collector,
-    [diagnostics] must be that collector: for any other one [warn] raises
-    [Invalid_argument].
+val warn : ?pos:int -> diagnostic -> unit
+(** [warn d] records the {!type:diagnostic} [d] at the current position and
+    continues parsing. [warn ~pos d] records it at the byte offset [pos]. Read
+    the diagnostics with {!get_diagnostics} after the parse.
 
     A diagnostic lives as long as the input position that it was recorded at.
     When a parser fails and the position goes back, the diagnostics recorded
@@ -831,8 +853,8 @@ val look_ahead : (unit -> 'a) -> 'a
     succeeds, the position stays where it was before — useful for peeking at
     what comes next. Fails if [parser] fails. Diagnostics recorded by [parser]
     with {!warn} are removed when it succeeds, as the position is. {!recover},
-    {!require} and {!list} inside [parser] do not recover: they run as without
-    the collector.
+    {!require} and {!list} inside [parser] do not recover: they run as with
+    [~recover:false].
 
     Example:
     {@ocaml[
@@ -849,7 +871,7 @@ val peek_with : (unit -> 'a) -> 'a * int
     {!warn} and {!Ref} writes made by [parser] are removed, a {!commit} or
     {!cut} inside [parser] has no effect outside it, the failures of its probes
     are forgotten when it succeeds, and the recovery functions inside [parser]
-    run as without the collector.
+    run as with [~recover:false].
 
     Use it with {!skip_to} to read a token once: look at the token, decide, then
     move after it without a second scan. A parser with one token of lookahead
@@ -931,7 +953,7 @@ val capture :
     is final; the [~keep] of {!recover} gets the removed diagnostics. A {!cut}
     or {!commit} in [parser] does not reach past [capture]. [capture] turns a
     failure into a value, as a choice does, so the recovery functions inside
-    [parser] do not recover: [parser] runs as without the collector, as
+    [parser] do not recover: [parser] runs as with [~recover:false], as
     {!recover} says. [Depth_limit_exceeded] and [Backtrack_window_exceeded] are
     not caught. In {!parse_source}, the input that [parser] reads must fit in
     [~backtrack_window]. A traced parse gets a [Captured] event for [Error e].
@@ -963,12 +985,12 @@ val capture :
 
     Example:
     {@ocaml[
-    let statement_or_hole errors () =
+    let statement_or_hole () =
       match capture statement with
       | Ok s ->
           s
       | Error e ->
-          warn ~pos:e.range.start errors e;
+          warn ~pos:e.range.start (Recovered e);
           skip_while (fun c -> c <> ';');
           let _ = char ';' in
           `Hole
@@ -977,21 +999,15 @@ val capture :
 val recover :
   ?release:bool ->
   ?contexts:[ `All | `Inner ] ->
-  ?keep:
-    (error Diagnostics.entry ->
-    error Diagnostics.entry list ->
-    error Diagnostics.entry list
-    ) ->
-  error Diagnostics.t ->
+  ?keep:(diagnostic_entry -> diagnostic_entry list -> diagnostic_entry list) ->
   sync:(unit -> unit) ->
   (unit -> 'a) ->
   (error -> 'a) ->
   'a
-(** [recover errors ~sync parser hole] runs [parser] with {!capture}. If
-    [parser] fails with the error [e], [recover] records [e] in [errors], calls
-    [sync ()] to skip to a point where parsing can continue, and returns
-    [hole e]. Unlike {!capture}, [recover] lets the recovery functions inside
-    [parser] recover.
+(** [recover ~sync parser hole] runs [parser] with {!capture}. If [parser] fails
+    with the error [e], [recover] records [Recovered e], calls [sync ()] to skip
+    to a point where parsing can continue, and returns [hole e]. Unlike
+    {!capture}, [recover] lets the recovery functions inside [parser] recover.
 
     A recovery does not take the place of an alternative. [recover], {!require}
     and {!list} recover only where no open choice is around them. An open choice
@@ -1005,24 +1021,24 @@ val recover :
     would seal it. When the context returns, the choice is open again: after a
     {!val:context} around [keyword; cut], a recovery later in the same branch
     does not recover. Put the rest of the branch in the context. {!capture}
-    turns a failure into [Error e], as a choice does: with the collector, its
+    turns a failure into [Error e], as a choice does: with [~recover:true], its
     [parser] runs without recovery. Inside an open choice, a recovery function
-    fails as without the collector, so the choice goes on as without it and
-    nothing is recorded. For example,
-    [or_ (fun () -> recover errors ~sync ab hole) ac] on ["ac"] returns ["ac"]
-    and records nothing, and [optional (fun () -> recover ...)] recovers only
-    after a {!commit} or {!cut} in it. To recover inside a branch, read the
-    token that selects the branch, call {!commit}, then the recovery function.
-    Inside {!look_ahead}, {!peek_with} and an operator lookup of {!precedence},
-    the recovery functions do not recover either.
+    fails as with [~recover:false], so the choice goes on as without it and
+    nothing is recorded. For example, [or_ (fun () -> recover ~sync ab hole) ac]
+    on ["ac"] returns ["ac"] and records nothing, and
+    [optional (fun () -> recover ...)] recovers only after a {!commit} or {!cut}
+    in it. To recover inside a branch, read the token that selects the branch,
+    call {!commit}, then the recovery function. Inside {!look_ahead},
+    {!peek_with} and an operator lookup of {!precedence}, the recovery functions
+    do not recover either.
 
     When a recovery happened and a branch of an enclosing {!or_}, {!one_of} or
     {!optional}, a step of a repetition or a fold, or an operand of
     {!precedence} or {!expression} then fails, that construct removes the errors
     recorded in the branch and runs the branch once more without recovery. It
-    then goes on as without the collector: it tries the next alternative, or
+    then goes on as with [~recover:false]: it tries the next alternative, or
     ends the repetition. When a {!commit} or {!cut} reached the construct, it
-    fails instead, as without the collector. The run without recovery cannot
+    fails instead, as with [~recover:false]. The run without recovery cannot
     recover, so it starts no further runs. With [~trace], the branch gives its
     events again.
 
@@ -1032,43 +1048,43 @@ val recover :
 
     The end of a loop is not an alternative: {!many} stops where its element
     fails, and whether the input after the loop parses is not known there. In
-    [many (fun () -> recover errors ~sync statement hole)], [recover] also
-    recovers at the token after the last statement, such as the [}] of a block,
-    and [sync] or the forced progress skips it. Use {!list} with [~close] for a
-    loop, or make the loop stop at that token before [recover] runs. The same
-    holds for a step of a fold after the first element, a recovery function in
-    an operator parser of {!precedence} or {!expression}, and an operand after
-    an infix operator: the other operators of the table are not tried before the
-    operand recovers. With [+] and [++] on one level, {!expression} reads
-    ["1++"] as [1 + hole] with the collector. Make an operator token take the
-    longest match, so that [+] fails before [++].
+    [many (fun () -> recover ~sync statement hole)], [recover] also recovers at
+    the token after the last statement, such as the [}] of a block, and [sync]
+    or the forced progress skips it. Use {!list} with [~close] for a loop, or
+    make the loop stop at that token before [recover] runs. The same holds for a
+    step of a fold after the first element, a recovery function in an operator
+    parser of {!precedence} or {!expression}, and an operand after an infix
+    operator: the other operators of the table are not tried before the operand
+    recovers. With [+] and [++] on one level, {!expression} reads ["1++"] as
+    [1 + hole] with [~recover:true]. Make an operator token take the longest
+    match, so that [+] fails before [++].
 
     A {!commit} or {!cut} in [parser] reaches the frames outside [recover], as
-    without the collector, and [recover] still goes back to its start when it
-    recovers. With these rules, a parse with the collector that returns [Ok v]
-    and records no error returns [Ok v] without the collector, except where an
+    with [~recover:false], and [recover] still goes back to its start when it
+    recovers. With these rules, a parse with [~recover:true] that returns [Ok v]
+    and records no error returns [Ok v] with [~recover:false], except where an
     error can be lost. A step of {!fold_right}, {!precedence}, {!expression} or
     {!list} that consumes nothing is dropped with the errors recorded in it, as
-    the parse without the collector stops there. When a {!commit} or {!cut}
+    the parse with [~recover:false] stops there. When a {!commit} or {!cut}
     decided that step, or a {!commit} in the separator of a {!list} preceded it,
-    the parse without the collector fails there instead, and the error of the
+    the parse with [~recover:false] fails there instead, and the error of the
     recovery is lost. A recovery function in an operator parser of {!precedence}
     or {!expression} can lose its error the same way. The other way round, a
-    parse without the collector that returns [Ok v] returns [Ok v] and records
+    parse with [~recover:false] that returns [Ok v] returns [Ok v] and records
     no error with it, unless a recovery function is in one of the places of the
-    previous paragraph, or the parse with the collector exceeds the
-    [~backtrack_window] of {!parse_source}: with the collector, a recovery
+    previous paragraph, or the parse with [~recover:true] exceeds the
+    [~backtrack_window] of {!parse_source}: with [~recover:true], a recovery
     function keeps the input from its start, so it can need a larger window than
-    the parse without the collector.
+    the parse with [~recover:false].
 
-    The errors that [parser] recorded in [errors] before it failed are removed,
-    as with {!capture}: only [e] stays. To keep them, give [~keep].
+    The diagnostics that [parser] recorded before it failed are removed, as with
+    {!capture}: only [Recovered e] stays. To keep them, give [~keep].
 
     [~keep] chooses what is recorded in place of [e]: [recover] calls
-    [keep entry inner], where [entry] is the entry of [e] (at [e.range.start])
-    and [inner] holds the entries that [parser] recorded in [errors] and that
-    the failure removed, in the order they were recorded. [recover] records the
-    entries that [keep] returns, in that order, so they are removed when a
+    [keep entry inner], where [entry] is the entry of [Recovered e] (at
+    [e.range.start]) and [inner] holds the entries that [parser] recorded and
+    that the failure removed, in the order they were recorded. [recover] records
+    the entries that [keep] returns, in that order, so they are removed when a
     construct around [recover] goes back, as any other diagnostic. The default
     is [fun entry _ -> [ entry ]]. With [~release:true], [inner] holds only the
     entries recorded after the last {!commit}, {!cut} or value given out by a
@@ -1093,22 +1109,21 @@ val recover :
     function that reached [recover], and the errors recorded before that call
     stay as in {!capture}.
 
-    [errors] must be the collector given to the runner as [~diagnostics];
-    otherwise [recover] calls [parser] directly, so the parse fails as without
-    [recover]. If [sync] consumes nothing, [recover] still consumes input, so a
-    loop around it always moves forward: it moves to the start of the error
-    range and one character past it, but never past the end of the input. To
-    continue without consuming input, use {!capture}. A failure at the end of
-    the input is not recovered: the parse fails there, as without [recover].
-    Thus an element that is cut short by the end of the input gives one error,
-    not a second one where the enclosing construct expects more input. A failure
-    is at the end when the input ends both where it was raised and where its
-    error range starts: a {!fail} [~from] an earlier position, such as
-    [number too large] for the last number of the input, is recovered.
+    When the runner got [~recover:false], [recover] calls [parser] directly, so
+    the parse fails as without [recover]. If [sync] consumes nothing, [recover]
+    still consumes input, so a loop around it always moves forward: it moves to
+    the start of the error range and one character past it, but never past the
+    end of the input. To continue without consuming input, use {!capture}. A
+    failure at the end of the input is not recovered: the parse fails there, as
+    without [recover]. Thus an element that is cut short by the end of the input
+    gives one error, not a second one where the enclosing construct expects more
+    input. A failure is at the end when the input ends both where it was raised
+    and where its error range starts: a {!fail} [~from] an earlier position,
+    such as [number too large] for the last number of the input, is recovered.
 
     Example:
     {@ocaml[
-    let assignment errors () =
+    let assignment () =
       let name =
         take_while ~at_least:1 ~label:"name" (fun c -> c >= 'a' && c <= 'z')
       in
@@ -1116,7 +1131,7 @@ val recover :
       let _ = char '=' in
       skip_whitespace ();
       let value =
-        recover errors
+        recover
           ~sync:(fun () -> skip_while (fun c -> c <> ';'))
           integer
           (fun _ -> 0)
@@ -1125,28 +1140,27 @@ val recover :
       (name, value)
 
     let () =
-      let errors = Diagnostics.create () in
-      let r = parse ~diagnostics:errors "x = ?;" (assignment errors) in
+      let r = parse ~recover:true "x = ?;" assignment in
       assert (r = Ok ("x", 0));
-      assert (Diagnostics.length errors = 1)
+      assert (List.length (get_diagnostics ()) = 1)
     ]} *)
 
-val require : error Diagnostics.t -> (unit -> 'a) -> (error -> 'a) -> 'a
-(** [require errors parser missing] runs [parser]. If the furthest failure of
-    [parser] is at the position where [require] started, [require] records the
-    error [e] in [errors], goes back to that position and returns [missing e]:
-    it inserts the missing part, consumes nothing and the parse goes on. Use it
-    for a token that the grammar needs at this point, such as [then], [;], or
-    the [)] that closes a list, and for a missing expression.
+val require : (unit -> 'a) -> (error -> 'a) -> 'a
+(** [require parser missing] runs [parser]. If the furthest failure of [parser]
+    is at the position where [require] started, [require] records [Recovered e]
+    for the error [e], goes back to that position and returns [missing e]: it
+    inserts the missing part, consumes nothing and the parse goes on. Use it for
+    a token that the grammar needs at this point, such as [then], [;], or the
+    [)] that closes a list, and for a missing expression.
 
     The furthest failure decides, not the position where [parser] stopped. A
     branch of [parser] that read further and failed means that the construct is
     there and broken, not missing: the failure goes on, as without [require],
     and an enclosing {!recover} or {!list} handles it. On ["ax"],
-    [require errors (fun () -> ignore (optional ab ()); ignore (char ')'))
-     ignore] with [ab] reading ['a'] then ['b'] does not insert: [ab] failed at
-    1. With [capture ab] in place of [optional ab ()], the failure of [ab] is
-    not counted, and [require] inserts the [)] at 0. The same rule holds for a
+    [require (fun () -> ignore (optional ab ()); ignore (char ')')) ignore] with
+    [ab] reading ['a'] then ['b'] does not insert: [ab] failed at 1. With
+    [capture ab] in place of [optional ab ()], the failure of [ab] is not
+    counted, and [require] inserts the [)] at 0. The same rule holds for a
     failure of {!fail} or {!val-error}: it is inserted only when no branch of
     [parser] read further.
 
@@ -1160,7 +1174,7 @@ val require : error Diagnostics.t -> (unit -> 'a) -> (error -> 'a) -> 'a
     message and no expected set, so it does not list them.
 
     A {!commit} or {!cut} in [parser] reaches the frames outside [require], with
-    the collector and without it, so an {!or_} around [require] does not take
+    [~recover:true] and without it, so an {!or_} around [require] does not take
     its other branch after them. An insertion undoes all that [parser] did: the
     position, the diagnostics and the {!Ref} changes. When a construct around it
     fails later, that construct runs again without recovery, as {!recover} says.
@@ -1168,15 +1182,14 @@ val require : error Diagnostics.t -> (unit -> 'a) -> (error -> 'a) -> 'a
     In byte mode, a token parser usually skips the whitespace after it. Then [e]
     points after that whitespace, not at the end of the previous token.
 
-    [errors] must be the collector given to the runner as [~diagnostics];
-    otherwise [require] calls [parser] directly. A traced parse gets a
-    [Captured] event for each insertion.
+    When the runner got [~recover:false], [require] calls [parser] directly. A
+    traced parse gets a [Captured] event for each insertion.
 
     Example:
     {@ocaml[
     type call = Call of string * int list
 
-    let call errors () =
+    let call () =
       let name =
         take_while ~at_least:1 ~label:"name" (fun c -> c >= 'a' && c <= 'z')
       in
@@ -1187,7 +1200,6 @@ val require : error Diagnostics.t -> (unit -> 'a) -> (error -> 'a) -> 'a
             let _ = char ',' in
             skip_whitespace ()
           )
-          errors
           ~close:(fun () -> peek_char () = Some ')')
           ~sync:(skip_nested [ ('(', ')') ] (fun c -> c = ','))
           (fun () ->
@@ -1198,15 +1210,14 @@ val require : error Diagnostics.t -> (unit -> 'a) -> (error -> 'a) -> 'a
           (fun _ -> 0)
           ()
       in
-      require errors (fun () -> ignore (char ')')) ignore;
+      require (fun () -> ignore (char ')')) ignore;
       Call (name, args)
 
     let () =
-      let errors = Diagnostics.create () in
-      let r = parse ~diagnostics:errors "f(1, 2" (call errors) in
+      let r = parse ~recover:true "f(1, 2" call in
       assert (r = Ok (Call ("f", [ 1; 2 ])));
-      match Diagnostics.to_list errors with
-      | [ { Diagnostics.value = e; _ } ] ->
+      match get_diagnostics () with
+      | [ { value = Recovered e; _ } ] ->
           assert (error_message e = "expected ')' or ',', found end of input")
       | _ ->
           assert false
@@ -1215,22 +1226,17 @@ val require : error Diagnostics.t -> (unit -> 'a) -> (error -> 'a) -> 'a
 val list :
   ?release:bool ->
   ?contexts:[ `All | `Inner ] ->
-  ?keep:
-    (error Diagnostics.entry ->
-    error Diagnostics.entry list ->
-    error Diagnostics.entry list
-    ) ->
+  ?keep:(diagnostic_entry -> diagnostic_entry list -> diagnostic_entry list) ->
   ?sep:(unit -> unit) ->
   ?trailing:bool ->
-  error Diagnostics.t ->
   close:(unit -> bool) ->
   sync:(unit -> unit) ->
   (unit -> 'a) ->
   (error -> 'a) ->
   unit ->
   'a list
-(** [list errors ~close ~sync element hole ()] parses [element] again and again,
-    as {!many} does, and recovers from each [element] that fails, except where
+(** [list ~close ~sync element hole ()] parses [element] again and again, as
+    {!many} does, and recovers from each [element] that fails, except where
     [close ()] is [true] or the input ends. It is one loop for a list of
     statements and, with [~sep], for a list with separators. It does not read
     the closing token: follow it with {!require}.
@@ -1239,19 +1245,20 @@ val list :
     {!look_ahead}, so it can read the closing token. A failing [close] makes
     [list] fail. At the end of the input [list] does not call it and acts as if
     it were [true]. Where [close] is [true], [element] runs without recovery, as
-    in {!many}: also the recovery functions inside it run as without the
-    collector. A value that consumed input is kept and the list goes on. An
-    element that fails or consumes nothing ends the list. Unlike {!many}, the
+    in {!many}: also the recovery functions inside it run as with
+    [~recover:false]. A value that consumed input is kept and the list goes on.
+    An element that fails or consumes nothing ends the list. Unlike {!many}, the
     error then names only what follows the list, such as the closing token, not
     what [element] expected. After a {!commit} or a {!cut} in [element], or
     after {!many_iter} or another [*_iter] function in it gave out a value,
     [list] does not go back: the failure is an error of the whole parse, as in
     {!many}.
 
-    When [element] fails with the error [e], [list] records [e], calls [sync ()]
-    and puts [hole e] in the list, as {!recover} does. [~release], [~contexts]
-    and [~keep] are as in {!recover}. A {!commit} in [element] reaches no frame
-    outside [list], as in {!many}. A {!cut} reaches them, as in {!many}.
+    When [element] fails with the error [e], [list] records [Recovered e], calls
+    [sync ()] and puts [hole e] in the list, as {!recover} does. [~release],
+    [~contexts] and [~keep] are as in {!recover}. A {!commit} in [element]
+    reaches no frame outside [list], as in {!many}. A {!cut} reaches them, as in
+    {!many}.
 
     Without [~sep], [close] runs before each element. When [sync] consumes
     nothing, [list] skips one character past the error, as {!recover} does. An
@@ -1315,15 +1322,15 @@ val list :
     {!many} and {!sep_by}, so the list ends before it, or before its separator,
     and the parser after the list reports the error. Inside {!look_ahead},
     {!peek_with} or an operator lookup of {!precedence}, [list] is the plain
-    parser. [errors] must be the collector given to the runner as
-    [~diagnostics]; otherwise [list] is the plain parser: {!many} [element]
-    without [~sep], {!sep_by} [element] [sep] with it, and with [~trailing:true]
-    also an optional separator after a list that is not empty. [close] is not
-    used then. For valid input, when [close] is [true] where the plain parser
-    ends the list, and with [~sep] the separator consumes input and fails there,
-    [list] with the collector gives the same list as the plain parser, and
-    records nothing. A separator that can succeed on no input, or that reads the
-    closing token, lets [list] try an element where {!sep_by} ends.
+    parser. When the runner got [~recover:false], [list] is the plain parser:
+    {!many} [element] without [~sep], {!sep_by} [element] [sep] with it, and
+    with [~trailing:true] also an optional separator after a list that is not
+    empty. [close] is not used then. For valid input, when [close] is [true]
+    where the plain parser ends the list, and with [~sep] the separator consumes
+    input and fails there, [list] with [~recover:true] gives the same list as
+    the plain parser, and records nothing. A separator that can succeed on no
+    input, or that reads the closing token, lets [list] try an element where
+    {!sep_by} ends.
 
     As with {!look_ahead} and {!or_}, [close] and an element that runs where
     [close] is [true] or at the end of the input can give trace events for work
@@ -1351,29 +1358,30 @@ val list :
       ignore (optional (fun () -> char ';') ());
       skip_whitespace ()
 
-    let block errors () =
+    let block () =
       context ~delimited:true "block" (fun () ->
           let _ = char '{' in
           skip_whitespace ();
           let stmts =
-            list errors
+            list
               ~close:(fun () -> peek_char () = Some '}')
               ~sync:skip_statement statement
               (fun _ -> Bad)
               ()
           in
-          require errors (fun () -> ignore (char '}')) ignore;
+          require (fun () -> ignore (char '}')) ignore;
           stmts
       )
 
     let () =
-      let errors = Diagnostics.create () in
-      let r = parse ~diagnostics:errors "{ x = 1; y = ; " (block errors) in
+      let r = parse ~recover:true "{ x = 1; y = ; " block in
       assert (r = Ok [ Assign ("x", 1); Bad ]);
       assert (
         List.map
-          (fun { Diagnostics.value = e; _ } -> error_message e)
-          (Diagnostics.to_list errors)
+          (function
+            | { value = Recovered e; _ } -> error_message e | _ -> "warning"
+            )
+          (get_diagnostics ())
         = [ "expected integer, found ';'"; "expected '}', found end of input" ]
       )
     ]} *)
@@ -1731,14 +1739,14 @@ val many_iter : ?at_least:int -> (unit -> 'a) -> ('a -> unit) -> unit -> unit
     {!capture} without [~release:true]. These always rewind on failure, or also
     on success, so [f] could get a value that the parse then undoes. The [close]
     of {!list} runs inside {!look_ahead}. Inside {!require}, it raises when the
-    runner got its collector as [~diagnostics], also at the end of the input.
-    Inside {!recover} or an element of {!list} without [~release:true], it
-    raises when the runner got its collector and input remains. An element of
-    {!list} where [close] is [true] or the input ends is the exception: it runs
-    without recovery, as an element of {!many}, so [many_iter] seals there and a
-    later failure is an error of the whole parse. Without the collector, all of
-    these run their parser directly and [many_iter] does not raise. So test a
-    parser that uses [many_iter] there with [~diagnostics].
+    runner got [~recover:true], also at the end of the input. Inside {!recover}
+    or an element of {!list} without [~release:true], it raises when the runner
+    got [~recover:true] and input remains. An element of {!list} where [close]
+    is [true] or the input ends is the exception: it runs without recovery, as
+    an element of {!many}, so [many_iter] seals there and a later failure is an
+    error of the whole parse. With [~recover:false], all of these run their
+    parser directly and [many_iter] does not raise. So test a parser that uses
+    [many_iter] there with [~recover:true].
 
     Unstable: this function can change in a 1.x release.
 
@@ -2025,7 +2033,7 @@ val precedence :
 
     [operator] is a lookup: a {!commit} or {!cut} in it stops there, as at a
     {!look_ahead}, and has no effect, and the recovery functions in it run as
-    without the collector. Thus [precedence] can always go back to the position
+    with [~recover:false]. Thus [precedence] can always go back to the position
     before the lookup, also in a streaming source. To commit to an operator,
     call {!commit} in the token parser of [op].
 
@@ -2449,13 +2457,13 @@ val parse_source :
   ?max_depth:int ->
   ?backtrack_window:int ->
   ?consume:[ `All | `Partial ] ->
-  ?diagnostics:'d Diagnostics.t ->
+  ?recover:bool ->
   ?trace:(trace_event -> unit) ->
   Source.t ->
   (unit -> 'a) ->
   ('a, error) Stdlib.result
 (** [parse_source source parser] runs [parser] pulling input from [source] on
-    demand. Takes the same [consume], [diagnostics] and [trace] arguments as
+    demand. Takes the same [consume], [recover] and [trace] arguments as
     {!parse} and behaves identically, but the input does not need to be fully
     available up front.
 
@@ -2495,7 +2503,7 @@ val parse_source :
 val parse_source_each :
   ?max_depth:int ->
   ?backtrack_window:int ->
-  ?diagnostics:'d Diagnostics.t ->
+  ?recover:bool ->
   ?trace:(trace_event -> unit) ->
   ?pending:(unit -> bool) ->
   Source.t ->
@@ -2510,9 +2518,9 @@ val parse_source_each :
 
     [parser] must also consume the separator after each value; a run that
     consumes no input is an [Error]. Positions count from the start of [source].
-    [diagnostics] is emptied each time an element is forced, so read it before
-    you force the next one. The sequence is ephemeral: forcing an element twice
-    raises [Invalid_argument].
+    {!get_diagnostics} returns the diagnostics of the last element forced, so
+    read them before you force the next one. The sequence is ephemeral: forcing
+    an element twice raises [Invalid_argument].
 
     [parser] must not read past its value, unless you give [pending]. A parser
     that keeps a lookahead, such as a lexer that reads the next token early, can
@@ -2558,12 +2566,11 @@ type 'a partial
 
     Only the read of the source may stop the parser, as for {!parse_source}. Two
     partial parses and calls to {!parse} can run in turn on one domain. A
-    partial parse that waits holds the {!Ref} cells that it set and its
-    [diagnostics] collector until it ends or {!finish} is called, as a
-    {!parse_source} that waits in an Eio fiber does: another parse cannot use
-    them. A partial parse can continue on another domain, but only one domain
-    may use it at a time; the result of two domains that use one partial parse
-    at the same time is not defined.
+    partial parse that waits holds the {!Ref} cells that it set until it ends or
+    {!finish} is called, as a {!parse_source} that waits in an Eio fiber does:
+    another parse cannot use them. A partial parse can continue on another
+    domain, but only one domain may use it at a time; the result of two domains
+    that use one partial parse at the same time is not defined.
 
     Unstable: {!parse_partial}, {!feed} and {!finish} can change in a 1.x
     release.
@@ -2598,7 +2605,7 @@ type 'a step =
 val parse_partial :
   ?max_depth:int ->
   ?backtrack_window:int ->
-  ?diagnostics:'d Diagnostics.t ->
+  ?recover:bool ->
   ?trace:(trace_event -> unit) ->
   (unit -> 'a) ->
   'a partial
@@ -2608,7 +2615,8 @@ val parse_partial :
     {!parse_source}, without [consume]. Positions count from the first byte of
     the first chunk.
 
-    [diagnostics] stays in use from the first {!feed} until the parse ends. *)
+    {!get_diagnostics} returns the diagnostics of the parse after the {!feed} or
+    {!finish} that returns [Done]. *)
 
 val feed : 'a partial -> string -> 'a step
 [@@alert unstable "This value can change in a 1.x release."]
@@ -2636,9 +2644,9 @@ val finish : 'a partial -> ('a * string, error) Stdlib.result
     chunk parses the empty input.
 
     A partial parse that you drop before it ends is collected by the GC, and
-    nothing in the parser runs again: no exception handler and no cleanup. Its
-    [diagnostics] stays in use, and the {!Ref} cells that it set cannot be set
-    by another parse. Call [finish] to end the parse and release them.
+    nothing in the parser runs again: no exception handler and no cleanup. The
+    {!Ref} cells that it set cannot be set by another parse. Call [finish] to
+    end the parse and release them.
 
     Raises [Invalid_argument] as {!feed} does. *)
 

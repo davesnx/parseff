@@ -54,47 +54,14 @@ type note_data = { at : range_data option; text : string }
 
 type endian = Big | Little
 
-type 'd diagnostic_entry = { pos : int; value : 'd }
-
-type 'd diagnostics = {
-  busy : bool Atomic.t;
-  mutable rev : 'd diagnostic_entry list;
-  mutable self : diag_sink;
-}
-
-and diag_sink = No_sink | Sink : 'd diagnostics -> diag_sink
-
-let diagnostics_create () =
-  let t = { busy = Atomic.make false; rev = []; self = No_sink } in
-  t.self <- Sink t;
-  t
-let diagnostics_to_list t = List.rev t.rev
-let diagnostics_length t = List.length t.rev
-let diagnostics_is_empty t = t.rev = []
-
-let diagnostics_reset t = t.rev <- []
-
-let diagnostics_clear t =
-  if Atomic.get t.busy then
-    invalid_arg "Parseff.Diagnostics.clear: a parse is using these diagnostics";
-  diagnostics_reset t
+type diagnostic = ..
+type diagnostic_entry = { pos : int; value : diagnostic }
 
 let rec drop_entries l k =
   if k = 0 then
     l
   else
     match l with _ :: rest -> drop_entries rest (k - 1) | [] -> l
-
-module Diagnostics = struct
-  type 'd entry = 'd diagnostic_entry = { pos : int; value : 'd }
-  type 'd t = 'd diagnostics
-
-  let create = diagnostics_create
-  let to_list = diagnostics_to_list
-  let length = diagnostics_length
-  let is_empty = diagnostics_is_empty
-  let clear = diagnostics_clear
-end
 
 type custom_error = ..
 type custom_error += Limit_exceeded of { limit : int }
@@ -315,6 +282,8 @@ type error = {
   excerpt : excerpt;
 }
 
+type diagnostic += Recovered of error
+
 type trace_event = ..
 
 module Trace_event = struct
@@ -386,7 +355,8 @@ type state = {
   mutable base : int;
   max_depth : int;
   mutable current_depth : int;
-  mutable diag : diag_sink;
+  recover : bool;
+  mutable diags : diagnostic_entry list;
   mutable diag_len : int;
   mutable far : far;
   mutable ctx_top : int;
@@ -496,7 +466,7 @@ end
 module State = struct
   type t = state
 
-  let make ~input ~max_depth ~source ~trace : t =
+  let make ~input ~max_depth ~recover ~source ~trace : t =
     {
       input = Bytes.unsafe_of_string input;
       pos = 0;
@@ -504,7 +474,8 @@ module State = struct
       base = 0;
       max_depth;
       current_depth = 0;
-      diag = No_sink;
+      recover;
+      diags = [];
       diag_len = 0;
       far = far_none;
       ctx_top = 0;
@@ -521,14 +492,14 @@ module State = struct
       trace;
     }
 
-  let for_input ~input ~max_depth ~trace =
-    make ~input ~max_depth ~source:None ~trace
+  let for_input ~input ~max_depth ~recover ~trace =
+    make ~input ~max_depth ~recover ~source:None ~trace
 
-  let for_source ~(src : source) ~max_depth ~backtrack_window ~trace =
+  let for_source ~(src : source) ~max_depth ~backtrack_window ~recover ~trace =
     src.window <- backtrack_window;
-    make ~input:src.initial ~max_depth ~source:(Some src) ~trace
+    make ~input:src.initial ~max_depth ~recover ~source:(Some src) ~trace
 
-  let none = for_input ~input:"" ~max_depth:0 ~trace:None
+  let none = for_input ~input:"" ~max_depth:0 ~recover:false ~trace:None
 
   external dls_state : unit -> Obj.t array = "%dls_get"
 
@@ -536,22 +507,42 @@ module State = struct
     mutable dls : Obj.t array;
     mutable state : t;
     mutable live : bool;
+    last : diagnostic_entry list ref;
     peer : slot;
   }
 
   let key : slot Domain.DLS.key =
     Domain.DLS.new_key (fun () ->
+        let last = ref [] in
         let rec active =
-          { dls = [| Obj.repr 0 |]; state = none; live = false; peer = idle }
+          {
+            dls = [| Obj.repr 0 |];
+            state = none;
+            live = false;
+            last;
+            peer = idle;
+          }
         and idle =
-          { dls = [| Obj.repr 0 |]; state = none; live = false; peer = active }
+          {
+            dls = [| Obj.repr 0 |];
+            state = none;
+            live = false;
+            last;
+            peer = active;
+          }
         in
         active
     )
 
   let cache : slot ref =
     let rec unset =
-      { dls = [| Obj.repr 0 |]; state = none; live = false; peer = unset }
+      {
+        dls = [| Obj.repr 0 |];
+        state = none;
+        live = false;
+        last = ref [];
+        peer = unset;
+      }
     in
     ref unset
 
@@ -601,12 +592,25 @@ module State = struct
     if top.token != idle_token then top.token := false;
     t.trail <- not_running;
     let slot = own_slot () in
+    if !(slot.last) != t.diags then slot.last := t.diags;
     if previous.trail != not_running then
       activate slot previous
     else
       deactivate slot
 
+  let set_last diags = (own_slot ()).last := diags
+
+  let last_diagnostics () =
+    let slot = own_slot () in
+    if slot.state != none then
+      invalid_arg "Parseff.get_diagnostics: called during a parse";
+    List.rev !(slot.last)
+
   let enter (t : t) =
+    if t.diags != [] then begin
+      t.diags <- [];
+      t.diag_len <- 0
+    end;
     let slot = own_slot () in
     let previous =
       if slot.live then
@@ -619,7 +623,6 @@ module State = struct
     previous
 
   let[@inline always] diag_len (t : t) = t.diag_len
-  let[@inline always] diag (t : t) = t.diag
 
   let[@inline always] trail_depth (t : t) =
     let (Undo u) = t.trail in
@@ -732,12 +735,7 @@ module State = struct
       clamp_below t frame
 
   let[@inline never] drop_frame_diags (t : t) frame saved =
-    ( match diag t with
-    | Sink c ->
-        c.rev <- drop_entries c.rev (t.diag_len - saved)
-    | No_sink ->
-        ()
-    );
+    t.diags <- drop_entries t.diags (t.diag_len - saved);
     t.diag_len <- saved;
     if
       Array.unsafe_get t.frames ((frame * frame_stride) + 1)
@@ -2680,26 +2678,15 @@ let[@inline] error ?(from = -1) ?(upto = -1) ?(notes = []) ?help e =
   else
     fail_user st st.pos (Payload_ext (e, { from; upto; notes; help }))
 
-let[@inline always] record_diagnostic (type d) (c : d diagnostics) st pos
-    (value : d) =
-  if st.diag == c.self then begin
-    c.rev <- { pos; value } :: c.rev;
-    st.diag_len <- st.diag_len + 1
-  end
+let[@inline always] record_diagnostic st pos value =
+  st.diags <- { pos; value } :: st.diags;
+  st.diag_len <- st.diag_len + 1
 
-let[@inline never] warn_wrong_collector () =
-  invalid_arg
-    "Parseff.warn: these diagnostics are not the ones passed to the running \
-     parse as ~diagnostics"
-
-let[@inline] warn ?pos c value =
+let[@inline] warn ?pos value =
   let st = get_state () in
-  if st.diag == c.self then begin
-    c.rev <-
-      { pos = (match pos with Some p -> p | None -> st.pos); value } :: c.rev;
-    st.diag_len <- st.diag_len + 1
-  end else
-    match st.diag with No_sink -> () | Sink _ -> warn_wrong_collector ()
+  record_diagnostic st (match pos with Some p -> p | None -> st.pos) value
+
+let get_diagnostics = State.last_diagnostics
 
 let[@inline never] commit_reset_held st =
   let rec commits i =
@@ -2755,7 +2742,7 @@ let[@inline never] commit_reset_held st =
 let[@inline] commit () =
   let st = get_state () in
   if State.commit_nearest st then
-    if st.diag == No_sink then
+    if not st.recover then
       begin if st.far.pos >= st.pos then far_commit_reset st
     end
     else
@@ -6276,7 +6263,7 @@ let capture ?(release = false) ?(contexts = `All) p =
   if saved != far_none then st.far <- far_none;
   State.hold_far st frame saved;
   match
-    if st.diag == No_sink then
+    if not st.recover then
       p ()
     else
       without_recovery st p
@@ -6299,34 +6286,28 @@ let rec take_entries l k acc =
   else
     match l with x :: rest -> take_entries rest (k - 1) (x :: acc) | [] -> acc
 
-let removed_entries (type d) st frame (c : d diagnostics) =
-  if st.diag == c.self then
-    take_entries c.rev (st.diag_len - State.frame_diag_len st frame) []
-  else
-    []
+let removed_entries st frame =
+  take_entries st.diags (st.diag_len - State.frame_diag_len st frame) []
 
-let record_error errors st record e inner =
+let record_error st record e inner =
   match record with
   | None ->
-      record_diagnostic errors st e.range.start e
+      record_diagnostic st e.range.start (Recovered e)
   | Some f ->
       f e inner
 
-let record_of_keep errors st = function
+let record_of_keep st = function
   | None ->
       None
   | Some keep ->
       Some
         (fun e inner ->
           List.iter
-            (fun (x : _ diagnostic_entry) ->
-              record_diagnostic errors st x.pos x.value
-            )
-            (keep { pos = e.range.start; value = e } inner)
+            (fun (x : diagnostic_entry) -> record_diagnostic st x.pos x.value)
+            (keep { pos = e.range.start; value = Recovered e } inner)
         )
 
-let recovering_on st ~release ~contexts ~record ~progress errors ~sync parser
-    hole =
+let recovering_on st ~release ~contexts ~record ~progress ~sync parser hole =
   let start = st.pos in
   let frame =
     State.push_rewind_frame st
@@ -6351,7 +6332,7 @@ let recovering_on st ~release ~contexts ~record ~progress errors ~sync parser
   let fill_hole e =
     if open_choice st then leave Fail;
     let inner =
-      match record with None -> [] | Some _ -> removed_entries st frame errors
+      match record with None -> [] | Some _ -> removed_entries st frame
     in
     let saved = State.held_of st frame in
     restore_rewind_frame st frame;
@@ -6359,7 +6340,7 @@ let recovering_on st ~release ~contexts ~record ~progress errors ~sync parser
     st.far <- saved;
     let base = far_copy saved in
     let back = st.pos in
-    record_error errors st record e inner;
+    record_error st record e inner;
     sync ();
     if progress && st.pos = start then begin
       let target = imax start e.range.start in
@@ -6412,23 +6393,19 @@ let recovering_on st ~release ~contexts ~record ~progress errors ~sync parser
   | exception exn ->
       leave exn
 
-let recovering st ~release ~contexts ~record ~progress errors ~sync parser hole
-    =
+let recovering st ~release ~contexts ~record ~progress ~sync parser hole =
   if st.recovery_off > 0 then
     parser ()
   else
-    recovering_on st ~release ~contexts ~record ~progress errors ~sync parser
-      hole
+    recovering_on st ~release ~contexts ~record ~progress ~sync parser hole
 
-let recover ?(release = false) ?(contexts = `All) ?keep errors ~sync parser hole
-    =
+let recover ?(release = false) ?(contexts = `All) ?keep ~sync parser hole =
   let st = get_state () in
-  if st.diag != errors.self || st.recovery_off > 0 || not (have st 1) then
+  if (not st.recover) || st.recovery_off > 0 || not (have st 1) then
     parser ()
   else
-    recovering_on st ~release ~contexts
-      ~record:(record_of_keep errors st keep)
-      ~progress:true errors ~sync parser hole
+    recovering_on st ~release ~contexts ~record:(record_of_keep st keep)
+      ~progress:true ~sync parser hole
 
 let skip_nested ?atom pairs stop () =
   let st = get_state () in
@@ -6497,9 +6474,9 @@ let far_back st saved = if st.far != saved then far_merge st saved
 
 let failed_at st start = st.far.pos = start
 
-let require errors parser missing =
+let require parser missing =
   let st = get_state () in
-  if st.diag != errors.self || st.recovery_off > 0 then
+  if (not st.recover) || st.recovery_off > 0 then
     parser ()
   else
     let start = st.pos in
@@ -6534,7 +6511,7 @@ let require errors parser missing =
               saved
           );
         let base = far_copy saved in
-        record_diagnostic errors st e.range.start e;
+        record_diagnostic st e.range.start (Recovered e);
         let v = missing e in
         mark_recovered st base;
         captured st start e;
@@ -6552,10 +6529,10 @@ let skip_char st =
 exception Not_an_element
 
 let list ?(release = false) ?(contexts = `All) ?keep ?sep ?(trailing = false)
-    errors ~close ~sync element hole () =
+    ~close ~sync element hole () =
   let st = get_state () in
-  let record = record_of_keep errors st keep in
-  if st.diag != errors.self || st.recovery_off > 0 || open_choice st then (
+  let record = record_of_keep st keep in
+  if (not st.recover) || st.recovery_off > 0 || open_choice st then (
     match sep with
     | None ->
         many element ()
@@ -6570,7 +6547,7 @@ let list ?(release = false) ?(contexts = `All) ?keep ?sep ?(trailing = false)
         element ()
       else
         recovering st ~release ~contexts ~record ~progress:(Option.is_none sep)
-          errors ~sync element hole
+          ~sync element hole
     in
     let rec attempt ?(again = item) frame f =
       match f () with
@@ -6620,7 +6597,7 @@ let list ?(release = false) ?(contexts = `All) ?keep ?sep ?(trailing = false)
     in
     let inserted base at e =
       mark_recovered st base;
-      record_error errors st record e [];
+      record_error st record e [];
       captured st at e
     in
     let rec steps acc =
@@ -6768,12 +6745,12 @@ let list ?(release = false) ?(contexts = `All) ?keep ?sep ?(trailing = false)
       in
       let record e inner =
         if !at_start then raise Not_an_element;
-        record_error errors st record e inner
+        record_error st record e inner
       in
       let frame = State.push_rewind_frame st frame_barrier in
       match
         recovering st ~release ~contexts ~record:(Some record) ~progress:false
-          errors ~sync element hole
+          ~sync element hole
       with
       | v ->
           State.pop_rewind_frame st frame;
@@ -6838,45 +6815,28 @@ let run_detailed st ~all thunk =
       State.leave st previous;
       Printexc.raise_with_backtrace exn bt
 
-let with_diagnostics st ~all thunk (c : _ diagnostics) =
-  if not (Atomic.compare_and_set c.busy false true) then
-    invalid_arg "Parseff: these diagnostics are in use by another parse";
-  diagnostics_reset c;
-  st.diag <- c.self;
-  match run_detailed st ~all thunk with
-  | r ->
-      Atomic.set c.busy false;
-      r
-  | exception exn ->
-      let bt = Printexc.get_raw_backtrace () in
-      Atomic.set c.busy false;
-      Printexc.raise_with_backtrace exn bt
+let run st ~consume parser =
+  run_detailed st
+    ~all:(match consume with `Partial -> false | `All -> true)
+    parser
 
-let run st ~consume ~diagnostics parser =
-  let all = match consume with `Partial -> false | `All -> true in
-  match diagnostics with
-  | None ->
-      run_detailed st ~all parser
-  | Some c ->
-      with_diagnostics st ~all parser c
-
-let parse ?(max_depth = 128) ?(consume = `All) ?diagnostics ?trace input
+let parse ?(max_depth = 128) ?(consume = `All) ?(recover = false) ?trace input
     (parser : unit -> 'a) =
-  run (State.for_input ~input ~max_depth ~trace) ~consume ~diagnostics parser
+  run (State.for_input ~input ~max_depth ~recover ~trace) ~consume parser
 
 let parse_source ?(max_depth = 128)
     ?(backtrack_window = default_backtrack_window) ?(consume = `All)
-    ?diagnostics ?trace (src : Source.t) (parser : unit -> 'a) =
+    ?(recover = false) ?trace (src : Source.t) (parser : unit -> 'a) =
   check_backtrack_window backtrack_window;
   run
-    (State.for_source ~src ~max_depth ~backtrack_window ~trace)
-    ~consume ~diagnostics parser
+    (State.for_source ~src ~max_depth ~backtrack_window ~recover ~trace)
+    ~consume parser
 
 let parse_source_each ?(max_depth = 128)
-    ?(backtrack_window = default_backtrack_window) ?diagnostics ?trace ?pending
-    (src : Source.t) (parser : unit -> 'a) =
+    ?(backtrack_window = default_backtrack_window) ?(recover = false) ?trace
+    ?pending (src : Source.t) (parser : unit -> 'a) =
   check_backtrack_window ~name:"parse_source_each" backtrack_window;
-  let st = State.for_source ~src ~max_depth ~backtrack_window ~trace in
+  let st = State.for_source ~src ~max_depth ~backtrack_window ~recover ~trace in
   let held = ref false in
   let element () =
     if have st 1 then
@@ -6900,14 +6860,14 @@ let parse_source_each ?(max_depth = 128)
       invalid_arg "Parseff.parse_source_each: a node was forced twice";
     forced := i + 1;
     if !ended then begin
-      Option.iter diagnostics_clear diagnostics;
+      State.set_last [];
       Seq.Nil
     end else begin
       st.far <- far_none;
       let start = st.pos in
       held := false;
       raised := true;
-      let r = run st ~consume:`Partial ~diagnostics element in
+      let r = run st ~consume:`Partial element in
       raised := false;
       match r with
       | Ok None ->
@@ -6965,7 +6925,7 @@ let leftover t st c =
       pending
 
 let parse_partial ?(max_depth = 128)
-    ?(backtrack_window = default_backtrack_window) ?diagnostics ?trace
+    ?(backtrack_window = default_backtrack_window) ?(recover = false) ?trace
     (parser : unit -> 'a) : 'a partial =
   check_backtrack_window ~name:"parse_partial" backtrack_window;
   let t = { status = Ended; first = None; closed = false } in
@@ -6984,9 +6944,9 @@ let parse_partial ?(max_depth = 128)
   in
   let c = { next; pending = ""; pending_pos = 0 } in
   let src = Source.make ~initial:"" ~eof:false (Chunks c) in
-  let st = State.for_source ~src ~max_depth ~backtrack_window ~trace in
+  let st = State.for_source ~src ~max_depth ~backtrack_window ~recover ~trace in
   let body () =
-    match run st ~consume:`Partial ~diagnostics parser with
+    match run st ~consume:`Partial parser with
     | Ok v ->
         Done (Ok (v, leftover t st c))
     | Error e ->
