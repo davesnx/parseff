@@ -91,20 +91,23 @@ type source = {
   tmp : bytes;
 }
 
-type state = {
+type ('line_index, 'source, 'rewind_frames) state_fields =
+      ('line_index, 'source, 'rewind_frames) Saved.state = {
   mutable input : string;
   mutable pos : int;
   mutable input_len : int;
   mutable max_depth : int;
   mutable current_depth : int;
   mutable diagnostics_rev : (int * Obj.t) list;
-  mutable line_index : line_index option;
-  mutable source : source option;
-  mutable rewind_frames : rewind_frame list;
+  mutable line_index : 'line_index;
+  mutable source : 'source;
+  mutable rewind_frames : 'rewind_frames;
   mutable source_pins : int list;
   mutable backtrack_window : int option;
   mutable active : bool;
 }
+
+type state = (line_index option, source option, rewind_frame list) state_fields
 
 let default_buf_size = 4096
 let default_backtrack_window = 65_536
@@ -243,21 +246,6 @@ end
 module State = struct
   type t = state
 
-  type saved = {
-    saved_input : string;
-    saved_pos : int;
-    saved_input_len : int;
-    saved_max_depth : int;
-    saved_current_depth : int;
-    saved_diagnostics_rev : (int * Obj.t) list;
-    saved_line_index : line_index option;
-    saved_source : source option;
-    saved_rewind_frames : rewind_frame list;
-    saved_source_pins : int list;
-    saved_backtrack_window : int option;
-    saved_active : bool;
-  }
-
   let default_max_depth = 128
 
   let make () : t =
@@ -333,35 +321,21 @@ module State = struct
     List.iter (fun pos -> if pos < !floor then floor := pos) t.source_pins;
     !floor
 
-  let save (t : t) =
-    {
-      saved_input = t.input;
-      saved_pos = t.pos;
-      saved_input_len = t.input_len;
-      saved_max_depth = t.max_depth;
-      saved_current_depth = t.current_depth;
-      saved_diagnostics_rev = t.diagnostics_rev;
-      saved_line_index = t.line_index;
-      saved_source = t.source;
-      saved_rewind_frames = t.rewind_frames;
-      saved_source_pins = t.source_pins;
-      saved_backtrack_window = t.backtrack_window;
-      saved_active = t.active;
-    }
+  let save = Saved.save
 
   let restore (t : t) saved =
-    t.input <- saved.saved_input;
-    t.pos <- saved.saved_pos;
-    t.input_len <- saved.saved_input_len;
-    t.max_depth <- saved.saved_max_depth;
-    t.current_depth <- saved.saved_current_depth;
-    t.diagnostics_rev <- saved.saved_diagnostics_rev;
-    t.line_index <- saved.saved_line_index;
-    t.source <- saved.saved_source;
-    t.rewind_frames <- saved.saved_rewind_frames;
-    t.source_pins <- saved.saved_source_pins;
-    t.backtrack_window <- saved.saved_backtrack_window;
-    t.active <- saved.saved_active
+    t.input <- saved.Saved.saved_input;
+    t.pos <- saved.Saved.saved_pos;
+    t.input_len <- saved.Saved.saved_input_len;
+    t.max_depth <- saved.Saved.saved_max_depth;
+    t.current_depth <- saved.Saved.saved_current_depth;
+    t.diagnostics_rev <- saved.Saved.saved_diagnostics_rev;
+    t.line_index <- saved.Saved.saved_line_index;
+    t.source <- saved.Saved.saved_source;
+    t.rewind_frames <- saved.Saved.saved_rewind_frames;
+    t.source_pins <- saved.Saved.saved_source_pins;
+    t.backtrack_window <- saved.Saved.saved_backtrack_window;
+    t.active <- saved.Saved.saved_active
 
   let reset (t : t) ~input ~input_len ~max_depth ~source ~backtrack_window =
     t.input <- input;

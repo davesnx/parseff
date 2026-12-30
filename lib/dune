@@ -13,3 +13,12 @@
    %{targets}
    (system
     "if %{ocamlopt} -config | grep -q '^flambda_backend: true'; then cat compat/compat_oxcaml.ml; else cat compat/compat_stock.ml; fi"))))
+
+(rule
+ (targets saved.ml)
+ (deps compat/saved_stock.ml compat/saved_oxcaml.ml)
+ (action
+  (with-stdout-to
+   %{targets}
+   (system
+    "if %{ocamlopt} -config | grep -q '^flambda_backend: true'; then cat compat/saved_oxcaml.ml; else cat compat/saved_stock.ml; fi"))))
