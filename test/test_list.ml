@@ -674,7 +674,50 @@ let test_list_in_or_branch () =
     Alcotest.(check (pair string errs)) input expected (run input)
   in
   check "[1, 2]" ("Ok 1,2", []);
-  check "[a]" ("Ok _", [ (1, "expected integer, found 'a'") ])
+  check "[a]" ("Ok letter", [])
+
+let test_require_in_or_branch () =
+  let d = Diagnostics.create () in
+  let parser () =
+    or_
+      (fun () ->
+        require d (fun () -> ignore (char 'x')) ignore;
+        ignore (consume "ab");
+        "left"
+      )
+      (fun () ->
+        ignore (consume "ab");
+        "right"
+      )
+      ()
+  in
+  let r = parse ~diagnostics:d "ab" parser in
+  Alcotest.(check (pair string errs))
+    "valid input for the other branch" ("Ok right", [])
+    (show_result Fun.id r, entries d)
+
+let test_recover_in_first_element_at_close () =
+  let d = Diagnostics.create () in
+  let r =
+    parse ~consume:`Partial ~diagnostics:d "]" (fun () ->
+        List.length
+          (list d
+             ~sep:(fun () -> ignore (char ','))
+             ~close:(fun () -> peek_char () = Some ']')
+             ~sync:ignore
+             (fun () ->
+               recover d ~sync:ignore
+                 (fun () -> Char.code (digit ()))
+                 (fun _ -> -1)
+             )
+             (fun _ -> -2)
+             ()
+          )
+    )
+  in
+  Alcotest.(check (pair string errs))
+    "the first element at the closing token is optional" ("Ok 0", [])
+    (show_result string_of_int r, entries d)
 
 exception Loop
 
@@ -892,8 +935,8 @@ let test_require_commit () =
     "Error at 1: expected 'b', found 'c'"
     (show_result Fun.id (parse "ac" (branch d)));
   Alcotest.(check string)
-    "commit in require: with the collector, it does not reach the or_"
-    "Ok right"
+    "commit in require: with the collector, it reaches the or_ as without it"
+    "Error at 1: expected 'b', found 'c'"
     (show_result Fun.id (parse ~diagnostics:d "ac" (branch d)))
 
 let test_require_undoes_parser () =
@@ -917,7 +960,8 @@ let test_require_undoes_parser () =
       ()
   in
   Alcotest.(check string)
-    "a cut in require does not reach the or_" "Ok R"
+    "a cut in require reaches the or_, as without require"
+    "Error at 0: expected 'z', found 'y'"
     (show_result Fun.id (parse ~diagnostics:d "y" cut_in_require));
   let r = Ref.create 0 in
   let d = Diagnostics.create () in
@@ -1365,7 +1409,11 @@ let () =
           test_case "require: the furthest failure decides" `Quick
             test_require_furthest_failure;
           test_case "recover inside an element" `Quick test_recover_in_element;
-          test_case "rule A not built: list in a branch of or_" `Quick
+          test_case "rule A: require in a branch of or_" `Quick
+            test_require_in_or_branch;
+          test_case "rule A: recover in the first element at the close" `Quick
+            test_recover_in_first_element_at_close;
+          test_case "rule A: list in a branch of or_" `Quick
             test_list_in_or_branch;
           test_case "forward progress on random input" `Quick test_progress;
           test_case "forward progress: sync stops before an element" `Quick

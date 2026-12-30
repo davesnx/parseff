@@ -943,6 +943,39 @@ val recover :
     [sync ()] to skip to a point where parsing can continue, and returns
     [hole e].
 
+    [recover] does not recover a failure while the parse can still try an
+    alternative for it: then the failure leaves [recover] unchanged, as if
+    [recover] were not there. What can catch a failure depends on its kind. A
+    failure of {!fail} goes through {!or_}, {!many} and the other combinators
+    that backtrack, so for it only a {!capture} around [recover] is an
+    alternative. For any other failure, including one of {!val-error}, these are
+    alternatives: a branch of {!or_}, {!one_of} or {!optional} that is not the
+    last one and that no {!commit} or {!cut} sealed; the first element of
+    [fold_*] with [~otherwise]; the first element of {!list} at its closing
+    token; an operator token of {!expression}, a prefix token, and an operand of
+    {!expression} other than a first operand without a prefix, since
+    {!expression} then tries its other operators; and a {!look_ahead},
+    {!peek_with}, {!capture} or operator lookup of {!precedence} around
+    [recover]. A branch outside a {!val:context} that called {!cut} is sealed
+    when that context fails, unless a {!look_ahead}, {!peek_with}, {!capture} or
+    operator lookup is between them, so it does not count. A repetition does not
+    count either: recovery replaces the end of the loop. These are {!many},
+    {!sep_by}, [fold_*] after the first element, the operand of {!precedence}
+    after an operator, the [*_iter] functions, and the loops of {!list} and
+    {!sep_by_recover}. An enclosing [recover], {!sep_by_recover}, {!require} or
+    element of {!list} does not count. A {!cut} or {!commit} in [parser] reaches
+    past [recover] as if [recover] were not there, and a {!commit} forgets the
+    same earlier failures as without [recover], so a later error message is the
+    same.
+
+    Two cases can still change the result of a parse. A [recover] that replaces
+    the end of a repetition can change how valid input parses: test for the
+    token that ends the loop before [recover], as with {!look_ahead}. And a
+    recovered {!fail} inside a branch that later fails, or inside a
+    {!look_ahead} or {!peek_with}, is undone with that branch together with its
+    error: where the parse fails at the {!fail} without [recover], it can then
+    succeed with no error recorded.
+
     The errors that [parser] recorded in [errors] before it failed are removed,
     as with {!capture}: only [e] stays. To keep them, give [~record].
 
@@ -1020,12 +1053,13 @@ val sep_by_recover :
     start of the element.
 
     [sync] must stop before the next separator and before the token that closes
-    the list: {!skip_nested} does this for lists in brackets. Unlike {!recover},
-    [sep_by_recover] does not consume input when [sync] consumes nothing, so a
-    hole can be empty, as in [f(1, , 3)]. The list ends where [separator] fails.
-    If [sync], [~record] or [hole] fails, the element fails as in {!sep_by}:
-    after the first element, the list ends before it, and the failure is
-    reported only if the parse then fails.
+    the list: {!skip_nested} does this for lists in brackets. [sep_by_recover]
+    follows the rule of {!recover}; its own list does not count as an
+    alternative. Unlike {!recover}, [sep_by_recover] does not consume input when
+    [sync] consumes nothing, so a hole can be empty, as in [f(1, , 3)]. The list
+    ends where [separator] fails. If [sync], [~record] or [hole] fails, the
+    element fails as in {!sep_by}: after the first element, the list ends before
+    it, and the failure is reported only if the parse then fails.
 
     A separator before the closing token, as in [{1, 2,}], is read as a
     separator and an empty element, which is recorded as an error. When the
@@ -1116,11 +1150,10 @@ val require : error Diagnostics.t -> (unit -> 'a) -> (error -> 'a) -> 'a
     token, for a primitive failure and for {!fail}. An error of {!fail} has its
     message and no expected set, so it does not list them.
 
-    With the collector, a {!commit} or {!cut} in [parser] does not reach the
-    frames outside [require], as with {!recover}; without the collector it does.
-    So an {!or_} around [require] can take its other branch with the collector
-    and not without it. An insertion undoes all that [parser] did: the position,
-    the diagnostics and the {!Ref} changes.
+    [require] follows the rule of {!recover}: it does not insert while the parse
+    can still try an alternative, and a {!commit} or {!cut} in [parser] reaches
+    past it, with the collector as without it. An insertion undoes all that
+    [parser] did: the position, the diagnostics and the {!Ref} changes.
 
     In byte mode, a token parser usually skips the whitespace after it. Then [e]
     points after that whitespace, not at the end of the previous token.
@@ -1242,8 +1275,11 @@ val list :
     [~diagnostics]; otherwise [list] is the plain parser: {!many} [element]
     without [~sep], {!sep_by} [element] [sep] with it, and with [~trailing:true]
     also an optional separator after a list that is not empty. [close] is not
-    used then. For valid input, [list] with the collector gives the same list as
-    the plain parser, and records nothing.
+    used then. [list] follows the rule of {!recover}: while the parse can still
+    try an alternative, it does not recover an element, insert a separator or
+    keep an element that consumed nothing, and it reads as its plain parser. For
+    valid input, [list] with the collector gives the same list as the plain
+    parser, and records nothing.
 
     As with {!look_ahead} and {!or_}, [close] and the first element at the
     closing token can give trace events for work that is undone. Unstable: this

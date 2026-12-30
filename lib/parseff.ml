@@ -54,18 +54,83 @@ type note_data = { at : range_data option; text : string }
 
 type endian = Big | Little
 
+type custom_error = ..
+type custom_error += Limit_exceeded of { limit : int }
+
+exception Fail
+type fail_extra = {
+  from : int;
+  upto : int;
+  notes : note_data list;
+  help : string option;
+  mutable depth : int;
+  mutable chain : (string * int * bool) list;
+}
+
+exception User_failure of int * string * fail_extra
+
+let no_end = max_int
+
+type over = {
+  opos : int;
+  mutable oitems : (int * string) list;
+  mutable oend : int;
+  mutable on : int;
+}
+
+type far_extra =
+  | No_extra
+  | Over of over
+  | Payload of custom_error
+  | Payload_ext of custom_error * fail_extra
+type far = {
+  mutable pos : int;
+  mutable n : int;
+  mutable k0 : int;
+  mutable s0 : string;
+  mutable k1 : int;
+  mutable s1 : string;
+  mutable kinds : int array;
+  mutable strs : string array;
+  mutable special : int;
+  mutable extra : far_extra;
+  mutable fctx : int;
+  mutable chain_pos : int;
+  mutable chain : (string * int * bool) list;
+}
+
+let far_none =
+  {
+    pos = min_int;
+    n = 0;
+    k0 = 0;
+    s0 = "";
+    k1 = 0;
+    s1 = "";
+    kinds = [||];
+    strs = [||];
+    special = 0;
+    extra = No_extra;
+    fctx = 0;
+    chain_pos = min_int;
+    chain = [];
+  }
+
 type 'd diagnostic_entry = { pos : int; value : 'd }
 
 type 'd diagnostics = {
   busy : bool Atomic.t;
   mutable rev : 'd diagnostic_entry list;
   mutable self : diag_sink;
+  mutable hidden : far array;
 }
 
 and diag_sink = No_sink | Sink : 'd diagnostics -> diag_sink
 
 let diagnostics_create () =
-  let t = { busy = Atomic.make false; rev = []; self = No_sink } in
+  let t =
+    { busy = Atomic.make false; rev = []; self = No_sink; hidden = [||] }
+  in
   t.self <- Sink t;
   t
 let diagnostics_to_list t = List.rev t.rev
@@ -96,35 +161,6 @@ module Diagnostics = struct
   let clear = diagnostics_clear
 end
 
-type custom_error = ..
-type custom_error += Limit_exceeded of { limit : int }
-
-exception Fail
-type fail_extra = {
-  from : int;
-  upto : int;
-  notes : note_data list;
-  help : string option;
-  mutable depth : int;
-  mutable chain : (string * int * bool) list;
-}
-
-exception User_failure of int * string * fail_extra
-
-let no_end = max_int
-
-type over = {
-  opos : int;
-  mutable oitems : (int * string) list;
-  mutable oend : int;
-  mutable on : int;
-}
-
-type far_extra =
-  | No_extra
-  | Over of over
-  | Payload of custom_error
-  | Payload_ext of custom_error * fail_extra
 type abort_frames = {
   at : int;
   mutable open_frames : (string * int * bool) list;
@@ -153,8 +189,12 @@ let frame_capture_bit = 16
 let frame_capture = frame_barrier lor frame_capture_bit
 let frame_clamp_bit = 32
 let frame_kept_bit = 64
+let frame_recover_bit = 128
+let frame_catch_bit = 256
+let frame_loop_bit = 512
+let frame_recover = frame_barrier lor frame_recover_bit
 let frame_stride = 3
-let frame_trail_shift = 7
+let frame_trail_shift = 10
 
 type backtrack_window_error = { limit : int; oldest : int }
 
@@ -204,39 +244,6 @@ and bigstrings = {
   mutable slice_pos : int;
   mutable slice_stop : int;
 }
-
-type far = {
-  mutable pos : int;
-  mutable n : int;
-  mutable k0 : int;
-  mutable s0 : string;
-  mutable k1 : int;
-  mutable s1 : string;
-  mutable kinds : int array;
-  mutable strs : string array;
-  mutable special : int;
-  mutable extra : far_extra;
-  mutable fctx : int;
-  mutable chain_pos : int;
-  mutable chain : (string * int * bool) list;
-}
-
-let far_none =
-  {
-    pos = min_int;
-    n = 0;
-    k0 = 0;
-    s0 = "";
-    k1 = 0;
-    s1 = "";
-    kinds = [||];
-    strs = [||];
-    special = 0;
-    extra = No_extra;
-    fctx = 0;
-    chain_pos = min_int;
-    chain = [];
-  }
 
 type expected =
   | Char of Uchar.t
@@ -691,7 +698,13 @@ module State = struct
     let frames = t.frames in
     Array.unsafe_set frames base t.pos;
     Array.unsafe_set frames (base + 1)
-      (frame_capture lor (trail_depth t lsl frame_trail_shift));
+      (Array.unsafe_get frames (base + 1)
+      land (frame_recover_bit lor frame_loop_bit lor frame_catch_bit
+          lor frame_committed_bit
+           )
+      lor frame_capture
+      lor (trail_depth t lsl frame_trail_shift)
+      );
     Array.unsafe_set frames (base + 2) t.diag_len
 
   let[@inline never] keep_before_advance (t : t) advanced =
@@ -720,6 +733,67 @@ module State = struct
         Array.unsafe_set frames 1 (Array.unsafe_get frames 1 lor frame_kept_bit)
     end
 
+  let[@inline always] recovery_frame (t : t) i =
+    Array.unsafe_get t.frames ((i * frame_stride) + 1) land frame_recover_bit
+    <> 0
+
+  let rec seal_through (t : t) i =
+    if i < 0 then
+      -1
+    else
+      let slot = (i * frame_stride) + 1 in
+      let flags = Array.unsafe_get t.frames slot in
+      if flags land frame_pin_bit <> 0 then
+        seal_through t (i - 1)
+      else if flags land frame_kind_mask <> frame_barrier then begin
+        Array.unsafe_set t.frames slot (flags lor frame_committed_bit);
+        i
+      end else if flags land frame_recover_bit <> 0 then begin
+        if flags land frame_capture_bit <> 0 then begin
+          advance_capture_frame t i;
+          keep_before_advance t i
+        end;
+        if flags land frame_loop_bit <> 0 then begin
+          Array.unsafe_set t.frames slot
+            (Array.unsafe_get t.frames slot lor frame_committed_bit);
+          i
+        end else
+          seal_through t (i - 1)
+      end else if flags land frame_capture_bit <> 0 then begin
+        advance_capture_frame t i;
+        keep_before_advance t i;
+        i
+      end else
+        -1
+
+  let hidden_reaches (t : t) (c : _ diagnostics) lowest pos =
+    let rec go i =
+      i < t.frames_top
+      && (recovery_frame t i
+          && i < Array.length c.hidden
+          && (Array.unsafe_get c.hidden i).pos >= pos
+         || go (i + 1)
+         )
+    in
+    go lowest
+
+  let forget_hidden (t : t) (c : _ diagnostics) lowest =
+    for i = lowest to imin (t.frames_top - 1) (Array.length c.hidden - 1) do
+      if recovery_frame t i then Array.unsafe_set c.hidden i far_none
+    done
+
+  let[@inline never] commit_through (t : t) i =
+    let taken = seal_through t i in
+    if taken >= 0 then
+      match t.diag with
+      | Sink c ->
+          if t.far.pos >= t.pos || hidden_reaches t c taken t.pos then begin
+            t.far <- far_none;
+            forget_hidden t c taken
+          end
+      | No_sink ->
+          if t.far.pos >= t.pos then t.far <- far_none
+
   let rec commit_nearest_from (t : t) i =
     i >= 0
     &&
@@ -730,6 +804,9 @@ module State = struct
     else if flags land frame_kind_mask <> frame_barrier then begin
       Array.unsafe_set t.frames slot (flags lor frame_committed_bit);
       true
+    end else if flags land frame_recover_bit <> 0 then begin
+      commit_through t i;
+      false
     end else
       flags land frame_capture_bit <> 0
       && begin
@@ -739,6 +816,14 @@ module State = struct
       end
 
   let commit_nearest (t : t) = commit_nearest_from t (t.frames_top - 1)
+
+  let set_frame_loop (t : t) frame =
+    let slot = (frame * frame_stride) + 1 in
+    Array.unsafe_set t.frames slot
+      (Array.unsafe_get t.frames slot lor frame_loop_bit)
+
+  let[@inline always] frame_flags (t : t) frame =
+    Array.unsafe_get t.frames ((frame * frame_stride) + 1)
 
   let seal_frames (t : t) ~captures ~floor =
     let i = ref (t.frames_top - 1) in
@@ -753,6 +838,10 @@ module State = struct
       end else if captures && flags land frame_capture_bit <> 0 then begin
         advance_capture_frame t !i;
         lowest := !i;
+        decr i
+      end else if flags land frame_recover_bit <> 0 then begin
+        if flags land frame_loop_bit <> 0 then
+          Array.unsafe_set t.frames slot (flags lor frame_committed_bit);
         decr i
       end else
         reached := false
@@ -1628,6 +1717,20 @@ let[@inline never] fail_negative_count st n =
   fail_str st st.pos negative_count_kind (string_of_int n)
 let label_regex = "text matching the pattern"
 let label_varint = "varint up to max_int"
+
+let[@inline never] hide (c : _ diagnostics) frame (saved : far) =
+  let n = Array.length c.hidden in
+  if frame >= n then begin
+    let grown = Array.make (imax 8 (imax (frame + 1) (2 * n))) far_none in
+    Array.blit c.hidden 0 grown 0 n;
+    c.hidden <- grown
+  end;
+  Array.unsafe_set c.hidden frame saved
+
+let[@inline never] take_hidden (c : _ diagnostics) frame =
+  let saved = Array.unsafe_get c.hidden frame in
+  Array.unsafe_set c.hidden frame far_none;
+  saved
 
 let[@inline never] far_commit_reset st = st.far <- far_none
 
@@ -3226,7 +3329,7 @@ let fold_right_limit =
 
 let rec fold_right_from st (p : unit -> 'a) (op : unit -> 'a -> 'a -> 'a) first
     : 'a =
-  let frame = State.push_rewind_frame st frame_choice in
+  let frame = State.push_rewind_frame st frame_repeat in
   if frame >= fold_right_limit then begin
     State.pop_rewind_frame st frame;
     raise
@@ -3690,7 +3793,7 @@ and expr_step st operand t base top value zeros hi op =
                 }
             in
             if st.pos = start then begin
-              ignore (State.push_rewind_frame st frame_repeat);
+              ignore (State.push_rewind_frame st frame_choice);
               expr_look st operand t base node rhs
                 ({ node; right; zero = true } :: zeros)
             end else
@@ -3711,7 +3814,7 @@ and expr_step st operand t base top value zeros hi op =
 
 and expr_moved st operand t base top value zeros =
   expr_mark zeros;
-  State.reset_frame st (st.frames_top - 1) frame_repeat;
+  State.reset_frame st (st.frames_top - 1) frame_choice;
   expr_look st operand t base top value zeros
 
 and expr_retry st operand t base top value zeros hi level op =
@@ -3757,7 +3860,7 @@ and expr_reduce st operand t base top value zeros pop =
       match n.build (prec_value n.below) value with
       | value ->
           if pop then State.pop_rewind_frame st (st.frames_top - 1);
-          State.reset_frame st (st.frames_top - 1) frame_repeat;
+          State.reset_frame st (st.frames_top - 1) frame_choice;
           expr_band st operand t base n.below value zeros
             (imax 0 (prec_min n.below))
             n.min
@@ -3771,7 +3874,7 @@ and expr_reduce st operand t base top value zeros pop =
 
 let expr_run st min operand t =
   let value = operand () in
-  let base = State.push_rewind_frame st frame_repeat in
+  let base = State.push_rewind_frame st frame_choice in
   let low = imax 0 min in
   match expr_scan st t base st.pos low max_int (expr_drop low t.levels) with
   | op ->
@@ -5736,9 +5839,9 @@ let capture ?(release = false) ?(outer = true) p =
   let frame =
     State.push_rewind_frame st
       ( if release then
-          frame_capture
+          frame_capture lor frame_catch_bit
         else
-          frame_barrier
+          frame_barrier lor frame_catch_bit
       )
   in
   let saved = st.far in
@@ -5771,6 +5874,40 @@ let removed_entries (type d) st frame (c : d diagnostics) =
   else
     []
 
+let speculating st ~user below =
+  let ctx = st.ctx in
+  let rec walk i d sealing =
+    if i < 0 then
+      false
+    else if d >= 0 && Array.unsafe_get ctx (d * ctx_stride) > i then
+      walk i (d - 1)
+        (sealing
+        || Array.unsafe_get ctx ((d * ctx_stride) + 1) land ctx_cut_bit <> 0
+        )
+    else
+      let flags = State.frame_flags st i in
+      let kind = flags land frame_kind_mask in
+      if kind = frame_barrier then
+        if flags land frame_recover_bit <> 0 then
+          walk (i - 1) d sealing
+        else
+          flags land frame_catch_bit <> 0 || (not user) || walk (i - 1) d false
+      else if
+        sealing || user || kind <> frame_choice
+        || flags land frame_committed_bit <> 0
+      then
+        walk (i - 1) d sealing
+      else
+        true
+  in
+  walk (below - 1) (st.ctx_top - 1) false
+
+let[@inline never] restore_hidden st errors frame =
+  far_merge st (take_hidden errors frame)
+
+exception List_empty
+exception List_failed
+
 let record_error errors st record e inner =
   match record with
   | None ->
@@ -5778,18 +5915,23 @@ let record_error errors st record e inner =
   | Some f ->
       f e inner
 
-let recovering st ~release ~outer ~record ~progress errors ~sync parser hole =
+let recovering st ~release ~outer ~record ~progress ?(stop = false)
+    ?(absorb = false) ?(loop = -1) errors ~sync parser hole =
   let start = st.pos in
   let frame =
     State.push_rewind_frame st
       ( if release then
-          frame_capture
+          frame_capture lor frame_recover_bit
         else
-          frame_barrier
+          frame_recover
       )
   in
+  if absorb then State.set_frame_loop st frame;
   let saved = st.far in
-  if saved != far_none then st.far <- far_none;
+  if saved != far_none then begin
+    st.far <- far_none;
+    hide errors frame saved
+  end;
   let more pos =
     fill st ~keep_from:(State.frame_pos st frame) (pos + 1)
     || pos < st.input_len
@@ -5800,7 +5942,8 @@ let recovering st ~release ~outer ~record ~progress errors ~sync parser hole =
     in
     restore_rewind_frame st frame;
     State.pop_rewind_frame st frame;
-    st.far <- saved;
+    st.far <- far_none;
+    if saved != far_none then restore_hidden st errors frame;
     let back = st.pos in
     record_error errors st record e inner;
     sync ();
@@ -5821,28 +5964,56 @@ let recovering st ~release ~outer ~record ~progress errors ~sync parser hole =
   in
   let leave exn =
     State.pop_rewind_frame st frame;
-    far_merge st saved;
+    if saved != far_none then restore_hidden st errors frame;
     raise exn
   in
-  let caught exn pos error =
-    match
-      if more pos then
-        Some (error ())
-      else
-        None
-    with
-    | Some e ->
-        fill_hole e
-    | None ->
+  let stop_loop exn =
+    if absorb then
+      if State.frame_committed st frame then
         leave exn
-    | exception other ->
-        leave other
+      else begin
+        restore_rewind_frame st frame;
+        leave exn
+      end
+    else
+      leave exn
+  in
+  let caught exn pos error =
+    let user = match exn with User_failure _ -> true | _ -> false in
+    if speculating st ~user frame then
+      if stop && not user then
+        stop_loop List_failed
+      else
+        leave exn
+    else
+      match
+        if more pos then
+          Some (error ())
+        else
+          None
+      with
+      | Some e ->
+          fill_hole e
+      | None ->
+          leave exn
+      | exception other ->
+          leave other
   in
   match parser () with
   | v ->
-      State.pop_rewind_frame st frame;
-      far_merge st saved;
-      v
+      if
+        loop >= 0 && st.pos = loop
+        && (st.diag_len = State.frame_diag_len st frame
+           || speculating st ~user:false frame
+           )
+      then begin
+        if absorb then restore_rewind_frame st frame;
+        leave List_empty
+      end else begin
+        State.pop_rewind_frame st frame;
+        if saved != far_none then restore_hidden st errors frame;
+        v
+      end
   | exception Fail ->
       caught Fail st.far.pos (fun () ->
           error_of_far st (outer_of st outer st.far.pos)
@@ -5961,15 +6132,30 @@ let require errors parser missing =
     parser ()
   else
     let start = st.pos in
-    let frame = State.push_rewind_frame st frame_barrier in
+    let frame = State.push_rewind_frame st frame_recover in
     let saved = st.far in
-    if saved != far_none then st.far <- far_none;
+    if saved != far_none then begin
+      st.far <- far_none;
+      hide errors frame saved
+    end;
     match parser () with
     | v ->
         State.pop_rewind_frame st frame;
-        far_merge st saved;
+        if saved != far_none then restore_hidden st errors frame;
         v
-    | exception ((Fail | User_failure _) as exn) when failed_at st start exn ->
+    | exception ((Fail | User_failure _) as exn)
+      when failed_at st start exn
+           && not
+                (speculating st
+                   ~user:(match exn with User_failure _ -> true | _ -> false)
+                   frame
+                ) ->
+        let saved =
+          if saved != far_none then
+            take_hidden errors frame
+          else
+            saved
+        in
         ( match exn with
         | Fail when saved.pos = start ->
             let own = st.far in
@@ -5993,7 +6179,7 @@ let require errors parser missing =
         v
     | exception exn ->
         State.pop_rewind_frame st frame;
-        far_merge st saved;
+        if saved != far_none then restore_hidden st errors frame;
         raise exn
 
 let skip_char st =
@@ -6016,26 +6202,26 @@ let list ?(release = false) ?(outer = true) ?record ?sep ?(trailing = false)
         xs
   ) else
     let closed () = (not (have st 1)) || look_ahead close in
-    let item () =
+    let item ~absorb loop =
       recovering st ~release ~outer ~record ~progress:(Option.is_none sep)
-        errors ~sync element hole
+        ~stop:true ~absorb ~loop errors ~sync element hole
     in
     let rec steps acc =
       if closed () then
         List.rev acc
       else
         let start = st.pos in
-        let recorded = st.diag_len in
-        let v = item () in
-        if st.pos <> start then
-          steps (v :: acc)
-        else if st.diag_len = recorded then
-          List.rev acc
-        else begin
-          sync ();
-          if st.pos = start && have st 1 then skip_char st;
-          steps (v :: acc)
-        end
+        match item ~absorb:true start with
+        | v ->
+            if st.pos <> start then
+              steps (v :: acc)
+            else begin
+              sync ();
+              if st.pos = start && have st 1 then skip_char st;
+              steps (v :: acc)
+            end
+        | exception (List_empty | List_failed) ->
+            List.rev acc
     in
     let rec first s =
       if closed () then begin
@@ -6049,7 +6235,8 @@ let list ?(release = false) ?(outer = true) ?record ?sep ?(trailing = false)
             restore_rewind_frame st frame;
             State.pop_rewind_frame st frame;
             []
-        | exception (User_failure _ as exn) ->
+        | exception (User_failure _ as exn)
+          when not (speculating st ~user:true frame) ->
             let e = error_of_exn st outer exn in
             restore_rewind_frame st frame;
             State.pop_rewind_frame st frame;
@@ -6059,29 +6246,46 @@ let list ?(release = false) ?(outer = true) ?record ?sep ?(trailing = false)
             State.pop_rewind_frame st frame;
             raise exn
       end else
-        after s [ item () ]
+        match item ~absorb:true (-1) with
+        | v ->
+            after s [ v ]
+        | exception List_failed ->
+            []
     and inserted at e =
       record_error errors st record e [];
       captured st at e
     and after s acc =
       let at = st.pos in
       let saved = far_from st at in
-      match optional s () with
-      | Some _ ->
+      let frame = State.push_rewind_frame st frame_repeat in
+      match s () with
+      | () -> (
           far_back st saved;
-          if trailing && closed () then
+          if trailing && closed () then begin
+            State.pop_rewind_frame st frame;
             List.rev acc
-          else
-            let recorded = st.diag_len in
-            let v = item () in
-            if st.pos <> at then
-              after s (v :: acc)
-            else if st.diag_len = recorded then
-              List.rev acc
-            else
-              List.rev (v :: acc)
-      | None ->
-          if closed () then begin
+          end else
+            match item ~absorb:false at with
+            | v ->
+                State.pop_rewind_frame st frame;
+                if st.pos <> at then
+                  after s (v :: acc)
+                else
+                  List.rev (v :: acc)
+            | exception List_empty ->
+                repeat_stop st frame;
+                List.rev acc
+            | exception List_failed ->
+                repeat_fail st frame;
+                List.rev acc
+            | exception exn ->
+                State.pop_rewind_frame st frame;
+                raise exn
+        )
+      | exception Fail when not (State.frame_committed st frame) ->
+          restore_rewind_frame st frame;
+          State.pop_rewind_frame st frame;
+          if closed () || speculating st ~user:false st.frames_top then begin
             far_back st saved;
             List.rev acc
           end else
@@ -6089,6 +6293,7 @@ let list ?(release = false) ?(outer = true) ?record ?sep ?(trailing = false)
             far_back st saved;
             missing_separator s acc at e
       | exception exn ->
+          State.pop_rewind_frame st frame;
           far_back st saved;
           raise exn
     and missing_separator s acc at e =
@@ -6410,6 +6615,10 @@ module Ref = struct
       let (Undo u) = next in
       if State.trail_cut_allowed st u.depth then u.next <- running_empty;
       let depth = u.depth + 1 in
+      if Sys.int_size < 63 && depth > max_int lsr frame_trail_shift then
+        invalid_arg
+          "Parseff.Ref.set: too many Ref changes in one parse for the int size \
+           of this platform";
       c.mark <- depth;
       st.trail <- Undo { cell = c; old = c.value; depth; token; next }
     end;
