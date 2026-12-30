@@ -1,0 +1,3 @@
+(executable
+ (name region_alloc)
+ (libraries parseff))

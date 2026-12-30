@@ -108,6 +108,8 @@ type backtrack_window_error = { limit : int; oldest : int }
 
 exception Backtrack_window_exceeded of backtrack_window_error * abort_frames
 
+type region_hook = ..
+
 type source = {
   initial : string;
   read : bytes -> int -> int -> int;
@@ -131,6 +133,8 @@ type far = {
   mutable fctx : int;
   mutable chain_pos : int;
   mutable chain : (string * int * bool) list;
+  mutable regions_pos : int;
+  mutable regions : region_hook list;
 }
 
 let far_none =
@@ -148,6 +152,8 @@ let far_none =
     fctx = 0;
     chain_pos = min_int;
     chain = [];
+    regions_pos = min_int;
+    regions = [];
   }
 
 (* Absolute offset [p] is [input.[p - base]]. Bytes at absolute offsets
@@ -674,6 +680,8 @@ let[@inline never] far_advance_int st p k =
         fctx = st.ctx_top;
         chain_pos = min_int;
         chain = [];
+        regions_pos = min_int;
+        regions = [];
       }
   else begin
     f.pos <- p;
@@ -701,6 +709,8 @@ let[@inline never] far_advance_str st p k s =
         fctx = st.ctx_top;
         chain_pos = min_int;
         chain = [];
+        regions_pos = min_int;
+        regions = [];
       }
   else begin
     f.pos <- p;
@@ -729,6 +739,8 @@ let[@inline never] far_advance_special st p =
         fctx = st.ctx_top;
         chain_pos = min_int;
         chain = [];
+        regions_pos = min_int;
+        regions = [];
       }
   else begin
     f.pos <- p;
@@ -2187,6 +2199,33 @@ type error = {
   excerpt : excerpt;
 }
 
+type region_hook +=
+  | Region_hook of int * (start:int -> error -> custom_error option)
+
+let[@inline never] far_add_region f start hook =
+  if f.regions_pos <> f.pos then begin
+    f.regions <- [];
+    f.regions_pos <- f.pos
+  end;
+  f.regions <- Region_hook (start, hook) :: f.regions
+
+let region hook p =
+  let st = get_state () in
+  let start = st.pos in
+  let f0 = st.far in
+  let pos0 = f0.pos and n0 = f0.n and special0 = f0.special in
+  match p () with
+  | v ->
+      v
+  | exception Fail ->
+      let f = st.far in
+      if
+        f.pos > start
+        && (f != f0 || f.pos <> pos0 || f.n <> n0 || f.special <> special0)
+      then
+        far_add_region f start hook;
+      raise_notrace Fail
+
 let window_size = 240
 let max_frames = 5
 
@@ -3385,6 +3424,27 @@ let error_of_far st =
           build st ~pos (Expected { items = (x, xs); found; more }) span frames
       end
 
+let apply_regions st e =
+  let f = st.far in
+  if f.regions_pos <> f.pos then
+    e
+  else
+    List.fold_left
+      (fun e hook ->
+        match hook with
+        | Region_hook (start, h) -> (
+            match h ~start e with
+            | None ->
+                e
+            | Some c ->
+                build st ~pos:start (Custom c) { start; stop = f.pos }
+                  (far_chain st)
+          )
+        | _ ->
+            e
+      )
+      e (List.rev f.regions)
+
 let error_plain st pos kind frames =
   build st ~pos kind { start = pos; stop = pos } frames
 
@@ -3399,7 +3459,7 @@ let run_detailed st thunk =
     | v ->
         Stdlib.Ok v
     | exception Fail ->
-        Stdlib.Error (error_of_far st)
+        Stdlib.Error (apply_regions st (error_of_far st))
     | exception User_failure (pos, msg, x) ->
         Stdlib.Error (error_failure st pos msg x)
     | exception Depth_limit_exceeded a ->

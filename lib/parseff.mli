@@ -706,6 +706,39 @@ val expect : string -> (unit -> 'a) -> 'a
     let digit_val () = expect "a digit (0-9)" digit
     ]} *)
 
+val region : (start:int -> error -> custom_error option) -> (unit -> 'a) -> 'a
+(** [region f parser] runs [parser] and lets [f] rewrite the error of the parse
+    when it fails inside [parser]. [start] is the offset where [parser] started.
+    [Some c] reports [c] as a [Custom] error over the bytes from [start] to the
+    failure, as {!val-error} with [~from:start] would. [None] keeps the error.
+
+    [f] runs once, when the parse returns [Error], and only if the furthest
+    failure was recorded inside [parser] strictly past [start]. A failure that
+    {!or_} or {!many} recovers from costs no call to [f]; it reaches [f] only if
+    it stays the furthest failure of the parse. Nested regions run innermost
+    first, each one on the error the inner ones returned. Failures from {!fail}
+    are not rewritten.
+
+    {@ocaml[
+    type custom_error += Unterminated_block of { start : int }
+
+    let block () =
+      region
+        (fun ~start e ->
+          match e.kind with
+          | Expected { found = End; _ } ->
+              Some (Unterminated_block { start })
+          | _ ->
+              None
+        )
+        (fun () ->
+          let _ = consume "{" in
+          let items = many item () in
+          let _ = consume "}" in
+          items
+        )
+    ]} *)
+
 val one_of : (unit -> 'a) list -> unit -> 'a
 (** [one_of parsers] tries each parser in order until one succeeds. When every
     parser fails, the error lists what the parsers expected at the furthest

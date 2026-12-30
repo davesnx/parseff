@@ -11,5 +11,6 @@
   test_errors
   test_combinators
   test_streaming_robust
-  test_gaps)
+  test_gaps
+  test_region)
  (libraries parseff alcotest re uucp))
