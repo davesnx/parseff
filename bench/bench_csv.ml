@@ -84,11 +84,55 @@ module Parseff_CSV_Fused = struct
         None
 end
 
+module Parseff_CSV_Fused_strings = struct
+  let[@inline always] is_not_comma c = c <> ','
+  let csv () = Parseff.sep_by_take (fun _ -> false) ',' is_not_comma
+
+  let parse input =
+    match Parseff.parse input csv with
+    | Ok result ->
+        Some result
+    | Error _ ->
+        None
+end
+
+module Parseff_CSV_Unfused_loop = struct
+  let[@inline always] is_not_comma c = c <> ','
+
+  let rec loop acc =
+    match Parseff.peek_char () with
+    | Some ',' ->
+        ignore (Parseff.char ',');
+        loop (Parseff.take_while is_not_comma :: acc)
+    | _ ->
+        List.rev acc
+
+  let csv () = loop [ Parseff.take_while is_not_comma ]
+
+  let parse input =
+    match Parseff.parse input csv with
+    | Ok result ->
+        Some result
+    | Error _ ->
+        None
+end
+
 let () =
+  let expected = Parseff_CSV_Fused.parse csv_input in
+  assert (expected <> None);
+  assert (Parseff_CSV_Fused_strings.parse csv_input = expected);
+  assert (Parseff_CSV_Generic.parse csv_input = expected);
+  assert (Parseff_CSV_Unfused_loop.parse csv_input = expected);
   let benches =
     [
       Bench_case.make ~name:"Parseff (fused)" ~iterations:2000000L (fun () ->
           ignore (Parseff_CSV_Fused.parse csv_input)
+      );
+      Bench_case.make ~name:"Parseff (fused sep_by_take)" ~iterations:2000000L
+        (fun () -> ignore (Parseff_CSV_Fused_strings.parse csv_input)
+      );
+      Bench_case.make ~name:"Parseff (unfused loop)" ~iterations:2000000L
+        (fun () -> ignore (Parseff_CSV_Unfused_loop.parse csv_input)
       );
       Bench_case.make ~name:"Parseff (generic)" ~iterations:2000000L (fun () ->
           ignore (Parseff_CSV_Generic.parse csv_input)

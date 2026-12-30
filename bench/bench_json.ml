@@ -62,6 +62,80 @@ module Parseff_JSON_Optimized = struct
         None
 end
 
+type Parseff.custom_error += Empty_number
+
+module Parseff_JSON_Unfused_sep_by = struct
+  let[@inline always] float_of_span (s : Parseff.span) =
+    float_of_string (Parseff.span_to_string s)
+
+  let[@inline always] is_num c = (c >= '0' && c <= '9') || c = '-' || c = '.'
+
+  let number () =
+    let s = Parseff.take_while_span is_num in
+    if s.len = 0 then Parseff.error Empty_number;
+    float_of_span s
+
+  let comma () =
+    Parseff.skip_while Parseff.is_whitespace;
+    ignore (Parseff.char ',');
+    Parseff.skip_while Parseff.is_whitespace
+
+  let json_array () =
+    Parseff.skip_while Parseff.is_whitespace;
+    ignore (Parseff.char '[');
+    let elements = Parseff.sep_by number comma () in
+    Parseff.skip_while Parseff.is_whitespace;
+    ignore (Parseff.char ']');
+    elements
+
+  let parse input =
+    match Parseff.parse input json_array with
+    | Ok result ->
+        Some result
+    | Error _ ->
+        None
+end
+
+module Parseff_JSON_Unfused_loop = struct
+  let[@inline always] float_of_span (s : Parseff.span) =
+    float_of_string (Parseff.span_to_string s)
+
+  let[@inline always] is_num c = (c >= '0' && c <= '9') || c = '-' || c = '.'
+
+  let rec loop acc =
+    Parseff.skip_while Parseff.is_whitespace;
+    match Parseff.peek_char () with
+    | Some ',' ->
+        ignore (Parseff.char ',');
+        Parseff.skip_while Parseff.is_whitespace;
+        let s = Parseff.take_while_span is_num in
+        if s.len = 0 then Parseff.error Empty_number;
+        loop (float_of_span s :: acc)
+    | _ ->
+        List.rev acc
+
+  let json_array () =
+    Parseff.skip_while Parseff.is_whitespace;
+    ignore (Parseff.char '[');
+    let first = Parseff.take_while_span is_num in
+    let elements =
+      if first.len = 0 then
+        []
+      else
+        loop [ float_of_span first ]
+    in
+    Parseff.skip_while Parseff.is_whitespace;
+    ignore (Parseff.char ']');
+    elements
+
+  let parse input =
+    match Parseff.parse input json_array with
+    | Ok result ->
+        Some result
+    | Error _ ->
+        None
+end
+
 module Angstrom_JSON = struct
   open Angstrom
 
@@ -135,10 +209,21 @@ let run_section title input iterations benches =
   { section with title }
 
 let () =
+  let expected = Parseff_JSON_Optimized.parse json_input in
+  assert (expected <> None);
+  assert (Parseff_JSON_Unfused_sep_by.parse json_input = expected);
+  assert (Parseff_JSON_Unfused_loop.parse json_input = expected);
+  assert (Parseff_JSON.parse json_input = expected);
   let benches =
     [
       Bench_case.make ~name:"Parseff (optimized)" ~iterations:1000000L
         (fun () -> ignore (Parseff_JSON_Optimized.parse json_input)
+      );
+      Bench_case.make ~name:"Parseff (unfused sep_by)" ~iterations:1000000L
+        (fun () -> ignore (Parseff_JSON_Unfused_sep_by.parse json_input)
+      );
+      Bench_case.make ~name:"Parseff (unfused loop)" ~iterations:1000000L
+        (fun () -> ignore (Parseff_JSON_Unfused_loop.parse json_input)
       );
       Bench_case.make ~name:"Parseff (generic)" ~iterations:1000000L (fun () ->
           ignore (Parseff_JSON.parse json_input)
