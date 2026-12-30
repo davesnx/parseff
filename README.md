@@ -14,6 +14,8 @@ Parseff keeps track of the input and handles backtracking, streaming and error r
 
 [Documentation](https://davesnx.github.io/parseff/)
 
+[<img src="https://raw.githubusercontent.com/davesnx/parseff/main/doc/parseff.webp" alt="Watch the 45-second Parseff demo">](https://video.twimg.com/amplify_video/2125618137261645824/vid/avc1/1280x714/ff6IN_tkyo97rxzz.mp4?tag=16)
+
 ## Installation
 
 ```bash
