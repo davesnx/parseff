@@ -1,0 +1,4 @@
+(executable
+ (name main)
+ (flags (:standard -alert +unstable))
+ (libraries parseff))

@@ -1,0 +1,4 @@
+(executable
+ (name main)
+ (ocamlopt_flags (:standard -O3))
+ (libraries parseff unix))
