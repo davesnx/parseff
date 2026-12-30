@@ -893,7 +893,75 @@ let test_rule_a_loop_limit () =
       String.concat "" l
     )
     ~plain:"Ok a"
-    ~collector:("Error at 4: expected letter or '}', found end of input", 1);
+    ~collector:("Error at 4: expected letter or '}', found end of input", 1)
+
+let test_rule_a_cut_in_later_branch () =
+  let name () =
+    take_while ~at_least:1 ~label:"name" (fun c -> c >= 'a' && c <= 'z')
+  in
+  let atom ~in_context d () =
+    let group () =
+      ignore (char '(');
+      cut ();
+      let v = name () in
+      ignore (char ')');
+      "(" ^ v ^ ")"
+    in
+    or_
+      (fun () -> require d name (fun _ -> "?"))
+      (fun () ->
+        if in_context then
+          context "group" group
+        else
+          group ()
+      )
+      ()
+  in
+  List.iter
+    (fun in_context ->
+      same
+        (Printf.sprintf "or_ (require name) (group), context %b" in_context)
+        "(y" (atom ~in_context)
+        ~plain:"Error at 2: expected ')', found end of input"
+    )
+    [ false; true ];
+  let app a b = a ^ " " ^ b in
+  List.iter
+    (fun (gname, g) ->
+      List.iter
+        (fun consume ->
+          same ~consume
+            (Printf.sprintf "%s of atoms, %s" gname
+               ( if consume = `All then
+                   "all"
+                 else
+                   "partial"
+               )
+            )
+            "x(y" g ~plain:"Error at 3: expected ')', found end of input"
+        )
+        [ `All; `Partial ]
+    )
+    [
+      ( "fold_right",
+        fun d () -> fold_right (atom ~in_context:true d) (fun () -> app) ()
+      );
+      ( "expression",
+        fun d () ->
+          expression ~operand:(atom ~in_context:true d)
+            [ [ infix_left (fun () -> app) ] ]
+            ()
+      );
+      ( "precedence",
+        fun d () ->
+          precedence ~operand:(atom ~in_context:true d)
+            ~operator:(fun () -> Some (1, infix_left (fun () -> app)))
+            ()
+      );
+      ("many", fun d () -> String.concat " " (many (atom ~in_context:true d) ()));
+    ]
+
+let test_rule_a_loop_in_cut_context () =
   let s1 c = String.make 1 c in
   let block d () =
     context "block" (fun () ->
@@ -914,7 +982,7 @@ let test_rule_a_loop_limit () =
         String.concat "" l
     )
   in
-  check "a recovery that the loop undid still decides the choice" "{a;}."
+  same "a recovery that the loop undid does not decide the choice" "{a;}."
     (fun d ->
       or_
         (fun () ->
@@ -927,7 +995,7 @@ let test_rule_a_loop_limit () =
           b ^ "."
         )
     )
-    ~plain:"Ok a." ~collector:("Ok a?", 1)
+    ~plain:"Ok a."
 
 let entries d =
   List.map
@@ -1563,6 +1631,325 @@ let test_round2_bound () =
       ("the branch fails after the recovery", false, fun d -> (3 * d) + 1);
     ]
 
+exception Over_bound
+
+exception Boom
+
+let test_bound_empty_element () =
+  let runs = ref 0 in
+  let s1 c = String.make 1 c in
+  let family d k =
+    let rec level j () =
+      let inner () =
+        if j < k then
+          level (j + 1) ()
+        else begin
+          incr runs;
+          if !runs > 2 then raise Over_bound;
+          s1 (char 'k')
+        end
+      in
+      let elem () =
+        match
+          optional
+            (fun () ->
+              recover d ~sync:ignore (fun () -> s1 (char 'a')) (fun _ -> "H")
+            )
+            ()
+        with
+        | Some s ->
+            s
+        | None ->
+            "-"
+      in
+      let op () =
+        let l =
+          list
+            ~sep:(fun () -> ignore (char 'a'))
+            d
+            ~close:(fun () -> peek_char () = Some 'c')
+            ~sync:ignore inner
+            (fun _ -> "H")
+            ()
+        in
+        let t = String.concat "," l in
+        fun x y -> x ^ "<" ^ t ^ ">" ^ y
+      in
+      fold_left elem op ()
+    in
+    level 1
+  in
+  List.iter
+    (fun k ->
+      let d = Diagnostics.create () in
+      runs := 0;
+      let t = Sys.time () in
+      match parse ~consume:`Partial ~diagnostics:d "ab" (family d k) with
+      | r ->
+          if Sys.time () -. t > 1.0 then
+            Alcotest.failf "k = %d: %.2fs" k (Sys.time () -. t);
+          Alcotest.check outcome
+            (Printf.sprintf "list after an empty element, k = %d" k)
+            ("Ok a", 1)
+            (show r, Diagnostics.length d)
+      | exception Over_bound ->
+          Alcotest.failf "k = %d: more than 2 runs" k
+    )
+    [ 1; 2; 5; 20; 60 ]
+
+let test_deferred_seal () =
+  let in_context d () =
+    context "c" (fun () ->
+        ignore (char 'a');
+        cut ();
+        ignore (recover d ~sync:ignore (fun () -> char 'b') (fun _ -> '?'))
+    )
+  in
+  let thrown d () =
+    ( try
+        ignore
+          (or_
+             (fun () ->
+               in_context d ();
+               'k'
+             )
+             (fun () -> 'r')
+             ()
+          )
+      with Boom -> ()
+    );
+    fail "after"
+  in
+  let caught d () =
+    ignore
+      (or_
+         (fun () ->
+           (try in_context d () with Boom -> ());
+           'k'
+         )
+         (fun () -> 'r')
+         ()
+      );
+    fail "after"
+  in
+  List.iter
+    (fun (name, body) ->
+      List.iter
+        (fun collector ->
+          let fails = ref 0 in
+          let trace = function
+            | Fail { name = "c"; _ } ->
+                incr fails;
+                if
+                  !fails
+                  =
+                  if collector then
+                    2
+                  else
+                    1
+                then
+                  raise Boom
+            | _ ->
+                ()
+          in
+          let d = Diagnostics.create () in
+          let p () =
+            fold_right
+              (fun () -> ())
+              (fun () ->
+                body d ();
+                fun () () -> ()
+              )
+              ();
+            "done"
+          in
+          let r =
+            if collector then
+              parse ~consume:`Partial ~diagnostics:d ~trace "ax" p
+            else
+              parse ~consume:`Partial ~trace "ax" p
+          in
+          Alcotest.(check string)
+            (Printf.sprintf "%s, collector %b" name collector)
+            "Error: after"
+            ( match r with
+            | Ok v ->
+                "Ok " ^ v
+            | Error e ->
+                "Error: " ^ error_message e
+            )
+        )
+        [ false; true ]
+    )
+    [
+      ("the run without recovery raises", thrown);
+      ("the run without recovery succeeds", caught);
+    ]
+
+let test_bound_shapes () =
+  let runs = ref 0 in
+  let limit = ref max_int in
+  let run () =
+    incr runs;
+    if !runs > !limit then raise Over_bound
+  in
+  let nop () = () in
+  let q_or_e d () =
+    ignore
+      (or_
+         (fun () -> recover d ~sync:nop (fun () -> char 'q') (fun _ -> 'H'))
+         (fun () -> 'e')
+         ()
+      )
+  in
+  let prefixes d k =
+    let rec level j () =
+      expression
+        ~operand:(fun () ->
+          if j = k then run ();
+          ignore (char 'o')
+        )
+        [
+          [
+            prefix (fun () ->
+                commit ();
+                if j < k then ignore (capture (level (j + 1)));
+                fun x -> x
+            );
+            prefix (fun () ->
+                q_or_e d ();
+                fun x -> x
+            );
+          ];
+        ]
+        ()
+    in
+    fun () -> ignore (capture (level 1))
+  in
+  let contexts absorb d k =
+    let rec level j () =
+      or_
+        (fun () ->
+          context "d" (fun () ->
+              cut ();
+              absorb (fun () ->
+                  if j < k then
+                    level (j + 1) ()
+                  else begin
+                    run ();
+                    ignore (char 'o')
+                  end
+              )
+          );
+          q_or_e d ();
+          fail "x"
+        )
+        (fun () -> fail "y")
+        ()
+    in
+    fun () -> absorb (level 1)
+  in
+  let by_fold_right f =
+    fold_right nop
+      (fun () ->
+        f ();
+        fun () () -> ()
+      )
+      ()
+  in
+  let by_capture f = ignore (capture f) in
+  let by_many f =
+    ignore
+      (many
+         (fun () ->
+           f ();
+           ignore (char 'n')
+         )
+         ()
+      )
+  in
+  let items d k =
+    let rec item () =
+      rec_ (fun () ->
+          run ();
+          or_
+            (fun () ->
+              context "d" (fun () ->
+                  ignore (char '(');
+                  cut ();
+                  fold_right nop
+                    (fun () ->
+                      item ();
+                      fun () () -> ()
+                    )
+                    ()
+              );
+              q_or_e d ();
+              fail "x"
+            )
+            (fun () -> fail "y")
+            ()
+      )
+    in
+    (String.make k '(' ^ "z", fun () -> by_fold_right item)
+  in
+  let shapes =
+    [
+      ( "a prefix operator after a commit",
+        (fun d k -> ("z", prefixes d k)),
+        fun k -> (2 * k) + 1
+      );
+      ( "fold_right in a context with cut",
+        (fun d k -> ("z", contexts by_fold_right d k)),
+        fun k -> (2 * k) + 1
+      );
+      ( "capture in a context with cut",
+        (fun d k -> ("z", contexts by_capture d k)),
+        fun k -> (2 * k) + 1
+      );
+      ( "many in a context with cut",
+        (fun d k -> ("z", contexts by_many d k)),
+        fun k -> (2 * k) + 1
+      );
+      ("nested items from the input", items, fun k -> (k + 1) * (k + 1));
+    ]
+  in
+  List.iter
+    (fun (name, shape, bound) ->
+      List.iter
+        (fun k ->
+          let plain_input, plain = shape (Diagnostics.create ()) k in
+          limit := max_int;
+          runs := 0;
+          let expected = parse ~consume:`Partial plain_input plain in
+          let d = Diagnostics.create () in
+          let input, p = shape d k in
+          limit := bound k;
+          runs := 0;
+          let t = Sys.time () in
+          match parse ~consume:`Partial ~diagnostics:d input p with
+          | r ->
+              let elapsed = Sys.time () -. t in
+              Alcotest.(check bool)
+                (Printf.sprintf "%s, k = %d: same as without the collector" name
+                   k
+                )
+                true
+                ( match (r, expected) with
+                | Ok (), Ok () ->
+                    Diagnostics.length d = 0
+                | _ ->
+                    false
+                );
+              if elapsed > 1.0 then
+                Alcotest.failf "%s, k = %d: %.2fs" name k elapsed
+          | exception Over_bound ->
+              Alcotest.failf "%s, k = %d: more than %d runs" name k (bound k)
+        )
+        [ 1; 2; 5; 20; 60 ]
+    )
+    shapes
+
 let not_silent name input p =
   let plain =
     show (parse ~consume:`Partial input (p (Diagnostics.create ())))
@@ -1588,6 +1975,48 @@ let partial_check name input p ~plain ~collector =
 
 let test_zero_width_steps () =
   let a d () = require d (fun () -> String.make 1 (char 'a')) (fun _ -> "?") in
+  let sealed_in_choice wrap d () =
+    let y () = require d (fun () -> String.make 1 (char 'y')) (fun _ -> "N") in
+    let items () =
+      fold_right
+        (fun () ->
+          context "item" (fun () ->
+              cut ();
+              y ()
+          )
+        )
+        (fun () -> fun a b -> a ^ "+" ^ b)
+        ()
+    in
+    or_
+      (fun () -> wrap items)
+      (fun () ->
+        ignore (take_while (fun _ -> true));
+        "alt"
+      )
+      ()
+  in
+  List.iter
+    (fun (input, plain, collector) ->
+      partial_check
+        ("a step sealed by a cut context in a choice, " ^ input)
+        input
+        (sealed_in_choice (fun items -> items ()))
+        ~plain ~collector;
+      same ~consume:`Partial
+        ("a step sealed by a cut context in a capture in a choice, " ^ input)
+        input
+        (sealed_in_choice (fun items ->
+             match capture items with Ok v -> v | Error _ -> "<failed>"
+         )
+        )
+        ~plain:"Ok <failed>"
+    )
+    [
+      ("yz", "Error at 1: expected 'y', found 'z'", ("Ok y+N", 1));
+      ("yy", "Error at 2: expected 'y', found end of input", ("Ok y+y+N", 1));
+      ("z", "Error at 0: expected 'y', found 'z'", ("Ok N+N", 2));
+    ];
   partial_check "require in fold_right after a commit" "aac"
     (fun d () ->
       fold_right (a d)
@@ -3034,6 +3463,10 @@ let () =
             test_rule_a_far;
           Alcotest.test_case "list in a choice reads as many or sep_by" `Quick
             test_rule_a_list_as_plain;
+          Alcotest.test_case "a cut in a context in a later branch" `Quick
+            test_rule_a_cut_in_later_branch;
+          Alcotest.test_case "a loop in a context with cut" `Quick
+            test_rule_a_loop_in_cut_context;
           Alcotest.test_case "limit: a recovery in a loop body" `Quick
             test_rule_a_loop_limit;
         ]
@@ -3053,6 +3486,12 @@ let () =
             test_round2_cut_past;
           Alcotest.test_case "round 2: the bound on runs" `Quick
             test_round2_bound;
+          Alcotest.test_case "the bound after a cut context or a commit" `Quick
+            test_bound_shapes;
+          Alcotest.test_case "a list ends after an element that reads nothing"
+            `Quick test_bound_empty_element;
+          Alcotest.test_case "the cut at the end of a context in a settled run"
+            `Quick test_deferred_seal;
         ]
       );
       ( "zero-width steps",

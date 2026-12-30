@@ -410,6 +410,10 @@ type state = {
   mutable frames : int array;
   mutable frames_top : int;
   mutable recovery_off : int;
+  mutable seal_floor : int;
+  mutable seal_contexts : int array;
+  mutable seal_depth : int;
+  mutable cut_at_exit : bool;
   mutable decided_at : int array;
   mutable given : int;
   mutable replay_far : replay array;
@@ -537,6 +541,10 @@ module State = struct
       frames = [||];
       frames_top = 0;
       recovery_off = 0;
+      seal_floor = 0;
+      seal_contexts = [||];
+      seal_depth = 0;
+      cut_at_exit = false;
       decided_at = [||];
       given = 0;
       replay_far = [||];
@@ -2931,28 +2939,14 @@ let ctx_start_shift = 2
 
 let undecided_frame st =
   let target = ref (-1) in
-  let d = ref (st.ctx_top - 1) in
-  let sealing = ref false in
   for i = st.frames_top - 1 downto 0 do
-    while !d >= 0 && Array.unsafe_get st.ctx (!d * ctx_stride) > i do
-      if Array.unsafe_get st.ctx ((!d * ctx_stride) + 1) land ctx_cut_bit <> 0
-      then
-        sealing := true;
-      decr d
-    done;
     let flags = Array.unsafe_get st.frames ((i * frame_stride) + 1) in
     if
-      flags land frame_kind_mask = frame_barrier
-      && flags land frame_recovery_bit = 0
-    then
-      sealing := false
-    else if
-      (not !sealing)
-      && flags
-         land (frame_kind_mask lor frame_committed_bit lor frame_step_bit
-             lor frame_recovered_bit
-              )
-         = frame_alternative
+      flags
+      land (frame_kind_mask lor frame_committed_bit lor frame_step_bit
+          lor frame_recovered_bit
+           )
+      = frame_alternative
       && (i >= Array.length st.decided_at
          || st.decided_at.(i) <> Array.unsafe_get st.frames (i * frame_stride)
          )
@@ -2960,6 +2954,37 @@ let undecided_frame st =
       target := i
   done;
   !target
+
+let undecided st target =
+  let d = ref st.ctx_top in
+  while !d > 0 && Array.unsafe_get st.ctx ((!d - 1) * ctx_stride) > target do
+    decr d
+  done;
+  st.seal_depth <- !d;
+  st.seal_contexts <-
+    Array.init (st.ctx_top - !d) (fun i ->
+        Array.unsafe_get st.ctx (((!d + i) * ctx_stride) + 1)
+        lsr ctx_start_shift
+    );
+  Undecided (target, State.entry_far st target)
+
+let encloses_recovery st d =
+  let i = d - st.seal_depth in
+  i >= 0
+  && i < Array.length st.seal_contexts
+  && st.seal_contexts.(i)
+     = Array.unsafe_get st.ctx ((d * ctx_stride) + 1) lsr ctx_start_shift
+
+let seal_exit st floor =
+  if State.seal_frames st ~captures:false ~floor && floor > 0 then
+    st.cut_at_exit <- true
+
+let settle_exit st floor =
+  st.seal_floor <- floor;
+  if st.cut_at_exit then begin
+    st.cut_at_exit <- false;
+    seal_exit st floor
+  end
 
 let[@inline never] settle st frame far again =
   st.far <- far_copy far;
@@ -2973,13 +2998,18 @@ let[@inline never] settle st frame far again =
     );
   let given = st.given in
   let start = State.frame_pos st frame in
+  let floor = st.seal_floor in
+  st.seal_floor <- frame + 1;
   match without_recovery st again with
   | v ->
       State.pop_rewind_frame st frame;
+      settle_exit st floor;
       v
   | exception Fail
     when st.given = given
          && Array.unsafe_get st.frames slot land frame_committed_bit = 0 -> (
+      st.seal_floor <- floor;
+      st.cut_at_exit <- false;
       restore_rewind_frame st frame;
       State.pop_rewind_frame st frame;
       Array.blit held 0 st.held_far 0 (Array.length held);
@@ -3001,6 +3031,7 @@ let[@inline never] settle st frame far again =
     )
   | exception exn ->
       State.pop_rewind_frame st frame;
+      settle_exit st floor;
       raise exn
 
 let[@inline never] settle_or_raise st frame exn again =
@@ -3117,8 +3148,7 @@ let[@inline never] far_merge st saved =
 
 let allow_recovery st =
   let target = undecided_frame st in
-  if target >= 0 then
-    raise_notrace (Undecided (target, State.entry_far st target))
+  if target >= 0 then raise_notrace (undecided st target)
 
 let mark_recovered ?(sealable = true) st base =
   if Array.length st.replay_far < st.frames_top then begin
@@ -3234,7 +3264,12 @@ let[@inline always] context_exit st d name start delimited =
 
 let[@inline never] context_exit_cut st d =
   if Array.unsafe_get st.ctx ((d * ctx_stride) + 1) land ctx_cut_bit <> 0 then
-    ignore (State.seal_frames st ~captures:false ~floor:0)
+    seal_exit st
+      ( if st.seal_floor > 0 && encloses_recovery st d then
+          st.seal_floor
+        else
+          0
+      )
 
 let[@inline always] context_run st delimited start name p =
   let d = st.ctx_top in
@@ -4376,7 +4411,12 @@ and expr_prefix_ops st t operand frame start level rest = function
       match
         let build = f () in
         if st.pos = start then begin
-          State.set_frame_kind st frame frame_choice;
+          State.set_frame_kind st frame
+            ( if State.frame_committed st frame then
+                frame_step
+              else
+                frame_choice
+            );
           raise_notrace Fail
         end;
         ( build,
@@ -6604,7 +6644,7 @@ let recovering_on st ~release ~outer ~record ~progress errors ~sync parser hole
   in
   let fill_hole e =
     let target = undecided_frame st in
-    if target >= 0 then leave (Undecided (target, State.entry_far st target));
+    if target >= 0 then leave (undecided st target);
     let inner =
       match record with None -> [] | Some _ -> removed_entries st frame errors
     in
@@ -6782,9 +6822,9 @@ let require errors parser missing =
     | exception Fail when failed_at st start ->
         let target = undecided_frame st in
         if target >= 0 then begin
-          let far = State.entry_far st target in
+          let exn = undecided st target in
           State.pop_rewind_frame st frame;
-          raise_notrace (Undecided (target, far))
+          raise_notrace exn
         end;
         let saved = State.held_of st frame in
         if saved.pos = start then begin
@@ -6930,12 +6970,13 @@ let list ?(release = false) ?(outer = true) ?record ?sep ?(trailing = false)
             end
     in
     let rec first s =
+      let start = st.pos in
       if closed () then begin
         let frame = State.push_rewind_frame st frame_step in
         match plain_step ~expected:true frame with
         | Some v ->
             State.pop_rewind_frame st frame;
-            after s [ v ]
+            after ~empty:(st.pos = start) s [ v ]
         | None ->
             []
       end else
@@ -6945,7 +6986,7 @@ let list ?(release = false) ?(outer = true) ?record ?sep ?(trailing = false)
             []
         | Some v ->
             State.pop_rewind_frame st frame;
-            after s [ v ]
+            after ~empty:(st.pos = start) s [ v ]
     and separator s frame run =
       match run () with
       | () when State.frame_replayable st frame ->
@@ -6961,7 +7002,7 @@ let list ?(release = false) ?(outer = true) ?record ?sep ?(trailing = false)
       | exception Fail when not (State.frame_committed st frame) ->
           restore_rewind_frame st frame;
           None
-    and after s acc =
+    and after ~empty s acc =
       let at = st.pos in
       let saved = far_from st at in
       let frame = State.push_rewind_frame st frame_step in
@@ -6970,6 +7011,7 @@ let list ?(release = false) ?(outer = true) ?record ?sep ?(trailing = false)
       | Some _ ->
           far_back st (State.held_of st frame);
           State.release_far st frame;
+          let el = st.pos in
           if trailing && guarded frame closed then
             match plain_step ~expected:false frame with
             | None ->
@@ -6978,7 +7020,7 @@ let list ?(release = false) ?(outer = true) ?record ?sep ?(trailing = false)
             | Some v ->
                 if st.pos <> at then (
                   State.pop_rewind_frame st frame;
-                  after s (v :: acc)
+                  after ~empty:(st.pos = el) s (v :: acc)
                 ) else if not (State.kept_step st frame) then (
                   restore_rewind_frame st frame;
                   State.pop_rewind_frame st frame;
@@ -7002,7 +7044,7 @@ let list ?(release = false) ?(outer = true) ?record ?sep ?(trailing = false)
             | Some v ->
                 if st.pos <> at then (
                   State.pop_rewind_frame st frame;
-                  after s (v :: acc)
+                  after ~empty:(st.pos = el) s (v :: acc)
                 ) else if
                     st.diag_len <= recorded && not (State.kept_step st frame)
                   then (
@@ -7021,6 +7063,10 @@ let list ?(release = false) ?(outer = true) ?record ?sep ?(trailing = false)
           State.pop_rewind_frame st frame;
           if closed () then begin
             far_back st saved;
+            List.rev acc
+          end else if empty then begin
+            far_back st saved;
+            allow_recovery st;
             List.rev acc
           end else
             let e =
@@ -7060,7 +7106,7 @@ let list ?(release = false) ?(outer = true) ?record ?sep ?(trailing = false)
           if st.pos = at then
             List.rev (v :: acc)
           else
-            after s (v :: acc)
+            after ~empty:false s (v :: acc)
       | exception Fail ->
           restore_rewind_frame st frame;
           State.pop_rewind_frame st frame;
@@ -7071,7 +7117,7 @@ let list ?(release = false) ?(outer = true) ?record ?sep ?(trailing = false)
           sync ();
           if st.pos > at then begin
             inserted base at e;
-            after s acc
+            after ~empty:false s acc
           end else begin
             st.far <- base;
             List.rev acc

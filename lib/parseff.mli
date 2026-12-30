@@ -998,26 +998,34 @@ val recover :
     error is recorded there. It does not run once more when the run without
     recovery reached past the construct with a {!commit} or {!cut}, or gave out
     a value of a [*_iter] function such as {!many_iter}: then the construct
-    fails as without the collector. A {!commit} or {!cut} that reached the
-    construct before the recovery decides it, as without the collector, and so
-    does a {!cut} in a {!context} that encloses the recovery but not the
-    construct, as the failing context would seal the construct. A choice in
-    which a recovery already happened is decided too: while that recovery is
-    still part of the parse, the parse without the collector fails in that
-    branch. A recovery that a loop body or a {!capture} undid still decides the
-    choice; this is a case of the loop limit below. Thus
-    [optional (fun () -> recover ...)] never recovers.
+    fails as without the collector. A {!context} that encloses the recovery,
+    started inside the construct and fails after a {!cut} seals the frames up to
+    the construct in that run, so the other branches inside it are not tried,
+    but it does not reach past the construct: the construct still runs once more
+    with recovery. A {!cut} in any other {!context}, for example one in a later
+    branch, reaches past the construct as without the collector. A {!commit} or
+    {!cut} that reached the construct before the recovery decides it, as without
+    the collector. A recovery happens inside a choice only once the choice is
+    decided, so a recovery that a loop body or a {!capture} undid later leaves
+    the choice as it was. [optional (fun () -> recover ...)] never recovers,
+    since its [None] succeeds without recovery.
 
-    Each open choice around the recovery runs its branch once without recovery
-    and once more with it, so a parser call inside [d] such choices around one
-    error runs at most [2d + 1] times. When a branch then fails after its
-    recovery and runs again without it, as described below, the bound is
-    [3d + 1]. The whole parse does at most quadratic work in [d]. While a
-    construct runs without recovery, {!parse_source} keeps the input from the
-    start of the construct, so a recovery inside a long construct can need a
-    larger [~backtrack_window] than the parse without the collector. With
-    [~trace], a branch that runs again gives its events again, also on valid
-    input.
+    A choice is open until a {!commit} or {!cut} reaches it, it is decided, or
+    its last branch runs, and none of these is undone while it runs. So the
+    first recovery that finds an open choice decides the outermost one before
+    any choice inside it decides, and each choice decides at most once each time
+    it runs: it runs its branch once without recovery and once more with it. A
+    parser call inside [d] open choices around one error thus runs at most
+    [2d + 1] times. When a branch then fails after its recovery and runs again
+    without it, as described below, the bound is [3d + 1]. These bounds count
+    only the runs that the choices around an error add. They do not bound the
+    work of the whole parse, which also depends on the grammar: for example, an
+    operator parser of {!expression} that reads nothing can run again at the
+    same position, also without the collector. While a construct runs without
+    recovery, {!parse_source} keeps the input from the start of the construct,
+    so a recovery inside a long construct can need a larger [~backtrack_window]
+    than the parse without the collector. With [~trace], a branch that runs
+    again gives its events again, also on valid input.
 
     The decision travels as an exception through the parsers of the branch, as a
     failure does. A [try ... with _] around a recovery function catches it and
@@ -1389,10 +1397,12 @@ val list :
       When no element follows, as in [f(1 ?)], [list] calls [sync ()]. If [sync]
       consumes input, [list] records the error of the separator and goes on.
       Otherwise the list ends there, and the {!require} of the closing token
-      reports the error. The element after a missing separator runs once, under
-      recovery, as any element. A {!commit} or {!cut} in it stops at [list],
-      since {!sep_by} would not run it. When it fails at the end of the input,
-      the list ends before it with no error, and the error is the one of the
+      reports the error. After an element that consumed nothing, a missing
+      separator ends the list, as the next element would start at the same
+      position. The element after a missing separator runs once, under recovery,
+      as any element. A {!commit} or {!cut} in it stops at [list], since
+      {!sep_by} would not run it. When it fails at the end of the input, the
+      list ends before it with no error, and the error is the one of the
       separator, as {!sep_by} ends where its separator fails. The error of the
       separator goes through [~record], with no inner diagnostics. It is
       recorded, and its [Captured] event is given, after those of that element,
