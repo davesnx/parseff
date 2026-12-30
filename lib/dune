@@ -2,7 +2,11 @@
  (name parseff)
  (public_name parseff)
  (modules parseff)
- (libraries uucp)
+ (libraries uucp stdlib_upstream_compatible stdlib_stable)
+ (foreign_stubs
+  (language c)
+  (names parseff_simd_stubs))
+ (flags (:standard -extension simd_beta))
  (ocamlopt_flags
   (:standard -O3 -unbox-closures -inline 50)))
 

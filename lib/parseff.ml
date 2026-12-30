@@ -1,3 +1,23 @@
+module I64 = Stdlib_upstream_compatible.Int64_u
+
+module Simd = struct
+  external i64_ctz : (int64[@unboxed]) -> (int[@untagged])
+    = "caml_int64_ctz_unboxed_to_untagged" "caml_int64_ctz_unboxed_to_untagged"
+    [@@noalloc] [@@builtin]
+
+  external load256 : bytes -> int -> int8x32 = "%caml_bytes_getu256u"
+  external load256_string : string -> int -> int8x32 = "%caml_string_getu256u"
+  external unbox256 : int8x32 -> int8x32# = "%unbox_vec256"
+
+  external cmpeq256 : int8x32# -> int8x32# -> int8x32#
+    = "caml_avx2_int8x32_cmpeq" "caml_avx2_int8x32_cmpeq"
+    [@@noalloc] [@@builtin]
+
+  external movemask256 : int8x32# -> int64_u
+    = "caml_avx2_vec256_movemask_8" "caml_avx2_vec256_movemask_8"
+    [@@noalloc] [@@builtin]
+end
+
 type span = { buf : string; off : int; len : int }
 
 let one_char_strings = Array.init 256 (fun i -> String.make 1 (Char.chr i))
@@ -43,6 +63,55 @@ let[@inline always] span_to_string s =
   string_slice (Bytes.unsafe_of_string s.buf) s.off s.len total_len
 
 let[@inline always] span_length s = s.len
+
+external string_get64u : string -> int -> int64 = "%caml_string_get64u"
+
+let[@inline always] span_hash s =
+  let buf = s.buf in
+  let off = s.off in
+  let len = s.len in
+  let mutable h = I64.of_int len in
+  let mutable i = 0 in
+  while i + 8 <= len do
+    let w = I64.of_int64 (string_get64u buf (off + i)) in
+    h <- I64.mul (I64.logxor h w) #0x9E3779B97F4A7C15L;
+    i <- i + 8
+  done;
+  if i < len then begin
+    let mutable tail = #0L in
+    let mutable shift = 0 in
+    while i < len do
+      tail <-
+        I64.logor tail
+          (I64.shift_left
+             (I64.of_int (Char.code (String.unsafe_get buf (off + i))))
+             shift);
+      shift <- shift + 8;
+      i <- i + 1
+    done;
+    h <- I64.mul (I64.logxor h tail) #0x9E3779B97F4A7C15L
+  end;
+  I64.to_int (I64.shift_right_logical h 32)
+
+let[@inline always] span_equal_string s target =
+  let len = s.len in
+  if String.length target <> len then false
+  else
+    let buf = s.buf in
+    let off = s.off in
+    let mutable i = 0 in
+    let mutable eq = true in
+    while eq && i + 8 <= len do
+      let a = I64.of_int64 (string_get64u buf (off + i)) in
+      let b = I64.of_int64 (string_get64u target i) in
+      if not (I64.equal a b) then eq <- false else i <- i + 8
+    done;
+    while eq && i < len do
+      if not (Char.equal (String.unsafe_get buf (off + i)) (String.unsafe_get target i))
+      then eq <- false
+      else i <- i + 1
+    done;
+    eq
 
 let[@inline always] span_get s i =
   if i < 0 || i >= s.len then invalid_arg "Parseff.Slice.get";
@@ -578,61 +647,23 @@ module State = struct
 
   let none = for_input ~input:"" ~max_depth:0 ~trace:None
 
-  external dls_state : unit -> Obj.t array = "%dls_get"
-
   type slot = {
-    mutable dls : Obj.t array;
     mutable state : t;
     mutable live : bool;
-    peer : slot;
   }
 
   let key : slot Domain.DLS.key =
-    Domain.DLS.new_key (fun () ->
-        let rec active =
-          { dls = [| Obj.repr 0 |]; state = none; live = false; peer = idle }
-        and idle =
-          { dls = [| Obj.repr 0 |]; state = none; live = false; peer = active }
-        in
-        active
-    )
+    Domain.DLS.new_key (fun () -> { state = none; live = false })
 
-  (* Shared by all domains, so reads and writes race. This is safe because the
-     cache is only a hint: a slot's fields are written only by the domain that
-     owns it, [dls] holds that domain's DLS array, and readers use a slot only
-     when [slot.dls == dls_state ()]. A foreign or stale slot fails that check
-     and falls back to [Domain.DLS]. The OCaml 5 memory model guarantees that a
-     racy read returns a fully initialised slot. *)
-  let cache : slot ref =
-    let rec unset =
-      { dls = [| Obj.repr 0 |]; state = none; live = false; peer = unset }
-    in
-    ref unset
-
-  let[@inline never] refresh () =
-    let slot = Domain.DLS.get key in
-    slot.dls <- dls_state ();
-    slot
-
-  let[@inline always] own_slot () =
-    let d = dls_state () in
-    let slot = !cache in
-    if slot.dls == d then
-      slot
-    else if slot.peer.dls == d then
-      slot.peer
-    else
-      refresh ()
+  let[@inline always] own_slot () = Domain.DLS.get key
 
   let[@inline always] activate slot (t : t) =
     if slot.state != t then slot.state <- t;
-    slot.live <- true;
-    if !cache != slot then cache := slot
+    slot.live <- true
 
   let deactivate slot =
     slot.state <- none;
-    slot.live <- false;
-    cache := slot.peer
+    slot.live <- false
 
   let install (t : t) = activate (own_slot ()) t
 
@@ -1043,19 +1074,13 @@ let () =
         None
     )
 
-let[@inline never] get_state_slow () =
-  let slot = State.refresh () in
-  let st = slot.state in
-  if st == State.none || not slot.live then raise Not_in_parse_context;
-  State.cache := slot;
-  st
+let[@inline never] not_in_parse_context () = raise Not_in_parse_context
 
 let[@inline always] get_state () =
-  let slot = !State.cache in
-  if slot.dls != State.dls_state () || not slot.live then
-    get_state_slow ()
-  else
-    slot.state
+  let slot = State.own_slot () in
+  let st = slot.state in
+  if st == State.none || not slot.live then not_in_parse_context ();
+  st
 
 let create_line_index () =
   let starts = Array.make 8 0 in
@@ -2145,51 +2170,135 @@ let[@inline always] handle_skip_while st pred =
   st.pos <- scan_while st ~keep_from:no_keep st.pos pred
 
 module Charset = struct
-  type t = string
+  type kind =
+    | Not1 of int * int8x32
+    | Not2 of int * int * int8x32 * int8x32
+    | Table
+
+  type t = {
+    table : string;
+    kind : kind;
+  }
+
+  let splat_byte b =
+    let s = String.make 32 (Char.chr b) in
+    Simd.load256_string s 0
 
   let of_predicate f =
-    String.init 256 (fun i ->
-        if f (Char.chr i) then
-          '\001'
-        else
-          '\000'
-    )
+    let table =
+      String.init 256 (fun i ->
+          if f (Char.chr i) then
+            '\001'
+          else
+            '\000'
+      )
+    in
+    let mutable excl_count = 0 in
+    let mutable e0 = 0 in
+    let mutable e1 = 0 in
+    for i = 0 to 255 do
+      if String.unsafe_get table i = '\000' then begin
+        if excl_count = 0 then e0 <- i
+        else if excl_count = 1 then e1 <- i;
+        excl_count <- excl_count + 1
+      end
+    done;
+    let kind =
+      if excl_count = 1 then Not1 (e0, splat_byte e0)
+      else if excl_count = 2 then Not2 (e0, e1, splat_byte e0, splat_byte e1)
+      else Table
+    in
+    { table; kind }
 
-  let[@inline always] mem set c = String.unsafe_get set (Char.code c) <> '\000'
+  let[@inline always] mem set c =
+    String.unsafe_get set.table (Char.code c) <> '\000'
+
+  let[@inline always] scan_bytes inp pos limit (set : t) =
+    match set.kind with
+    | Not1 (c0, v0) ->
+        let mutable i = pos in
+        let target = Simd.unbox256 v0 in
+        let mutable found = false in
+        while (not found) && i + 32 <= limit do
+          let v = Simd.unbox256 (Simd.load256 inp i) in
+          let m = Simd.movemask256 (Simd.cmpeq256 v target) in
+          if not (I64.equal m #0L) then begin
+            i <- i + Simd.i64_ctz (I64.to_int64 m);
+            found <- true
+          end else
+            i <- i + 32
+        done;
+        if not found then begin
+          while i < limit && Char.code (Bytes.unsafe_get inp i) <> c0 do
+            i <- i + 1
+          done
+        end;
+        i
+    | Not2 (c0, c1, v0, v1) ->
+        let mutable i = pos in
+        let t0 = Simd.unbox256 v0 in
+        let t1 = Simd.unbox256 v1 in
+        let mutable found = false in
+        while (not found) && i + 32 <= limit do
+          let v = Simd.unbox256 (Simd.load256 inp i) in
+          let m0 = Simd.movemask256 (Simd.cmpeq256 v t0) in
+          let m1 = Simd.movemask256 (Simd.cmpeq256 v t1) in
+          let m = I64.logor m0 m1 in
+          if not (I64.equal m #0L) then begin
+            i <- i + Simd.i64_ctz (I64.to_int64 m);
+            found <- true
+          end else
+            i <- i + 32
+        done;
+        if not found then begin
+          while
+            i < limit
+            &&
+            let b = Char.code (Bytes.unsafe_get inp i) in
+            b <> c0 && b <> c1
+          do
+            i <- i + 1
+          done
+        end;
+        i
+    | Table ->
+        let tbl = set.table in
+        let mutable i = pos in
+        while
+          i < limit
+          && String.unsafe_get tbl (Char.code (Bytes.unsafe_get inp i)) <> '\000'
+        do
+          i <- i + 1
+        done;
+        i
 end
 
 let[@inline never] scan_set_refilling st ~keep_from start set =
-  let p = ref start in
-  let continue_loop = ref true in
-  while !continue_loop do
+  let mutable p = start in
+  let mutable continue_loop = true in
+  while continue_loop do
     let base = st.base in
     let inp = st.input in
     let len = st.input_len - base in
-    let i = ref (!p - base) in
-    while !i < len && Charset.mem set (Bytes.unsafe_get inp !i) do
-      incr i
-    done;
-    p := !i + base;
-    if !i < len || not (refill_at st keep_from !p) then continue_loop := false
+    let i = Charset.scan_bytes inp (p - base) len set in
+    p <- i + base;
+    if i < len || not (refill_at st keep_from p) then continue_loop <- false
   done;
-  !p
+  p
 
 let[@inline always] scan_set st ~keep_from start set =
   let base = st.base in
   let inp = st.input in
   let len = st.input_len - base in
-  let i = ref (start - base) in
-  while !i < len && Charset.mem set (Bytes.unsafe_get inp !i) do
-    incr i
-  done;
-  if !i < len then
-    !i + base
+  let i = Charset.scan_bytes inp (start - base) len set in
+  if i < len then
+    i + base
   else
     match st.source with
     | None ->
-        !i + base
+        i + base
     | Some _ ->
-        scan_set_refilling st ~keep_from (!i + base) set
+        scan_set_refilling st ~keep_from (i + base) set
 
 let[@inline always] handle_sep_by_take st ws_pred sep_char take_pred =
   let start = st.pos in
@@ -2792,21 +2901,18 @@ let[@inline never] scan_until st ~keep_from start stop pred =
   !p
 
 let[@inline never] scan_set_until st ~keep_from start stop set =
-  let p = ref start in
-  let continue_loop = ref true in
-  while !continue_loop do
+  let mutable p = start in
+  let mutable continue_loop = true in
+  while continue_loop do
     let base = st.base in
     let inp = st.input in
     let len = imin st.input_len stop - base in
-    let i = ref (!p - base) in
-    while !i < len && Charset.mem set (Bytes.unsafe_get inp !i) do
-      incr i
-    done;
-    p := !i + base;
-    if !i < len || !p >= stop || not (refill_at st keep_from !p) then
-      continue_loop := false
+    let i = Charset.scan_bytes inp (p - base) len set in
+    p <- i + base;
+    if i < len || p >= stop || not (refill_at st keep_from p) then
+      continue_loop <- false
   done;
-  !p
+  p
 
 let[@inline never] invalid_at_least name =
   invalid_arg (name ^ ": at_least must be at least 0")
@@ -3701,8 +3807,9 @@ let check_sealable st name =
         rewind before a value that it gives out"
       )
 
-let give st f v =
-  ignore (State.seal_frames ~force:true st ~captures:true ~floor:0 : bool);
+let[@inline always] give st f v =
+  if st.frames_top > 0 then
+    ignore (State.seal_frames ~force:true st ~captures:true ~floor:0 : bool);
   State.keep_effects_so_far st;
   trace_emit st f v
 
@@ -3798,27 +3905,48 @@ module Iter = struct
       if left > 0 then fail_bytes st left
     end
 
-  let take_while ?set pred (f : span -> unit) =
+  let[@inline] take_while ?set pred (f : span -> unit) =
     let st = get_state () in
     check_sealable st "Iter.take_while";
-    let scan =
-      match set with
-      | None ->
-          fun p stop ->
-            let i = ref p in
-            while !i < stop && pred (char_at st !i) do
-              incr i
-            done;
-            !i
-      | Some set ->
-          fun p stop ->
-            let i = ref p in
-            while !i < stop && Charset.mem set (char_at st !i) do
-              incr i
-            done;
-            !i
-    in
-    ignore (iter_input st max_int scan f : int)
+    match set with
+    | None ->
+        let mutable more = true in
+        while more && have st 1 do
+          let base = st.base in
+          let inp = st.input in
+          let p = st.pos in
+          let stop = st.input_len in
+          let mutable i = p - base in
+          let lim = stop - base in
+          while i < lim && pred (Bytes.unsafe_get inp i) do
+            i <- i + 1
+          done;
+          let stop_at = i + base in
+          let n = stop_at - p in
+          if n > 0 then begin
+            st.pos <- stop_at;
+            give st f
+              { buf = Bytes.unsafe_to_string inp; off = p - base; len = n }
+          end;
+          if stop_at < stop then more <- false
+        done
+    | Some set ->
+        let mutable more = true in
+        while more && have st 1 do
+          let base = st.base in
+          let inp = st.input in
+          let p = st.pos in
+          let stop = st.input_len in
+          let i = Charset.scan_bytes inp (p - base) (stop - base) set in
+          let stop_at = i + base in
+          let n = stop_at - p in
+          if n > 0 then begin
+            st.pos <- stop_at;
+            give st f
+              { buf = Bytes.unsafe_to_string inp; off = p - base; len = n }
+          end;
+          if stop_at < stop then more <- false
+        done
 end
 
 let[@inline never] fold_left_replay st frame again p op first =
@@ -7939,6 +8067,8 @@ module Slice = struct
   let to_string = span_to_string
   let length = span_length
   let get = span_get
+  let hash = span_hash
+  let equal_string = span_equal_string
   let take_while = take_while_span
   let sep_by_take = sep_by_take_span
   let recognize = recognize_span

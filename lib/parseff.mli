@@ -1241,6 +1241,14 @@ module Slice : sig
   (** [get s i] returns the byte at 0-based index [i] of [s]. Raises
       [Invalid_argument] if [i] is outside [[0, length s - 1]]. *)
 
+  val hash : t -> int
+  (** [hash s] computes a fast non-cryptographic hash of the slice bytes
+      without allocating. *)
+
+  val equal_string : t -> string -> bool
+  (** [equal_string s str] compares the slice bytes against [str] without
+      allocating. *)
+
   val take_while :
     ?at_least:int ->
     ?at_most:int ->
