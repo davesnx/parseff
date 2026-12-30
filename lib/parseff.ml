@@ -2911,7 +2911,7 @@ let[@inline never] many_at_most st at_least at_most p =
   if at_most < 0 || at_most < at_least then
     invalid_arg "Parseff.many: at_most must be at least 0 and at least at_least";
   let acc = ref (many_required p [] at_least) in
-  let n = ref at_least in
+  let n = ref (imax 0 at_least) in
   let frame = State.push_rewind_frame st frame_repeat in
   let base = frame * frame_stride in
   match
@@ -5775,7 +5775,6 @@ let build st ~last ~pos ?(notes = []) ?help kind span frames =
   in
   match st.source with
   | None ->
-      let location = memory_location st pos in
       let scanned =
         match st.line_index with
         | Some idx ->
@@ -5792,7 +5791,7 @@ let build st ~last ~pos ?(notes = []) ?help kind span frames =
             pos notes
         in
         let reach = imin reach st.input_len in
-        match st.line_index with
+        begin match st.line_index with
         | Some idx ->
             if reach > idx.hint then idx.hint <- reach
         | None ->
@@ -5801,7 +5800,15 @@ let build st ~last ~pos ?(notes = []) ?help kind span frames =
               idx.hint <- reach;
               st.line_index <- Some idx
             end
+        end;
+        let up_to = imin pos st.input_len in
+        match st.line_index with
+        | Some idx when up_to > idx.scanned_up_to ->
+            extend_line_index idx ~base_offset:st.base st.input up_to
+        | _ ->
+            ()
       end;
+      let location = memory_location st pos in
       {
         kind;
         range = span;
@@ -6260,11 +6267,14 @@ let list ?(release = false) ?(outer = true) ?record ?sep ?(trailing = false)
       else
         let start = st.pos in
         let recorded = st.diag_len in
+        let depth = State.trail_depth st in
         let v = item () in
         if st.pos <> start then
           steps (v :: acc)
-        else if st.diag_len = recorded then
+        else if st.diag_len = recorded then begin
+          if State.trail_depth st > depth then State.undo_trail st depth;
           List.rev acc
+        end
         else begin
           sync ();
           if st.pos = start && have st 1 then skip_char st;
@@ -6301,6 +6311,7 @@ let list ?(release = false) ?(outer = true) ?record ?sep ?(trailing = false)
     and after s acc =
       let at = st.pos in
       let saved = far_from st at in
+      let depth = State.trail_depth st in
       match optional s () with
       | Some _ ->
           far_back st saved;
@@ -6311,8 +6322,10 @@ let list ?(release = false) ?(outer = true) ?record ?sep ?(trailing = false)
             let v = item () in
             if st.pos <> at then
               after s (v :: acc)
-            else if st.diag_len = recorded then
+            else if st.diag_len = recorded then begin
+              if State.trail_depth st > depth then State.undo_trail st depth;
               List.rev acc
+            end
             else
               List.rev (v :: acc)
       | None ->

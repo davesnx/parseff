@@ -231,6 +231,42 @@ let chunked_body () =
   let trailers = fields "trailer section" () in
   (Buffer.contents buf, trailers)
 
+let form_decode s =
+  let hex c =
+    match c with
+    | '0' .. '9' ->
+        Some (Char.code c - 48)
+    | 'a' .. 'f' ->
+        Some (Char.code c - 87)
+    | 'A' .. 'F' ->
+        Some (Char.code c - 55)
+    | _ ->
+        None
+  in
+  let n = String.length s in
+  let buf = Buffer.create n in
+  let rec go i =
+    if i < n then
+      match s.[i] with
+      | '+' ->
+          Buffer.add_char buf ' ';
+          go (i + 1)
+      | '%' when i + 2 < n -> (
+          match (hex s.[i + 1], hex s.[i + 2]) with
+          | Some h, Some l ->
+              Buffer.add_char buf (Char.chr ((h * 16) + l));
+              go (i + 3)
+          | _ ->
+              Buffer.add_char buf '%';
+              go (i + 1)
+        )
+      | c ->
+          Buffer.add_char buf c;
+          go (i + 1)
+  in
+  go 0;
+  Buffer.contents buf
+
 let form_field () =
   let key =
     Parseff.take_while ~at_least:1 ~label:"form key" (fun c ->
@@ -245,7 +281,7 @@ let form_field () =
       )
       ()
   in
-  (key, Option.value value ~default:"")
+  (form_decode key, form_decode (Option.value value ~default:""))
 
 let form () = Parseff.sep_by form_field (fun () -> Parseff.char '&') ()
 
@@ -288,11 +324,13 @@ let chunked headers =
             (Bad_framing "chunked must be the final transfer coding, once")
       end
 
-let body headers =
+let body ?(until_close = false) headers =
   if chunked headers then
     Raw (fst (chunked_body ()))
   else
     match content_length headers with
+    | None when until_close ->
+        Raw (Parseff.take_while (fun _ -> true))
     | None | Some 0 ->
         No_body
     | Some n -> (
@@ -302,6 +340,12 @@ let body headers =
         | _ ->
             Raw (Parseff.take n)
       )
+
+let response_body (head : response) =
+  if head.status < 200 || head.status = 204 || head.status = 304 then
+    No_body
+  else
+    body ~until_close:true head.headers
 
 let request () =
   let head = request_head () in

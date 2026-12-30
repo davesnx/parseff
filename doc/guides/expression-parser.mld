@@ -249,8 +249,12 @@ parentheses.
 A table also takes {!val:Parseff.infix_right} operators such as [^],
 {!val:Parseff.prefix} operators such as unary [-], and
 {!val:Parseff.postfix} operators such as [!]. After each operand,
-[expression] uses the first operator whose token parser succeeds, starting
-with the operators that bind tightest to that operand. When the operand after
+[expression] uses the first operator whose token parser succeeds. It starts
+with the operators that bind to that operand: the levels above the operator
+before it, and the level of that operator when it is an [infix_right]. Then it
+moves out to the lower levels. Each group is tried in table order. At the first
+operand no operator comes before it, so all levels are one group, and the
+lowest level comes first. When the operand after
 it fails, it tries the next operator, so [<] can come before [<<]. A postfix operator has no operand: when one postfix
 token starts another token, such as [!] and [!=], put the longer token first.
 

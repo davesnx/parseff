@@ -60,7 +60,7 @@ each element and each separator:
 
 {v
 Operation                              Replaces
-sep_by_take ~ws ~sep pred              sep_by (take_while pred) (skip_while ws; char sep; skip_while ws)
+sep_by_take ~ws ~sep pred              sep_by (take_while ~at_least:1 pred) (skip_while ws; char sep; skip_while ws)
 sep_by_take_span ~ws ~sep pred         Same, but returns spans instead of strings
 v}
 

@@ -41,6 +41,25 @@ A response head with a body:
     Content-Length: 2
     body: "hi"
 
+A response with no Content-Length and no Transfer-Encoding: the body runs to
+the end of the input (RFC 9112 section 6.3). A 204 response has no body:
+
+  $ printf 'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhi' | ./main.exe response
+  HTTP/1.1 200 OK
+    Connection: close
+    body: "hi"
+  $ printf 'HTTP/1.1 204 No Content\r\n\r\n' | ./main.exe response
+  HTTP/1.1 204 No Content
+
+A form body decodes '+' and percent escapes after it splits the fields:
+
+  $ printf 'POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 16\r\n\r\nq=a+b%%26c&k%%3D=1' | ./main.exe requests
+  POST / HTTP/1.1
+    Content-Type: application/x-www-form-urlencoded
+    Content-Length: 16
+    form: q = a b&c
+    form: k= = 1
+
 A chunked body with a trailer:
 
   $ printf '5\r\nhello\r\n6\r\n world\r\n0\r\nExpires: never\r\n\r\n' | ./main.exe chunked
