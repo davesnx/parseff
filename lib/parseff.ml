@@ -167,7 +167,9 @@ let frame_step_bit = 1024
 let frame_alternative = frame_choice
 let frame_step = frame_choice lor frame_step_bit
 let frame_stride = 3
-let frame_trail_shift = 11
+let frame_context_bit = 2048
+let frame_context = frame_last_branch lor frame_pin_bit lor frame_context_bit
+let frame_trail_shift = 12
 
 type backtrack_window_error = { limit : int; oldest : int }
 
@@ -403,6 +405,7 @@ type state = {
   mutable frames_top : int;
   mutable recovery_off : int;
   mutable decided_at : int array;
+  mutable loop_from : int;
   mutable given : int;
   mutable replay_far : far array;
   mutable held_far : far array;
@@ -530,6 +533,7 @@ module State = struct
       frames_top = 0;
       recovery_off = 0;
       decided_at = [||];
+      loop_from = -1;
       given = 0;
       replay_far = [||];
       held_far = [||];
@@ -789,11 +793,20 @@ module State = struct
     end else
       let slot = (i * frame_stride) + 1 in
       let flags = Array.unsafe_get t.frames slot in
-      if flags land frame_pin_bit <> 0 then begin
-        if flags land frame_step_bit <> 0 then
+      if flags land frame_pin_bit <> 0 then
+        begin if flags land frame_step_bit <> 0 then begin
           Array.unsafe_set t.frames slot (flags lor frame_committed_bit);
-        commit_nearest_from t (i - 1) lowest
-      end else if flags land frame_kind_mask <> frame_barrier then begin
+          commit_nearest_from t (i - 1) lowest
+        end else if flags land frame_context_bit <> 0 then begin
+          let reached = commit_nearest_from t (i - 1) lowest in
+          if reached then
+            Array.unsafe_set t.frames slot
+              (Array.unsafe_get t.frames slot lor frame_committed_bit);
+          reached
+        end else
+          commit_nearest_from t (i - 1) lowest
+      end
+      else if flags land frame_kind_mask <> frame_barrier then begin
         if flags land frame_recovered_bit = 0 then
           Array.unsafe_set t.frames slot (flags lor frame_committed_bit);
         if lowest >= 0 then keep_before_advance t lowest;
@@ -944,6 +957,9 @@ module State = struct
         (kind = frame_barrier
         || (kind <> frame_last_branch && flags land frame_committed_bit = 0)
         || flags land frame_pin_bit <> 0
+           && flags
+              land (frame_step_bit lor frame_committed_bit lor frame_context_bit)
+              <> frame_committed_bit lor frame_context_bit
         )
         && start < !floor
       then
@@ -2909,15 +2925,33 @@ let ctx_start_shift = 2
 
 let undecided_frame st =
   let target = ref (-1) in
+  let held = ref (-1) in
+  let loop = ref (-1) in
   let d = ref (st.ctx_top - 1) in
   let sealing = ref false in
-  for i = st.frames_top - 1 downto 0 do
+  let cross i =
     while !d >= 0 && Array.unsafe_get st.ctx (!d * ctx_stride) > i do
       if Array.unsafe_get st.ctx ((!d * ctx_stride) + 1) land ctx_cut_bit <> 0
-      then
-        sealing := true;
+      then begin
+        let f = Array.unsafe_get st.ctx (!d * ctx_stride) - 1 in
+        if
+          !held < 0 && !loop >= 0 && (not !sealing) && f >= 0
+          && Array.unsafe_get st.frames ((f * frame_stride) + 1)
+             land (frame_context_bit lor frame_step_bit lor frame_committed_bit)
+             = frame_context_bit
+          && (f >= Array.length st.decided_at
+             || st.decided_at.(f)
+                <> Array.unsafe_get st.frames (f * frame_stride)
+             )
+        then
+          held := f;
+        sealing := true
+      end;
       decr d
-    done;
+    done
+  in
+  for i = st.frames_top - 1 downto 0 do
+    cross i;
     let flags = Array.unsafe_get st.frames ((i * frame_stride) + 1) in
     if
       flags land frame_kind_mask = frame_barrier
@@ -2936,10 +2970,25 @@ let undecided_frame st =
          )
     then
       target := i
+    else if
+      (not !sealing)
+      && flags land frame_committed_bit = 0
+      && flags land frame_kind_mask <> frame_barrier
+      && flags land frame_kind_mask = frame_repeat
+    then
+      begin if !loop < 0 then
+        loop := Array.unsafe_get st.frames (i * frame_stride)
+    end
   done;
-  !target
+  cross (-1);
+  if !held >= 0 then begin
+    st.loop_from <- !loop;
+    !held
+  end else
+    !target
 
-let[@inline never] settle st frame far again =
+let[@inline never] settle ?(past = -1) ?(mark = frame_step_bit) st frame far
+    again =
   st.far <- far_copy far;
   restore_rewind_frame st frame;
   let held = Array.sub st.held_far 0 (imin frame (Array.length st.held_far)) in
@@ -2947,36 +2996,42 @@ let[@inline never] settle st frame far again =
   Array.unsafe_set st.frames slot
     (Array.unsafe_get st.frames slot
     land (frame_clamp_bit lor lnot ((1 lsl frame_trail_shift) - 1))
-    lor frame_last_branch lor frame_pin_bit lor frame_step_bit
+    lor frame_last_branch lor frame_pin_bit lor mark
     );
   let given = st.given in
   let start = State.frame_pos st frame in
+  let again_once () =
+    st.given = given
+    && Array.unsafe_get st.frames slot land frame_committed_bit = 0
+  in
+  let decided () =
+    restore_rewind_frame st frame;
+    State.pop_rewind_frame st frame;
+    Array.blit held 0 st.held_far 0 (Array.length held);
+    st.far <- far_copy far;
+    if frame >= Array.length st.decided_at then begin
+      let grown = Array.make (imax 8 (2 * (frame + 1))) (-1) in
+      Array.blit st.decided_at 0 grown 0 (Array.length st.decided_at);
+      st.decided_at <- grown
+    end;
+    let previous = st.decided_at.(frame) in
+    st.decided_at.(frame) <- start;
+    match again () with
+    | v ->
+        st.decided_at.(frame) <- previous;
+        v
+    | exception exn ->
+        st.decided_at.(frame) <- previous;
+        raise exn
+  in
   match without_recovery st again with
-  | v ->
+  | v when st.pos > past || not (again_once ()) ->
       State.pop_rewind_frame st frame;
       v
-  | exception Fail
-    when st.given = given
-         && Array.unsafe_get st.frames slot land frame_committed_bit = 0 -> (
-      restore_rewind_frame st frame;
-      State.pop_rewind_frame st frame;
-      Array.blit held 0 st.held_far 0 (Array.length held);
-      st.far <- far_copy far;
-      if frame >= Array.length st.decided_at then begin
-        let grown = Array.make (imax 8 (2 * (frame + 1))) (-1) in
-        Array.blit st.decided_at 0 grown 0 (Array.length st.decided_at);
-        st.decided_at <- grown
-      end;
-      let previous = st.decided_at.(frame) in
-      st.decided_at.(frame) <- start;
-      match again () with
-      | v ->
-          st.decided_at.(frame) <- previous;
-          v
-      | exception exn ->
-          st.decided_at.(frame) <- previous;
-          raise exn
-    )
+  | _ ->
+      decided ()
+  | exception Fail when again_once () ->
+      decided ()
   | exception exn ->
       State.pop_rewind_frame st frame;
       raise exn
@@ -3178,7 +3233,7 @@ let[@inline never] context_exit_cut st d =
   if Array.unsafe_get st.ctx ((d * ctx_stride) + 1) land ctx_cut_bit <> 0 then
     ignore (State.seal_frames st ~captures:false ~floor:0)
 
-let[@inline always] context_run st delimited start name p =
+let[@inline always] context_plain st ~seal delimited start name p =
   let d = st.ctx_top in
   if (d + 1) * ctx_stride > Array.length st.ctx then ctx_grow st;
   let m = d * ctx_stride in
@@ -3194,7 +3249,7 @@ let[@inline always] context_run st delimited start name p =
       v
   | exception Fail ->
       context_exit st d name start delimited;
-      context_exit_cut st d;
+      if seal then context_exit_cut st d;
       raise_notrace Fail
   | exception exn ->
       ( match exn with
@@ -3206,6 +3261,40 @@ let[@inline always] context_run st delimited start name p =
       );
       context_exit st d name start delimited;
       raise exn
+
+let[@inline never] rec context_held st delimited start name p =
+  let frame = State.push_rewind_frame st frame_context in
+  let entry =
+    if st.far == far_none then
+      far_none
+    else
+      far_copy st.far
+  in
+  match context_plain st ~seal:true delimited start name p with
+  | v ->
+      State.pop_rewind_frame st frame;
+      v
+  | exception Fail ->
+      State.pop_rewind_frame st frame;
+      raise_notrace Fail
+  | exception Undecided (i, _) when i = frame ->
+      settle ~past:st.loop_from ~mark:frame_context_bit st frame entry
+        (fun () ->
+          if st.recovery_off > 0 then
+            context_plain st ~seal:false delimited start name p
+          else
+            context_held st delimited start name p
+      )
+  | exception exn ->
+      State.pop_rewind_frame st frame;
+      raise exn
+
+let[@inline always] context_run st delimited start name p =
+  match st.diag with
+  | No_sink ->
+      context_plain st ~seal:true delimited start name p
+  | Sink _ ->
+      context_held st delimited start name p
 
 let[@inline never] trace_emit st f event =
   State.suspend ();

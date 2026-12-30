@@ -297,11 +297,44 @@ x = 1
 - : (string, Parseff.error) result * int = (Ok "ac", 0)
 ```
 
-A `commit` or `cut` before the recovery decides the construct, as without the collector, and so does a `cut` in a `context` around the recovery, and so does an earlier recovery in the same branch, also one that a loop body or a `capture` undid later (a case of the loop limit below). Thus `optional (fun () -> recover ...)` never recovers. To keep the errors of a branch, recover after the token that selects it, then `commit`. When the run without recovery reaches past the construct with a `commit` or `cut`, or gives out a value of a `*_iter` function, the construct does not run once more: it fails as without the collector.
+A `commit` or `cut` before the recovery decides the construct, as without the collector, and so does a `cut` in a `context` around the recovery, and so does an earlier recovery in the same branch, which can be one that a loop body or a `capture` undid later (a case of the loop limit below). Thus `optional (fun () -> recover ...)` never recovers. To keep the errors of a branch, recover after the token that selects it, then `commit`. When the run without recovery reaches past the construct with a `commit` or `cut`, or gives out a value of a `*_iter` function, the construct does not run once more: it fails as without the collector.
 
-A parser call inside `d` open choices around one error runs at most `2d + 1` times, or `3d + 1` times when the branch fails after its recovery and runs again without it. While a construct runs without recovery, `parse_source` keeps its input from the start of the construct, so recovery can need a larger `~backtrack_window`. With `~trace`, a branch that runs again gives its events again. Do not wrap a recovery function in `try ... with _`: the decision travels as an exception, as a failure does.
+A parser call inside `d` open choices around one error runs at most `2d + 1` times, or `3d + 1 + l` times when the branch fails after its recovery and runs again without it, where `l` is the number of loops around the recovery that run their step again. A `context` that runs again for a loop, as below, adds `2` to both bounds: `2d + 3` and `3d + 4` times for one loop in such a context. While a construct runs without recovery, `parse_source` keeps its input from the start of the construct, so recovery can need a larger `~backtrack_window`. With the collector, `parse_source` also keeps the input of each `context` from its start until the context ends, so a long context can fail with `Backtrack_window_exceeded` where the parse without the collector succeeds. With `~trace`, a branch that runs again gives its events again. Do not wrap a recovery function in `try ... with _`: the decision travels as an exception, as a failure does.
 
-**The end of a loop is not an alternative.** `many` stops where its element fails, and whether the input after the loop parses is not known there. Use `list` with `~close`. The same holds for a step of a fold after the first element, a recovery function in an operator parser, `capture`, which returns `Error e` where the parse without the collector fails, and an operand after an infix operator: the other operators are not tried first. With `+` and `++` on one level, `"1++"` reads as `1 + hole` with the collector; make each operator token take the longest match.
+**The end of a loop is not an alternative.** `many` stops where its element fails, and whether the input after the loop parses is not known there. Inside `many`, `recover` can recover at the token after the loop and skip it. Use `list` with `~close`.
+
+A `context` that called `cut` is a limit to this, since the parse without the collector fails when that context fails. Here a loop is the loop of `many`, `sep_by`, `end_by`, `many_iter`, `sep_by_iter`, and the operator loop of `precedence` and `expression`; `list` and the folds do not count. When a recovery function is about to record an error inside such a loop inside such a context, and no choice is open, the innermost such context that holds the loop first runs again from its start without recovery. If that run succeeds and reads past the start of the failing iteration of the innermost loop around the recovery, the parse goes on with it and records nothing. Otherwise the context runs once more with recovery, and the loop limit holds: for example when the context ends where the loop stops. As for a choice, the context does not run once more when the run without recovery reached past it with a `commit` or `cut`, or gave out a value of a `*_iter` function. Here the `}` stays with the block:
+
+```ocaml
+# let errors = Parseff.Diagnostics.create () in
+  let statement () =
+    let n =
+      Parseff.take_while ~at_least:1 ~label:"name" (fun c ->
+          c >= 'a' && c <= 'z')
+    in
+    let _ = Parseff.char ';' in
+    n
+  in
+  let block () =
+    Parseff.context "block" (fun () ->
+        let _ = Parseff.char '{' in
+        Parseff.cut ();
+        let l =
+          Parseff.many
+            (fun () ->
+              Parseff.recover errors ~sync:(fun () -> ()) statement
+                (fun _ -> "hole"))
+            ()
+        in
+        let _ = Parseff.char '}' in
+        l)
+  in
+  let r = Parseff.parse ~diagnostics:errors "{a;b;}" block in
+  (r, Parseff.Diagnostics.length errors);;
+- : (string list, Parseff.error) result * int = (Ok ["a"; "b"], 0)
+```
+
+The same holds for a step of a fold after the first element, a recovery function in an operator parser, `capture`, which returns `Error e` where the parse without the collector fails, and an operand after an infix operator: the other operators are not tried first. With `+` and `++` on one level, `"1++"` reads as `1 + hole` with the collector; make each operator token take the longest match.
 
 **A branch that recovers and then fails runs again without recovery.** When a branch of `or_`, `one_of` or `optional`, a step of a repetition or a fold, or an operand of `precedence` or `expression` recovers and then fails, the construct removes the errors recorded in it, runs it again without recovery, and goes on as without the collector: the next alternative runs, or the repetition ends. Inside `look_ahead` and `peek_with`, the recovery functions do not recover.
 
