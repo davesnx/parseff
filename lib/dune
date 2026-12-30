@@ -13,3 +13,10 @@
    %{targets}
    (system
     "if %{ocamlopt} -config | grep -q '^flambda_backend: true'; then cat compat/compat_oxcaml.ml; else cat compat/compat_stock.ml; fi"))))
+
+(rule
+ (targets parseff.ml parseff.mli)
+ (deps src/parseff.ml src/parseff.mli)
+ (action
+  (system
+   "if %{ocamlopt} -config | grep -q '^flambda_backend: true'; then sed 's/ *\\[@ox_local\\])/) @ local/g' src/parseff.ml > parseff.ml; sed 's/ *\\[@ox_local\\])/) @ local/g' src/parseff.mli > parseff.mli; else cp src/parseff.ml parseff.ml; cp src/parseff.mli parseff.mli; fi")))

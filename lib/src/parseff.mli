@@ -167,7 +167,7 @@ val consume : string -> string
       consume "world"
     ]} *)
 
-val satisfy : (char -> bool) -> label:string -> char
+val satisfy : ((char -> bool)[@ox_local]) -> label:string -> char
 (** [satisfy fun ~label] matches the next character if [fun] returns [true] for
     it. If the character doesn't match or input is empty, fails with [label] in
     the error message.
@@ -196,7 +196,8 @@ val match_regex : Re.re -> string
       match_regex re
     ]} *)
 
-val take_while : ?at_least:int -> ?label:string -> (char -> bool) -> string
+val take_while :
+  ?at_least:int -> ?label:string -> ((char -> bool)[@ox_local]) -> string
 (** [take_while fun] reads characters one by one as long as [fun] returns [true]
     for each one. Returns the matched string (may be empty if the very first
     character doesn't match). Much faster than regex for simple character
@@ -212,7 +213,7 @@ val take_while : ?at_least:int -> ?label:string -> (char -> bool) -> string
       take_while ~at_least:1 (fun c -> c >= '0' && c <= '9') ~label:"digit"
     ]} *)
 
-val skip_while : (char -> bool) -> unit
+val skip_while : ((char -> bool)[@ox_local]) -> unit
 (** [skip_while fun] advances past characters as long as [fun] returns [true].
     Like {!take_while} but doesn't build a string — use this when you only need
     to move past characters. Always succeeds (skips nothing if the first
@@ -223,29 +224,38 @@ val skip_while : (char -> bool) -> unit
     let skip_spaces () = skip_while (fun c -> c = ' ')
     ]} *)
 
-val skip_while_then_char : (char -> bool) -> char -> unit
+val skip_while_then_char : ((char -> bool)[@ox_local]) -> char -> unit
 (** [skip_while_then_char fun c] skips characters where [fun] returns [true],
     then matches the exact character [c]. More efficient than calling
     {!skip_while} followed by {!char} separately. *)
 
-val sep_by_take : (char -> bool) -> char -> (char -> bool) -> string list
+val sep_by_take :
+  ((char -> bool)[@ox_local]) ->
+  char ->
+  ((char -> bool)[@ox_local]) ->
+  string list
 (** [sep_by_take is_whitespace separator is_value_char] parses a list of values
     separated by [separator]. Whitespace (characters where [is_whitespace]
     returns [true]) is skipped around each separator. Each value consists of
     characters where [is_value_char] returns [true]. Returns a list of matched
     strings. Runs entirely in a single operation for maximum efficiency. *)
 
-val take_while_span : (char -> bool) -> span
+val take_while_span : ((char -> bool)[@ox_local]) -> span
 (** [take_while_span fun] like {!take_while} but returns a zero-copy {!span}
     instead of allocating a string. No memory allocation until you call
     {!span_to_string}. *)
 
-val sep_by_take_span : (char -> bool) -> char -> (char -> bool) -> span list
+val sep_by_take_span :
+  ((char -> bool)[@ox_local]) ->
+  char ->
+  ((char -> bool)[@ox_local]) ->
+  span list
 (** [sep_by_take_span is_whitespace separator is_value_char] like {!sep_by_take}
     but returns zero-copy {!span}s instead of strings. No [String.sub]
     allocations per element. *)
 
-val fused_sep_take : (char -> bool) -> char -> (char -> bool) -> string
+val fused_sep_take :
+  ((char -> bool)[@ox_local]) -> char -> ((char -> bool)[@ox_local]) -> string
 (** [fused_sep_take is_whitespace separator is_value_char] skips whitespace,
     matches [separator], skips whitespace again, then reads one or more
     characters where [is_value_char] returns [true]. All steps run in a single
@@ -895,7 +905,7 @@ end
     same parser. Position tracking remains in bytes. *)
 
 module Utf8 : sig
-  val satisfy : (Uchar.t -> bool) -> label:string -> Uchar.t
+  val satisfy : ((Uchar.t -> bool)[@ox_local]) -> label:string -> Uchar.t
   (** [satisfy pred ~label] decodes the next UTF-8 code point and checks it
       against [pred]. Advances by the number of bytes in the UTF-8 encoding
       (1--4). Fails with [label] if the predicate returns [false], the input
@@ -921,7 +931,8 @@ module Utf8 : sig
   (** [any_char ()] decodes and returns the next UTF-8 code point, whatever it
       is. Fails on end of input or invalid UTF-8. *)
 
-  val take_while : ?at_least:int -> ?label:string -> (Uchar.t -> bool) -> string
+  val take_while :
+    ?at_least:int -> ?label:string -> ((Uchar.t -> bool)[@ox_local]) -> string
   (** [take_while pred] decodes code points and consumes them while [pred]
       returns [true]. Returns the matched UTF-8 bytes as a string (may be
       empty). Fails on invalid UTF-8 encountered during scanning.
@@ -936,15 +947,15 @@ module Utf8 : sig
           ~label:"letter"
       ]} *)
 
-  val skip_while : (Uchar.t -> bool) -> unit
+  val skip_while : ((Uchar.t -> bool)[@ox_local]) -> unit
   (** [skip_while pred] advances past code points while [pred] returns [true].
       Like {!take_while} but returns [unit] — no string allocation. *)
 
-  val take_while_span : (Uchar.t -> bool) -> span
+  val take_while_span : ((Uchar.t -> bool)[@ox_local]) -> span
   (** [take_while_span pred] like {!take_while} but returns a zero-copy {!span}.
   *)
 
-  val skip_while_then_char : (Uchar.t -> bool) -> Uchar.t -> unit
+  val skip_while_then_char : ((Uchar.t -> bool)[@ox_local]) -> Uchar.t -> unit
   (** [skip_while_then_char pred u] skips code points where [pred] returns
       [true], then matches the exact code point [u]. More efficient than calling
       {!skip_while} followed by {!char} separately. *)

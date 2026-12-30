@@ -461,7 +461,8 @@ let[@inline never] handle_consume st input_len s =
   end else
     raise (Unexpected_eof st.pos)
 
-let[@inline] handle_satisfy st input_len pred label =
+let[@inline] handle_satisfy st input_len (pred : (char -> bool[@ox_local]))
+    label =
   if st.pos < input_len then
     let c = state_char_at st st.pos in
     if pred c then begin
@@ -484,29 +485,34 @@ let[@inline] handle_match_char st input_len c =
   else
     raise (Unexpected_eof st.pos)
 
-let[@inline always] scan_while inp start input_len pred =
+let[@inline always] scan_while inp start input_len
+    (pred : (char -> bool[@ox_local])) =
   let pos = ref start in
   while !pos < input_len && pred (String.unsafe_get inp !pos) do
     pos := !pos + 1
   done;
   !pos
 
-let[@inline always] handle_take_while st input_len pred =
+let[@inline always] handle_take_while st input_len
+    (pred : (char -> bool[@ox_local])) =
   let start = st.pos in
   let end_pos = scan_while st.input start input_len pred in
   st.pos <- end_pos;
   string_slice st.input start (end_pos - start) input_len
 
-let[@inline always] handle_take_while_span st input_len pred =
+let[@inline always] handle_take_while_span st input_len
+    (pred : (char -> bool[@ox_local])) =
   let start = st.pos in
   let end_pos = scan_while st.input start input_len pred in
   st.pos <- end_pos;
   state_span st start (end_pos - start)
 
-let[@inline always] handle_skip_while st input_len pred =
+let[@inline always] handle_skip_while st input_len
+    (pred : (char -> bool[@ox_local])) =
   st.pos <- scan_while st.input st.pos input_len pred
 
-let[@inline never] handle_skip_while_then_char st input_len pred c =
+let[@inline never] handle_skip_while_then_char st input_len
+    (pred : (char -> bool[@ox_local])) c =
   let inp = st.input in
   let pos = scan_while inp st.pos input_len pred in
   if pos < input_len && String.unsafe_get inp pos = c then begin
@@ -519,8 +525,9 @@ let[@inline never] handle_skip_while_then_char st input_len pred c =
       raise (Parse_error (pos, Expected_char c))
   end
 
-let[@inline never] handle_fused_sep_take st input_len ws_pred sep_char take_pred
-    =
+let[@inline never] handle_fused_sep_take st input_len
+    (ws_pred : (char -> bool[@ox_local])) sep_char
+    (take_pred : (char -> bool[@ox_local])) =
   let inp = st.input in
   let pos = scan_while inp st.pos input_len ws_pred in
   if pos < input_len && String.unsafe_get inp pos = sep_char then begin
@@ -544,7 +551,9 @@ let[@inline never] handle_fused_sep_take st input_len ws_pred sep_char take_pred
       raise (Parse_error (pos, Expected_char sep_char))
   end
 
-let[@inline never] handle_sep_by_take st input_len ws_pred sep_char take_pred =
+let[@inline never] handle_sep_by_take st input_len
+    (ws_pred : (char -> bool[@ox_local])) sep_char
+    (take_pred : (char -> bool[@ox_local])) =
   let inp = st.input in
   let start = scan_while inp st.pos input_len ws_pred in
   let first_end = scan_while inp start input_len take_pred in
@@ -573,7 +582,9 @@ let[@inline never] handle_sep_by_take st input_len ws_pred sep_char take_pred =
     List.rev !acc
   end
 
-let[@inline] handle_sep_by_take_span st input_len ws_pred sep_char take_pred =
+let[@inline] handle_sep_by_take_span st input_len
+    (ws_pred : (char -> bool[@ox_local])) sep_char
+    (take_pred : (char -> bool[@ox_local])) =
   let inp = st.input in
   let start = scan_while inp st.pos input_len ws_pred in
   let first_end = scan_while inp start input_len take_pred in
@@ -710,7 +721,8 @@ let[@inline] decode_uchar inp pos input_len =
 
 (* UTF-8 in-memory handlers *)
 
-let[@inline never] handle_satisfy_uchar st input_len pred label =
+let[@inline never] handle_satisfy_uchar st input_len
+    (pred : (Uchar.t -> bool[@ox_local])) label =
   let d = decode_uchar st.input st.pos input_len in
   let u = Uchar.utf_decode_uchar d in
   if pred u then begin
@@ -719,7 +731,8 @@ let[@inline never] handle_satisfy_uchar st input_len pred label =
   end else
     raise (Parse_error (st.pos, Expected_label label))
 
-let[@inline never] scan_while_uchar inp start input_len pred =
+let[@inline never] scan_while_uchar inp start input_len
+    (pred : (Uchar.t -> bool[@ox_local])) =
   let pos = ref start in
   let continue_loop = ref true in
   while !pos < input_len && !continue_loop do
@@ -732,22 +745,26 @@ let[@inline never] scan_while_uchar inp start input_len pred =
   done;
   !pos
 
-let[@inline never] handle_take_while_uchar st input_len pred =
+let[@inline never] handle_take_while_uchar st input_len
+    (pred : (Uchar.t -> bool[@ox_local])) =
   let start = st.pos in
   let end_pos = scan_while_uchar st.input start input_len pred in
   st.pos <- end_pos;
   string_slice st.input start (end_pos - start) input_len
 
-let[@inline never] handle_take_while_span_uchar st input_len pred =
+let[@inline never] handle_take_while_span_uchar st input_len
+    (pred : (Uchar.t -> bool[@ox_local])) =
   let start = st.pos in
   let end_pos = scan_while_uchar st.input start input_len pred in
   st.pos <- end_pos;
   state_span st start (end_pos - start)
 
-let[@inline never] handle_skip_while_uchar st input_len pred =
+let[@inline never] handle_skip_while_uchar st input_len
+    (pred : (Uchar.t -> bool[@ox_local])) =
   st.pos <- scan_while_uchar st.input st.pos input_len pred
 
-let[@inline never] handle_skip_while_then_uchar st input_len pred term =
+let[@inline never] handle_skip_while_then_uchar st input_len
+    (pred : (Uchar.t -> bool[@ox_local])) term =
   let inp = st.input in
   let pos = scan_while_uchar inp st.pos input_len pred in
   if pos >= input_len then begin
@@ -904,7 +921,7 @@ let ensure_source_utf8_char st src pos =
     else
       ensure_source_bytes st src pos needed
 
-let with_source_pin st pos f =
+let with_source_pin st pos (f : (unit -> _[@ox_local])) =
   State.push_source_pin st pos;
   match f () with
   | v ->
@@ -914,7 +931,7 @@ let with_source_pin st pos f =
       State.pop_source_pin st;
       raise exn
 
-let scan_while_source (src : source) st pred =
+let scan_while_source (src : source) st (pred : (char -> bool[@ox_local])) =
   let continue = ref true in
   while !continue do
     if st.pos < Source.get_input_len src then
@@ -929,26 +946,32 @@ let scan_while_source (src : source) st pred =
   done;
   Source.sync_state_input st src
 
-let handle_take_while_source src st pred =
+let handle_take_while_source src st (pred : (char -> bool[@ox_local])) =
   let start = st.pos in
-  with_source_pin st start (fun () ->
-      scan_while_source src st pred;
-      if st.pos > start then
-        Source.sub src start (st.pos - start)
-      else
-        ""
+  (with_source_pin st start (fun () ->
+       scan_while_source src st pred;
+       if st.pos > start then
+         Source.sub src start (st.pos - start)
+       else
+         ""
+   )
+  [@nontail]
   )
 
-let handle_take_while_span_source src st pred =
+let handle_take_while_span_source src st (pred : (char -> bool[@ox_local])) =
   let start = st.pos in
-  with_source_pin st start (fun () ->
-      scan_while_source src st pred;
-      Source.span src start (st.pos - start)
+  (with_source_pin st start (fun () ->
+       scan_while_source src st pred;
+       Source.span src start (st.pos - start)
+   )
+  [@nontail]
   )
 
-let handle_skip_while_source src st pred = scan_while_source src st pred
+let handle_skip_while_source src st (pred : (char -> bool[@ox_local])) =
+  scan_while_source src st pred
 
-let handle_skip_while_then_char_source src st pred c =
+let handle_skip_while_then_char_source src st (pred : (char -> bool[@ox_local]))
+    c =
   handle_skip_while_source src st pred;
   ignore (ensure_source_bytes st src st.pos 1);
   if st.pos < Source.get_input_len src && Source.char_at src st.pos = c then
@@ -958,7 +981,8 @@ let handle_skip_while_then_char_source src st pred c =
   else
     raise (Parse_error (st.pos, Expected_char c))
 
-let handle_fused_sep_take_source src st ws_pred sep_char take_pred =
+let handle_fused_sep_take_source src st (ws_pred : (char -> bool[@ox_local]))
+    sep_char (take_pred : (char -> bool[@ox_local])) =
   handle_skip_while_source src st ws_pred;
   ignore (ensure_source_bytes st src st.pos 1);
   if st.pos < Source.get_input_len src && Source.char_at src st.pos = sep_char
@@ -966,21 +990,24 @@ let handle_fused_sep_take_source src st ws_pred sep_char take_pred =
     st.pos <- st.pos + 1;
     handle_skip_while_source src st ws_pred;
     let start = st.pos in
-    with_source_pin st start (fun () ->
-        scan_while_source src st take_pred;
-        if st.pos > start then
-          Source.sub src start (st.pos - start)
-        else if st.pos >= Source.get_input_len src then
-          raise (Unexpected_eof st.pos)
-        else
-          raise (Parse_error (st.pos, Expected_value))
+    (with_source_pin st start (fun () ->
+         scan_while_source src st take_pred;
+         if st.pos > start then
+           Source.sub src start (st.pos - start)
+         else if st.pos >= Source.get_input_len src then
+           raise (Unexpected_eof st.pos)
+         else
+           raise (Parse_error (st.pos, Expected_value))
+     )
+    [@nontail]
     )
   end else if st.pos >= Source.get_input_len src then
     raise (Unexpected_eof st.pos)
   else
     raise (Parse_error (st.pos, Expected_char sep_char))
 
-let handle_sep_by_take_source src st ws_pred sep_char take_pred =
+let handle_sep_by_take_source src st (ws_pred : (char -> bool[@ox_local]))
+    sep_char (take_pred : (char -> bool[@ox_local])) =
   let start = st.pos in
   let first =
     with_source_pin st start (fun () ->
@@ -1026,7 +1053,8 @@ let handle_sep_by_take_source src st ws_pred sep_char take_pred =
       done;
       List.rev !acc
 
-let handle_sep_by_take_span_source src st ws_pred sep_char take_pred =
+let handle_sep_by_take_span_source src st (ws_pred : (char -> bool[@ox_local]))
+    sep_char (take_pred : (char -> bool[@ox_local])) =
   let start = st.pos in
   let first =
     with_source_pin st start (fun () ->
@@ -1114,7 +1142,8 @@ let handle_end_of_input_source (src : source) st =
 
 (* UTF-8 streaming handlers *)
 
-let handle_satisfy_uchar_source src st pred label =
+let handle_satisfy_uchar_source src st (pred : (Uchar.t -> bool[@ox_local]))
+    label =
   if not (ensure_source_utf8_char st src st.pos) then
     raise (Unexpected_eof st.pos);
   let d =
@@ -1130,7 +1159,7 @@ let handle_satisfy_uchar_source src st pred label =
   end else
     raise (Parse_error (st.pos, Expected_label label))
 
-let scan_while_uchar_source src st pred =
+let scan_while_uchar_source src st (pred : (Uchar.t -> bool[@ox_local])) =
   let continue_loop = ref true in
   while !continue_loop do
     if ensure_source_utf8_char st src st.pos then begin
@@ -1148,27 +1177,35 @@ let scan_while_uchar_source src st pred =
   done;
   Source.sync_state_input st src
 
-let handle_take_while_uchar_source src st pred =
+let handle_take_while_uchar_source src st (pred : (Uchar.t -> bool[@ox_local]))
+    =
   let start = st.pos in
-  with_source_pin st start (fun () ->
-      scan_while_uchar_source src st pred;
-      if st.pos > start then
-        Source.sub src start (st.pos - start)
-      else
-        ""
+  (with_source_pin st start (fun () ->
+       scan_while_uchar_source src st pred;
+       if st.pos > start then
+         Source.sub src start (st.pos - start)
+       else
+         ""
+   )
+  [@nontail]
   )
 
-let handle_take_while_span_uchar_source src st pred =
+let handle_take_while_span_uchar_source src st
+    (pred : (Uchar.t -> bool[@ox_local])) =
   let start = st.pos in
-  with_source_pin st start (fun () ->
-      scan_while_uchar_source src st pred;
-      Source.span src start (st.pos - start)
+  (with_source_pin st start (fun () ->
+       scan_while_uchar_source src st pred;
+       Source.span src start (st.pos - start)
+   )
+  [@nontail]
   )
 
-let handle_skip_while_uchar_source src st pred =
+let handle_skip_while_uchar_source src st (pred : (Uchar.t -> bool[@ox_local]))
+    =
   scan_while_uchar_source src st pred
 
-let handle_skip_while_then_uchar_source src st pred term =
+let handle_skip_while_then_uchar_source src st
+    (pred : (Uchar.t -> bool[@ox_local])) term =
   handle_skip_while_uchar_source src st pred;
   if not (ensure_source_utf8_char st src st.pos) then
     raise (Unexpected_eof st.pos);
@@ -1224,7 +1261,7 @@ let[@inline] compose_branch_errors left_exn right_exn =
     | _, right ->
         right
 
-let[@inline] turn_invalid_utf8_to_parse_error f =
+let[@inline] turn_invalid_utf8_to_parse_error (f : (unit -> _[@ox_local])) =
   try f () with Invalid_utf8 pos -> raise (Parse_error (pos, invalid_utf8_msg))
 
 let[@inline always] restore_rewind_frame st frame =
@@ -1242,7 +1279,7 @@ let[@inline] consume s =
       Source.sync_state_input_and_len st src;
       handle_consume st (Source.get_input_len src) s
 
-let[@inline] satisfy pred ~label =
+let[@inline] satisfy (pred : (char -> bool[@ox_local])) ~label =
   let st = get_state () in
   match st.source with
   | None ->
@@ -1300,7 +1337,7 @@ let[@inline] end_of_input () =
   | Some src ->
       handle_end_of_input_source src st
 
-let take_while ?(at_least = 0) ?label pred =
+let take_while ?(at_least = 0) ?label (pred : (char -> bool[@ox_local])) =
   let st = get_state () in
   let s =
     match st.source with
@@ -1319,7 +1356,7 @@ let take_while ?(at_least = 0) ?label pred =
   end else
     s
 
-let[@inline] skip_while pred =
+let[@inline] skip_while (pred : (char -> bool[@ox_local])) =
   let st = get_state () in
   match st.source with
   | None ->
@@ -1328,7 +1365,7 @@ let[@inline] skip_while pred =
       handle_skip_while_source src st pred;
       Source.sync_state_input_and_len st src
 
-let[@inline] skip_while_then_char pred c =
+let[@inline] skip_while_then_char (pred : (char -> bool[@ox_local])) c =
   let st = get_state () in
   match st.source with
   | None ->
@@ -1337,7 +1374,7 @@ let[@inline] skip_while_then_char pred c =
       handle_skip_while_then_char_source src st pred c;
       Source.sync_state_input_and_len st src
 
-let[@inline] take_while_span pred =
+let[@inline] take_while_span (pred : (char -> bool[@ox_local])) =
   let st = get_state () in
   match st.source with
   | None ->
@@ -1347,7 +1384,8 @@ let[@inline] take_while_span pred =
       Source.sync_state_input_and_len st src;
       r
 
-let[@inline] sep_by_take ws_pred sep_char take_pred =
+let[@inline] sep_by_take (ws_pred : (char -> bool[@ox_local])) sep_char
+    (take_pred : (char -> bool[@ox_local])) =
   let st = get_state () in
   match st.source with
   | None ->
@@ -1357,7 +1395,8 @@ let[@inline] sep_by_take ws_pred sep_char take_pred =
       Source.sync_state_input_and_len st src;
       r
 
-let[@inline] sep_by_take_span ws_pred sep_char take_pred =
+let[@inline] sep_by_take_span (ws_pred : (char -> bool[@ox_local])) sep_char
+    (take_pred : (char -> bool[@ox_local])) =
   let st = get_state () in
   match st.source with
   | None ->
@@ -1369,7 +1408,8 @@ let[@inline] sep_by_take_span ws_pred sep_char take_pred =
       Source.sync_state_input_and_len st src;
       r
 
-let[@inline] fused_sep_take ws_pred sep_char take_pred =
+let[@inline] fused_sep_take (ws_pred : (char -> bool[@ox_local])) sep_char
+    (take_pred : (char -> bool[@ox_local])) =
   let st = get_state () in
   match st.source with
   | None ->
@@ -1870,23 +1910,25 @@ module LE = struct
 end
 
 module Utf8 = struct
-  let[@inline] satisfy pred ~label =
+  let[@inline] satisfy (pred : (Uchar.t -> bool[@ox_local])) ~label =
     let st = get_state () in
-    turn_invalid_utf8_to_parse_error (fun () ->
-        match st.source with
-        | None ->
-            handle_satisfy_uchar st st.input_len pred label
-        | Some src ->
-            let r = handle_satisfy_uchar_source src st pred label in
-            Source.sync_state_input_and_len st src;
-            r
+    (turn_invalid_utf8_to_parse_error (fun () ->
+         match st.source with
+         | None ->
+             handle_satisfy_uchar st st.input_len pred label
+         | Some src ->
+             let r = handle_satisfy_uchar_source src st pred label in
+             Source.sync_state_input_and_len st src;
+             r
+     )
+    [@nontail]
     )
 
   let[@inline] char u = satisfy (Uchar.equal u) ~label:(uchar_label u)
 
   let[@inline] any_char () = satisfy (fun _ -> true) ~label:"any character"
 
-  let take_while ?(at_least = 0) ?label pred =
+  let take_while ?(at_least = 0) ?label (pred : (Uchar.t -> bool[@ox_local])) =
     let st = get_state () in
     let s =
       turn_invalid_utf8_to_parse_error (fun () ->
@@ -1920,38 +1962,44 @@ module Utf8 = struct
     end else
       s
 
-  let[@inline] skip_while pred =
+  let[@inline] skip_while (pred : (Uchar.t -> bool[@ox_local])) =
     let st = get_state () in
-    turn_invalid_utf8_to_parse_error (fun () ->
-        match st.source with
-        | None ->
-            handle_skip_while_uchar st st.input_len pred
-        | Some src ->
-            handle_skip_while_uchar_source src st pred;
-            Source.sync_state_input_and_len st src
+    (turn_invalid_utf8_to_parse_error (fun () ->
+         match st.source with
+         | None ->
+             handle_skip_while_uchar st st.input_len pred
+         | Some src ->
+             handle_skip_while_uchar_source src st pred;
+             Source.sync_state_input_and_len st src
+     )
+    [@nontail]
     )
 
-  let[@inline] take_while_span pred =
+  let[@inline] take_while_span (pred : (Uchar.t -> bool[@ox_local])) =
     let st = get_state () in
-    turn_invalid_utf8_to_parse_error (fun () ->
-        match st.source with
-        | None ->
-            handle_take_while_span_uchar st st.input_len pred
-        | Some src ->
-            let r = handle_take_while_span_uchar_source src st pred in
-            Source.sync_state_input_and_len st src;
-            r
+    (turn_invalid_utf8_to_parse_error (fun () ->
+         match st.source with
+         | None ->
+             handle_take_while_span_uchar st st.input_len pred
+         | Some src ->
+             let r = handle_take_while_span_uchar_source src st pred in
+             Source.sync_state_input_and_len st src;
+             r
+     )
+    [@nontail]
     )
 
-  let[@inline] skip_while_then_char pred u =
+  let[@inline] skip_while_then_char (pred : (Uchar.t -> bool[@ox_local])) u =
     let st = get_state () in
-    turn_invalid_utf8_to_parse_error (fun () ->
-        match st.source with
-        | None ->
-            handle_skip_while_then_uchar st st.input_len pred u
-        | Some src ->
-            handle_skip_while_then_uchar_source src st pred u;
-            Source.sync_state_input_and_len st src
+    (turn_invalid_utf8_to_parse_error (fun () ->
+         match st.source with
+         | None ->
+             handle_skip_while_then_uchar st st.input_len pred u
+         | Some src ->
+             handle_skip_while_then_uchar_source src st pred u;
+             Source.sync_state_input_and_len st src
+     )
+    [@nontail]
     )
 
   let[@inline] is_whitespace u = Uucp.White.is_white_space u
