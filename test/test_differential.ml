@@ -402,14 +402,14 @@ let chunked feed input sizes =
 
 type runner = Memory | Stream of feed * int list * int
 
-let pushed ~backtrack_window ~consume ~diagnostics ?trace input sizes p =
+let pushed ~backtrack_window ~consume ?diagnostics ?trace input sizes p =
   let p () =
     let v = p () in
     if consume = `All then Parseff.end_of_input ();
     v
   in
   let t =
-    Parseff.parse_partial ~max_depth ~backtrack_window ~diagnostics ?trace p
+    Parseff.parse_partial ~max_depth ~backtrack_window ?diagnostics ?trace p
   in
   let len = String.length input in
   let check fed = function
@@ -445,13 +445,19 @@ let pushed ~backtrack_window ~consume ~diagnostics ?trace input sizes p =
   in
   go 0 0
 
-let run_real ?(traced = false) ~partial runner g input =
+let run_real ?(traced = false) ?(collector = true) ~partial runner g input =
   let cx =
     {
       diags = Parseff.Diagnostics.create ();
       cell = Parseff.Ref.create 0;
       steps = 0;
     }
+  in
+  let diagnostics =
+    if collector then
+      Some cx.diags
+    else
+      None
   in
   let events = ref [] in
   let trace =
@@ -477,13 +483,12 @@ let run_real ?(traced = false) ~partial runner g input =
     match
       match runner with
       | Memory ->
-          Parseff.parse ~max_depth ~consume ~diagnostics:cx.diags ?trace input p
+          Parseff.parse ~max_depth ~consume ?diagnostics ?trace input p
       | Stream (Push, sizes, backtrack_window) ->
-          pushed ~backtrack_window ~consume ~diagnostics:cx.diags ?trace input
-            sizes p
+          pushed ~backtrack_window ~consume ?diagnostics ?trace input sizes p
       | Stream (feed, sizes, backtrack_window) ->
           Parseff.parse_source ~max_depth ~backtrack_window ~consume
-            ~diagnostics:cx.diags ?trace (chunked feed input sizes) p
+            ?diagnostics ?trace (chunked feed input sizes) p
     with
     | Ok v ->
         (Success, Ok v)
@@ -547,7 +552,12 @@ type env = {
   depth : int;
 }
 
-type model = { input : string; mutable msteps : int; mutable span : int }
+type model = {
+  input : string;
+  collector : bool;
+  mutable msteps : int;
+  mutable span : int;
+}
 
 let push f env =
   { env with frames = f :: env.frames; nframes = env.nframes + 1 }
@@ -800,6 +810,12 @@ let rec ev m env g st =
       );
       (Unit, st)
   | Context (_, _, a) -> (
+      let env =
+        if m.collector then
+          push (Pin st.pos) env
+        else
+          env
+      in
       let cut = ref false in
       match ev m { env with ctx = Some (env.nframes, cut) } a st with
       | r ->
@@ -981,8 +997,8 @@ type model_outcome =
   | M_depth_at of int * mst
   | M_escaped of mst
 
-let run_model ~partial g input =
-  let m = { input; msteps = 0; span = 0 } in
+let run_model ?(collector = true) ~partial g input =
+  let m = { input; collector; msteps = 0; span = 0 } in
   let env = { frames = []; nframes = 0; ctx = None; depth = 0 } in
   let outcome =
     match ev m env g { pos = 0; diags = []; cell = 0 } with
@@ -1325,13 +1341,26 @@ let check_case stats seed case =
         )
         streams
     in
-    (mo, span, memory, traced, streamed)
+    let plain_span = snd (run_model ~collector:false ~partial g input) in
+    let plain =
+      List.map
+        (fun ((feed, sizes, window) as s) ->
+          ( s,
+            run_real ~collector:false ~partial
+              (Stream (feed, sizes, window))
+              g input
+          )
+        )
+        streams
+    in
+    let plain_memory = run_real ~collector:false ~partial Memory g input in
+    (mo, span, memory, traced, streamed, plain_span, plain, plain_memory)
   with
   | exception Over_budget ->
       stats.skipped <- stats.skipped + 1
   | exception exn ->
       report seed case g input ("raised " ^ Printexc.to_string exn)
-  | mo, span, memory, traced, streamed ->
+  | mo, span, memory, traced, streamed, plain_span, plain, plain_memory ->
       stats.checked <- stats.checked + 1;
       if memory.cls = Success then stats.successes <- stats.successes + 1;
       let against name (o : outcome) =
@@ -1367,7 +1396,29 @@ let check_case stats seed case =
                  (show_stream s) (show_outcome o)
               )
         )
-        streamed
+        streamed;
+      List.iter
+        (fun (((_, _, window) as s), (o : outcome)) ->
+          if o.cls = Window then
+            begin match plain_span with
+            | span when window > span ->
+                report seed case g input
+                  (Printf.sprintf
+                     "%s without the collector: window exceeded, but the model \
+                      without the collector rewinds at most %d bytes"
+                     (show_stream s) span
+                  )
+            | _ ->
+                ()
+          end
+          else if o <> plain_memory then
+            report seed case g input
+              (Printf.sprintf "parse without the collector: %s\n%s: %s"
+                 (show_outcome plain_memory)
+                 (show_stream s) (show_outcome o)
+              )
+        )
+        plain
 
 let test_random_grammars () =
   let stats = { checked = 0; skipped = 0; successes = 0 } in

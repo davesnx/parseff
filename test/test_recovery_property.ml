@@ -893,41 +893,7 @@ let test_rule_a_loop_limit () =
       String.concat "" l
     )
     ~plain:"Ok a"
-    ~collector:("Error at 4: expected letter or '}', found end of input", 1);
-  let s1 c = String.make 1 c in
-  let block d () =
-    context "block" (fun () ->
-        ignore (char '{');
-        cut ();
-        let l =
-          many
-            (fun () ->
-              let v =
-                recover d ~sync:ignore (fun () -> s1 (letter ())) (fun _ -> "?")
-              in
-              ignore (char ';');
-              v
-            )
-            ()
-        in
-        ignore (char '}');
-        String.concat "" l
-    )
-  in
-  check "a recovery that the loop undid still decides the choice" "{a;}."
-    (fun d ->
-      or_
-        (fun () ->
-          let b = block d () in
-          b ^ recover d ~sync:ignore (fun () -> s1 (char '=')) (fun _ -> "?")
-        )
-        (fun () ->
-          let b = block d () in
-          ignore (char '.');
-          b ^ "."
-        )
-    )
-    ~plain:"Ok a." ~collector:("Ok a?", 1)
+    ~collector:("Error at 4: expected letter or '}', found end of input", 1)
 
 let entries d =
   List.map
@@ -1915,6 +1881,1975 @@ let test_undecided_steps () =
     )
     ~plain:"Ok []" ~collector:("Ok []", 1)
 
+let name_statement () =
+  let n =
+    take_while ~at_least:1 ~label:"name" (fun c -> c >= 'a' && c <= 'z')
+  in
+  ignore (char ';');
+  n
+
+let skip_statement () =
+  skip_while (fun c -> c <> ';' && c <> '}');
+  ignore (optional (fun () -> char ';') ())
+
+let statements_in d () =
+  many
+    (fun () -> recover d ~sync:skip_statement name_statement (fun _ -> "?"))
+    ()
+
+let cut_block d () =
+  context "block" (fun () ->
+      ignore (char '{');
+      cut ();
+      let l = statements_in d () in
+      ignore (char '}');
+      "{" ^ String.concat "," l ^ "}"
+  )
+
+let test_context_loop () =
+  let s1 c = String.make 1 c in
+  let block d () =
+    context "block" (fun () ->
+        ignore (char '{');
+        cut ();
+        let l =
+          many
+            (fun () ->
+              let v =
+                recover d ~sync:ignore (fun () -> s1 (letter ())) (fun _ -> "?")
+              in
+              ignore (char ';');
+              v
+            )
+            ()
+        in
+        ignore (char '}');
+        String.concat "" l
+    )
+  in
+  same "r24: a recovery that the loop undid does not decide the choice" "{a;}."
+    (fun d ->
+      or_
+        (fun () ->
+          let b = block d () in
+          b ^ recover d ~sync:ignore (fun () -> s1 (char '=')) (fun _ -> "?")
+        )
+        (fun () ->
+          let b = block d () in
+          ignore (char '.');
+          b ^ "."
+        )
+    )
+    ~plain:"Ok a.";
+  let program d () =
+    context "program" (fun () ->
+        cut ();
+        String.concat "," (statements_in d ())
+    )
+  in
+  check "a loop that ends its context, a stray token" "a;@;b;" program
+    ~plain:"Error at 2: expected name or end of input, found '@'"
+    ~collector:("Ok a,?,b", 1);
+  check "a loop that ends its context, a broken statement" "a;b=1;c;" program
+    ~plain:"Error at 3: expected ';', found '='" ~collector:("Ok a,?,c", 1);
+  same "a loop in a context after cut, valid" "{a;}" cut_block ~plain:"Ok {a}";
+  same "two statements" "{a;b;}" cut_block ~plain:"Ok {a,b}";
+  check "a stray token" "{a;@;b;}" cut_block
+    ~plain:"Error at 3: expected name or '}', found '@'"
+    ~collector:("Error at 8: expected name or '}', found end of input", 2);
+  let pair d () =
+    context "pair" (fun () ->
+        cut ();
+        let l =
+          many (fun () -> recover d ~sync:ignore ab (fun _ -> "hole")) ()
+        in
+        String.concat "" l ^ ac ()
+    )
+  in
+  same "many (recover ab), then ac, in a context after cut" "ac" pair
+    ~plain:"Ok ac";
+  same "ab, then ac" "abac" pair ~plain:"Ok abac";
+  check "ad" "ad" pair ~plain:"Error at 1: expected 'b' or 'c', found 'd'"
+    ~collector:("Error at 2: expected 'a', found end of input", 1);
+  let groups d () =
+    context "block" (fun () ->
+        ignore (char '{');
+        cut ();
+        let l =
+          many
+            (fun () ->
+              ignore (char '(');
+              let a =
+                many
+                  (fun () ->
+                    recover d ~sync:ignore
+                      (fun () -> String.make 1 (char 'a'))
+                      (fun _ -> "?")
+                  )
+                  ()
+              in
+              ignore (optional (fun () -> char ')') ());
+              "(" ^ String.concat "" a ^ ")"
+            )
+            ()
+        in
+        ignore (char '}');
+        String.concat "" l
+    )
+  in
+  same "a loop inside a loop inside the context" "{(aa)(a)}" groups
+    ~plain:"Ok (aa)(a)";
+  same "the inner loop ends at the closer of the context" "{(a}" groups
+    ~plain:"Ok (a)"
+
+let test_context_seals () =
+  let committed () =
+    let n =
+      take_while ~at_least:1 ~label:"name" (fun c -> c >= 'a' && c <= 'z')
+    in
+    commit ();
+    ignore (char ';');
+    n
+  in
+  let block element d () =
+    context "block" (fun () ->
+        ignore (char '{');
+        cut ();
+        let l =
+          many
+            (fun () -> recover d ~sync:skip_statement element (fun _ -> "?"))
+            ()
+        in
+        ignore (char '}');
+        "{" ^ String.concat "," l ^ "}"
+    )
+  in
+  let commit_program d () =
+    context "program" (fun () ->
+        cut ();
+        commit ();
+        String.concat "," (statements_in d ())
+    )
+  in
+  check "a commit in the context that reaches no frame outside it" "a;@;b;"
+    commit_program ~plain:"Error at 2: expected name or end of input, found '@'"
+    ~collector:("Ok a,?,b", 1);
+  same "commit in the element" "{a;b;}" (block committed) ~plain:"Ok {a,b}";
+  check "commit in the element, a stray token" "{a;@;b;}" (block committed)
+    ~plain:"Error at 3: expected name or '}', found '@'"
+    ~collector:("Error at 8: expected name or '}', found end of input", 2);
+  let cut_statement () =
+    context "statement" (fun () ->
+        let n =
+          take_while ~at_least:1 ~label:"name" (fun c -> c >= 'a' && c <= 'z')
+        in
+        cut ();
+        ignore (char ';');
+        n
+    )
+  in
+  same "a context with cut in the element" "{a;b;}" (block cut_statement)
+    ~plain:"Ok {a,b}";
+  check "a context with cut in the element, a broken statement" "{a b;c;}"
+    (block cut_statement) ~plain:"Error at 2: expected ';', found ' '"
+    ~collector:("Error at 8: expected name or '}', found end of input", 2);
+  let rec item d () = one_of [ name_statement; block (item d) d ] () in
+  same "nested contexts" "{a;{b;}c;}"
+    (fun d -> block (item d) d)
+    ~plain:"Ok {a,{b},c}";
+  check "nested contexts, a stray token after the inner block" "{a;{b;}@;c;}"
+    (fun d -> block (item d) d)
+    ~plain:"Error at 7: expected name, '{', or '}', found '@'"
+    ~collector:("Error at 12: expected name, '{', or '}', found end of input", 2);
+  let in_choice d =
+    or_
+      (fun () ->
+        let b = cut_block d () in
+        ignore (char '.');
+        b ^ "."
+      )
+      (fun () ->
+        let b = cut_block d () in
+        ignore (char '!');
+        b ^ "!"
+      )
+  in
+  same "a context in the first branch of a choice" "{a;}." in_choice
+    ~plain:"Ok {a}.";
+  same "a context in both branches of a choice" "{a;}!" in_choice
+    ~plain:"Ok {a}!"
+
+let test_context_limits () =
+  let then_dot d () =
+    let p =
+      context "program" (fun () ->
+          cut ();
+          String.concat "," (statements_in d ())
+      )
+    in
+    ignore (char '.');
+    p ^ "."
+  in
+  check "limit: the context ends where the loop stops" "a;." then_dot
+    ~plain:"Ok a."
+    ~collector:("Error at 3: expected name, '.', or ';', found end of input", 1);
+  let no_cut d () =
+    context "block" (fun () ->
+        ignore (char '{');
+        let l = statements_in d () in
+        ignore (char '}');
+        "{" ^ String.concat "," l ^ "}"
+    )
+  in
+  same "a context without cut is a barrier too" "{a;}" no_cut ~plain:"Ok {a}";
+  check "a context without cut, a stray token" "{a;@;b;}" no_cut
+    ~plain:"Error at 3: expected name or '}', found '@'"
+    ~collector:("Error at 8: expected name or '}', found end of input", 2)
+
+let test_context_window () =
+  let stream input =
+    let pos = ref 0 in
+    Source.of_function (fun buf off len ->
+        let k = min (min 1 len) (String.length input - !pos) in
+        Bytes.blit_string input !pos buf off k;
+        pos := !pos + k;
+        k
+    )
+  in
+  let run ~collector input =
+    let d = Diagnostics.create () in
+    let diagnostics =
+      if collector then
+        Some d
+      else
+        None
+    in
+    show
+      (parse_source ~backtrack_window:4 ?diagnostics (stream input) (cut_block d)
+      )
+  in
+  Alcotest.(check string)
+    "without the collector, the context does not keep its input" "Ok {a,b}"
+    (run ~collector:false "{a;b;}");
+  Alcotest.(check string)
+    "with the collector, the context keeps its input"
+    "Error at 3: backtrack window of 4 bytes exceeded"
+    (run ~collector:true "{a;b;}");
+  Alcotest.(check string)
+    "a context that fits in the window" "Ok {a}"
+    (run ~collector:true "{a;}")
+
+let test_context_bound () =
+  let at = Hashtbl.create 16 in
+  let rec value d () =
+    let p = position () in
+    Hashtbl.replace at p (1 + Option.value ~default:0 (Hashtbl.find_opt at p));
+    or_
+      (fun () ->
+        ignore (char '(');
+        let v = value d () in
+        ignore (char ')');
+        v
+      )
+      (fun () ->
+        recover d ~sync:ignore
+          (fun () -> String.make 1 (digit ()))
+          (fun _ -> "?")
+      )
+      ()
+  in
+  let item d () =
+    let v = value d () in
+    ignore (char ';');
+    v
+  in
+  let loop d () = String.concat "" (many (item d) ()) in
+  let two_loops d () =
+    String.concat ""
+      (many
+         (fun () ->
+           ignore (char '[');
+           let l = loop d () in
+           ignore (char ']');
+           l
+         )
+         ()
+      )
+  in
+  let in_context g d () =
+    context "c" (fun () ->
+        cut ();
+        let l = g d () in
+        ignore (char '.');
+        l
+    )
+  in
+  let shapes =
+    [
+      ("choices only", value, "", "", 0, 0);
+      ("a loop around", loop, "", ";", 1, 0);
+      ("two loops around", two_loops, "[", ";]", 2, 0);
+      ("a loop in a context after cut", in_context loop, "", ";.", 1, 2);
+      ( "two loops in a context after cut",
+        in_context two_loops,
+        "[",
+        ";].",
+        2,
+        2
+      );
+    ]
+  in
+  List.iter
+    (fun (name, g, before, after, loops, context) ->
+      List.iter
+        (fun (closing, bound) ->
+          List.iter
+            (fun n ->
+              let input =
+                before ^ String.make n '(' ^ "x"
+                ^ ( if closing then
+                      String.make n ')'
+                    else
+                      ""
+                  )
+                ^ after
+              in
+              let d = Diagnostics.create () in
+              Hashtbl.reset at;
+              ignore
+                (parse ~consume:`Partial ~max_depth:max_int ~diagnostics:d input
+                   (g d)
+                );
+              let runs =
+                Option.value ~default:0
+                  (Hashtbl.find_opt at (n + String.length before))
+              in
+              Alcotest.(check int)
+                (Printf.sprintf "%s, %s, d = %d" name
+                   ( if closing then
+                       "the branch succeeds"
+                     else
+                       "the branch fails after the recovery"
+                   )
+                   n
+                )
+                (bound n) runs
+            )
+            [ 1; 2; 5; 20 ]
+        )
+        [
+          (true, fun d -> (2 * d) + 1 + context);
+          (false, fun d -> (3 * d) + 1 + loops + context);
+        ]
+    )
+    shapes
+
+let every_source ?(consume = `All) name input p =
+  let one r d = (without_found (show r), Diagnostics.length d) in
+  let d = Diagnostics.create () in
+  let expected = one (parse ~consume ~diagnostics:d input (p d)) d in
+  List.iter
+    (fun n ->
+      let d = Diagnostics.create () in
+      let r =
+        parse_source ~consume ~diagnostics:d (chunk_source input n) (p d)
+      in
+      Alcotest.check outcome
+        (Printf.sprintf "%s on %S, reads of %d, as the string" name input n)
+        expected (one r d)
+    )
+    [ 1; 2; 3; 7; 16 ];
+  expected
+
+let expect ?consume name input p result =
+  Alcotest.check outcome
+    (Printf.sprintf "%s on %S" name input)
+    result
+    (every_source ?consume name input p)
+
+let lower () =
+  take_while ~at_least:1 ~label:"name" (fun c -> c >= 'a' && c <= 'z')
+
+let to_block_end () =
+  skip_while (fun c -> c <> ';' && c <> '}');
+  ignore (optional (fun () -> char ';') ())
+
+let test_review_nested_blocks () =
+  let grammar d =
+    let rec statement () =
+      or_
+        (fun () ->
+          let n = lower () in
+          ignore (char ';');
+          n
+        )
+        block ()
+    and block () =
+      context "block" (fun () ->
+          ignore (char '{');
+          cut ();
+          let l =
+            many
+              (fun () ->
+                (match peek_char () with Some '}' -> fail "close" | _ -> ());
+                recover d ~sync:to_block_end statement (fun _ -> "?")
+              )
+              ()
+          in
+          ignore (char '}');
+          "{" ^ String.concat "," l ^ "}"
+      )
+    in
+    block
+  in
+  expect "nested blocks, valid" "{a;{b;c;}d;}" grammar ("Ok {a,{b,c},d}", 0);
+  expect "an error in the inner block" "{a;{b;@;c;}d;}" grammar
+    ("Ok {a,{b,?,c},d}", 1);
+  expect "an error before the inner block" "{a;@;{b;c;}d;}" grammar
+    ("Ok {a,?,{b,c},d}", 1);
+  expect "errors in both blocks, inner first" "{a;{b;@;c;}@;d;}" grammar
+    ("Ok {a,{b,?,c},?,d}", 2);
+  expect "errors in both blocks, outer first" "{a;@;{b;@;c;}d;}" grammar
+    ("Ok {a,?,{b,?,c},d}", 2)
+
+let test_review_inner_contexts () =
+  let let_block d () =
+    let statement () =
+      context "let" (fun () ->
+          ignore (consume "let ");
+          cut ();
+          let n = lower () in
+          require d (fun () -> ignore (char ';')) ignore;
+          n
+      )
+    in
+    context "block" (fun () ->
+        ignore (char '{');
+        cut ();
+        let l =
+          many
+            (fun () ->
+              (match peek_char () with Some '}' -> fail "close" | _ -> ());
+              recover d ~sync:to_block_end statement (fun _ -> "?")
+            )
+            ()
+        in
+        ignore (char '}');
+        "{" ^ String.concat "," l ^ "}"
+    )
+  in
+  expect "a let statement with cut, valid" "{let a;let b;}" let_block
+    ("Ok {a,b}", 0);
+  expect "a missing ';' in a let statement" "{let a let b;}" let_block
+    ("Ok {a,?}", 2);
+  expect "a missing ';' and a stray token" "{let a let b;@;let c;}" let_block
+    ("Ok {a,?,?,c}", 3);
+  let program d () =
+    let declaration () =
+      ignore (consume "d ");
+      let n = lower () in
+      ignore (char ';');
+      n
+    in
+    let main () =
+      context "main" (fun () ->
+          ignore (consume "main{");
+          cut ();
+          let l =
+            many
+              (fun () ->
+                (match peek_char () with Some '}' -> fail "close" | _ -> ());
+                recover d ~sync:to_block_end
+                  (fun () ->
+                    let n = lower () in
+                    ignore (char ';');
+                    n
+                  )
+                  (fun _ -> "?")
+              )
+              ()
+          in
+          ignore (char '}');
+          "main{" ^ String.concat "," l ^ "}"
+      )
+    in
+    context "program" (fun () ->
+        cut ();
+        let ds =
+          many
+            (fun () -> recover d ~sync:to_block_end declaration (fun _ -> "?"))
+            ()
+        in
+        String.concat "," ds ^ " " ^ main ()
+    )
+  in
+  expect "a loop, then a context with cut, valid" "d a;d b;main{x;y;}" program
+    ("Ok a,b main{x,y}", 0);
+  expect "an error in the inner context recovers as before"
+    "d a;d b;main{x;@;y;}" program
+    ("Error at 20: expected \"d \" or \"main{\"", 4)
+
+let test_review_recovered_choice () =
+  let grammar ~with_capture d () =
+    let left () =
+      context "c" (fun () ->
+          cut ();
+          if with_capture then
+            ignore
+              (capture (fun () ->
+                   recover d ~sync:ignore (fun () -> char 'x') (fun _ -> 'H')
+               )
+              );
+          ignore
+            (many
+               (fun () ->
+                 recover d ~sync:ignore (fun () -> char 'a') (fun _ -> 'H')
+               )
+               ()
+            );
+          ignore (char '.')
+      );
+      ignore (recover d ~sync:ignore (fun () -> char 'q') (fun _ -> 'H'));
+      "left"
+    in
+    or_ left (fun () -> consume "aa.r") ()
+  in
+  expect "a clean run of the context, then a choice" "aa.r"
+    (grammar ~with_capture:false)
+    ("Ok aa.r", 0);
+  expect "a capture that recovered, a clean run kept, then a choice" "aa.r"
+    (grammar ~with_capture:true)
+    ("Ok aa.r", 0)
+
+let test_review_frame_identity () =
+  let grammar wrap d () =
+    let block () =
+      context "block" (fun () ->
+          cut ();
+          let l =
+            many
+              (fun () ->
+                recover d
+                  ~sync:(fun () -> skip_while (fun c -> c <> 'b'))
+                  (fun () -> char 'b')
+                  (fun _ -> 'H')
+              )
+              ()
+          in
+          let c = any_char () in
+          String.of_seq (List.to_seq l) ^ String.make 1 c
+      )
+    in
+    let operand () =
+      let s = wrap block in
+      ignore (char 'a');
+      s
+    in
+    expression ~operand
+      [
+        [
+          prefix (fun () ->
+              ignore
+                (list d
+                   ~close:(fun () -> peek_char () = Some 'c')
+                   ~sync:(fun () -> skip_while (fun c -> c <> 'b'))
+                   (fun () -> char 'b')
+                   (fun _ -> 'H')
+                   ()
+                );
+              fun x -> "(P" ^ x ^ ")"
+          );
+        ];
+      ]
+      ()
+  in
+  let plain = ("Error at 2: expected 'a'", 0) in
+  expect ~consume:`Partial "a context as the operand" "bacaba"
+    (grammar (fun f -> f ()))
+    plain;
+  expect ~consume:`Partial "a context in a context as the operand" "bacaba"
+    (grammar (fun f -> context "x" f))
+    plain;
+  expect ~consume:`Partial "a context in recognize as the operand" "bacaba"
+    (grammar (fun f -> recognize f))
+    plain
+
+let test_review_loops () =
+  let runs = ref 0 in
+  let around body () =
+    context "c" (fun () ->
+        incr runs;
+        ignore (char '(');
+        cut ();
+        let v = body () in
+        ignore (char ')');
+        v
+    )
+  in
+  List.iter
+    (fun (name, body, valid, error, times) ->
+      List.iter
+        (fun (input, expected, n) ->
+          runs := 0;
+          let d = Diagnostics.create () in
+          let r = show (parse ~diagnostics:d input (around (body d))) in
+          Alcotest.(check (pair outcome int))
+            (Printf.sprintf "%s on %S: result and runs of the context" name
+               input
+            )
+            (expected, n)
+            ((r, Diagnostics.length d), !runs)
+        )
+        [ ("(a,a)", valid, 1); ("(a,b)", error, times) ]
+    )
+    (let elem d () =
+       recover d ~sync:ignore (fun () -> String.make 1 (char 'a')) (fun _ -> "H")
+     in
+     let comma () = ignore (char ',') in
+     let op () =
+       comma ();
+       fun x y -> x ^ y
+     in
+     [
+       ( "sep_by",
+         (fun d () -> String.concat "" (sep_by (elem d) comma ())),
+         ("Ok aa", 0),
+         ("Ok aH", 1),
+         3
+       );
+       ( "the steps of fold_left",
+         (fun d () -> fold_left (elem d) op ()),
+         ("Ok aa", 0),
+         ("Ok aH", 1),
+         3
+       );
+       ( "the steps of fold_right do not count",
+         (fun d () -> fold_right (elem d) op ()),
+         ("Ok aa", 0),
+         ("Ok aH", 1),
+         1
+       );
+     ]
+    )
+
+let test_review_undone_recovery () =
+  let block d () =
+    context "block" (fun () ->
+        ignore (char '{');
+        cut ();
+        ignore
+          (capture (fun () ->
+               ignore
+                 (recover d ~sync:ignore (fun () -> char 'x') (fun _ -> 'H'));
+               char 'z'
+           )
+          );
+        let l =
+          many
+            (fun () ->
+              recover d ~sync:to_block_end
+                (fun () ->
+                  let n = lower () in
+                  ignore (char ';');
+                  n
+                )
+                (fun _ -> "?")
+            )
+            ()
+        in
+        ignore (char '}');
+        "{" ^ String.concat "," l ^ "}"
+    )
+  in
+  expect "limit: a recovery that capture undid still decides the context" "{a;}"
+    block
+    ("Error at 4: expected name or '}'", 1)
+
+let test_review_bound () =
+  let count = ref 0 in
+  let family_v d k =
+    let rec level j () =
+      context "c" (fun () ->
+          cut ();
+          many
+            (fun () ->
+              or_
+                (fun () ->
+                  recover d ~sync:ignore
+                    (fun () ->
+                      if j = k then begin
+                        incr count;
+                        ignore (char 'a')
+                      end else begin
+                        ignore (level (j + 1) ());
+                        ignore (char ';')
+                      end
+                    )
+                    ignore
+                )
+                (fun () -> ())
+                ()
+            )
+            ()
+      )
+    in
+    fun () ->
+      ignore (level 1 ());
+      ignore (char 'z')
+  in
+  let family_e d k =
+    let guard () =
+      match peek_char () with Some ('a' | 'b') -> () | _ -> fail "stop"
+    in
+    let rec level j () =
+      context "c" (fun () ->
+          cut ();
+          many
+            (fun () ->
+              guard ();
+              recover d ~sync:ignore
+                (fun () ->
+                  if j = k then begin
+                    incr count;
+                    ignore (char 'a')
+                  end else begin
+                    ignore (level (j + 1) ());
+                    ignore (char ';')
+                  end
+                )
+                ignore
+            )
+            ()
+      )
+    in
+    fun () -> ignore (level 1 ())
+  in
+  List.iter
+    (fun (name, family, input, bound) ->
+      List.iter
+        (fun k ->
+          let d = Diagnostics.create () in
+          count := 0;
+          ignore (parse ~consume:`Partial ~diagnostics:d (input k) (family d k));
+          Alcotest.(check int)
+            (Printf.sprintf "%s, %d nested contexts" name k)
+            (bound k) !count
+        )
+        [ 1; 2; 4; 8; 20 ]
+    )
+    [
+      ("valid input", family_v, (fun _ -> "z"), fun _ -> 4);
+      ( "one error for each level",
+        family_e,
+        (fun k -> "ab" ^ String.make (k - 1) '!'),
+        fun k -> (4 * k) + 2
+      );
+    ]
+
+let test_review_bound_shapes () =
+  let at = Hashtbl.create 16 in
+  let rec value d () =
+    let p = position () in
+    Hashtbl.replace at p (1 + Option.value ~default:0 (Hashtbl.find_opt at p));
+    or_
+      (fun () ->
+        ignore (char '(');
+        let v = value d () in
+        ignore (char ')');
+        v
+      )
+      (fun () ->
+        recover d ~sync:ignore
+          (fun () -> String.make 1 (digit ()))
+          (fun _ -> "?")
+      )
+      ()
+  in
+  let rec nest d c () =
+    if c = 0 then begin
+      let v = value d () in
+      ignore (char ';');
+      v
+    end else
+      context "c" (fun () ->
+          ignore (char '[');
+          cut ();
+          let l = many (nest d (c - 1)) () in
+          ignore (char ']');
+          String.concat "" l
+      )
+  in
+  List.iter
+    (fun c ->
+      List.iter
+        (fun (closing, bound) ->
+          List.iter
+            (fun n ->
+              let input =
+                String.make c '[' ^ String.make n '(' ^ "x"
+                ^ ( if closing then
+                      String.make n ')'
+                    else
+                      ""
+                  )
+                ^ ";" ^ String.make c ']'
+              in
+              let d = Diagnostics.create () in
+              Hashtbl.reset at;
+              ignore
+                (parse ~consume:`Partial ~max_depth:max_int ~diagnostics:d input
+                   (nest d c)
+                );
+              Alcotest.(check int)
+                (Printf.sprintf "%d nested contexts, %d choices, %s" c n
+                   ( if closing then
+                       "the branch succeeds"
+                     else
+                       "the branch fails after the recovery"
+                   )
+                )
+                (bound c n)
+                (Option.value ~default:0 (Hashtbl.find_opt at (n + c)))
+            )
+            [ 1; 2; 5; 20 ]
+        )
+        [
+          (true, fun c d -> (2 * (d + c)) + 1);
+          (false, fun c d -> (3 * d) + 1 + c + (2 * c));
+        ]
+    )
+    [ 0; 1; 2; 3; 5 ];
+  let leaf d () =
+    recover d ~sync:ignore
+      (fun () ->
+        let p = position () in
+        Hashtbl.replace at p
+          (1 + Option.value ~default:0 (Hashtbl.find_opt at p));
+        char 'a'
+      )
+      (fun _ -> 'H')
+  in
+  let rec choices n p () =
+    if n = 0 then
+      p ()
+    else
+      or_ (choices (n - 1) p) (fun () -> char 'x') ()
+  in
+  let outside_capture d n () =
+    ignore
+      (choices n
+         (fun () ->
+           match
+             capture (fun () ->
+                 context "c" (fun () ->
+                     cut ();
+                     let l = many (leaf d) () in
+                     ignore (char '.');
+                     List.length l
+                 )
+             )
+           with
+           | Ok _ ->
+               'k'
+           | Error _ ->
+               fail "inner"
+         )
+         ()
+      )
+  in
+  List.iter
+    (fun n ->
+      let d = Diagnostics.create () in
+      Hashtbl.reset at;
+      ignore (parse ~consume:`Partial ~diagnostics:d "b." (outside_capture d n));
+      Alcotest.(check int)
+        (Printf.sprintf "%d choices outside a capture that holds the context" n)
+        ((3 * n) + 3)
+        (Hashtbl.fold (fun _ n m -> max n m) at 0)
+    )
+    [ 0; 1; 2; 4; 8 ]
+
+let test_review_rules () =
+  let to_end () =
+    skip_while (fun c -> c <> ';' && c <> '}' && c <> '.');
+    ignore (optional (fun () -> char ';') ())
+  in
+  let statement () =
+    let n = lower () in
+    ignore (char ';');
+    n
+  in
+  expect "a commit that reaches no frame outside keeps the barrier" "a;b;."
+    (fun d () ->
+      context "p" (fun () ->
+          cut ();
+          commit ();
+          let l =
+            many (fun () -> recover d ~sync:to_end statement (fun _ -> "?")) ()
+          in
+          ignore (char '.');
+          String.concat "," l
+      )
+    )
+    ("Ok a,b", 0);
+  expect "the clean run must read past the innermost loop" "(a@"
+    (fun d () ->
+      context "c" (fun () ->
+          cut ();
+          String.concat "|"
+            (many
+               (fun () ->
+                 ignore (char '(');
+                 String.concat ""
+                   (many
+                      (fun () ->
+                        recover d ~sync:ignore
+                          (fun () -> String.make 1 (char 'a'))
+                          (fun _ -> "?")
+                      )
+                      ()
+                   )
+               )
+               ()
+            )
+      )
+    )
+    ("Ok a?", 1);
+  let runs = ref 0 in
+  let d = Diagnostics.create () in
+  let r =
+    parse ~diagnostics:d "abaX" (fun () ->
+        context "c" (fun () ->
+            incr runs;
+            cut ();
+            String.concat ""
+              (many
+                 (fun () ->
+                   ignore (char 'a');
+                   commit ();
+                   String.make 1
+                     (recover d ~sync:ignore (fun () -> char 'b') (fun _ -> 'H'))
+                 )
+                 ()
+              )
+        )
+    )
+  in
+  Alcotest.(check (pair outcome int))
+    "a loop step that committed is not a barrier: the context runs once"
+    (("Ok bH", 1), 1)
+    ((show r, Diagnostics.length d), !runs);
+  expect "a warn before the loop is recorded once" "{a;}"
+    (fun d () ->
+      context "b" (fun () ->
+          ignore (char '{');
+          cut ();
+          warn d (Result.get_error (capture (fun () -> fail "w")));
+          let l =
+            many (fun () -> recover d ~sync:to_end statement (fun _ -> "?")) ()
+          in
+          ignore (char '}');
+          String.concat "," l
+      )
+    )
+    ("Ok a", 1);
+  let given = ref 0 in
+  let d = Diagnostics.create () in
+  let r =
+    parse ~diagnostics:d "{a;@;b;}" (fun () ->
+        context "b" (fun () ->
+            ignore (char '{');
+            cut ();
+            let l =
+              many
+                (fun () -> recover d ~sync:to_end statement (fun _ -> "?"))
+                ()
+            in
+            many_iter (fun () -> char '@') (fun _ -> incr given) ();
+            ignore (char '}');
+            String.concat "," l
+        )
+    )
+  in
+  Alcotest.(check (pair outcome int))
+    "a run that gave out a value does not run again"
+    (("Error at 4: expected '@' or '}', found ';'", 0), 1)
+    ((show r, Diagnostics.length d), !given);
+  let d = Diagnostics.create () in
+  let r =
+    parse ~consume:`Partial ~diagnostics:d "" (fun () ->
+        context "a" (fun () ->
+            cut ();
+            context "b" (fun () ->
+                cut ();
+                ignore
+                  (sep_by
+                     (fun () ->
+                       context "c" (fun () ->
+                           cut ();
+                           ignore
+                             (sep_by
+                                (fun () -> ignore (capture (fun () -> cut ())))
+                                (fun () ->
+                                  require d (fun () -> ignore (char 'b')) ignore
+                                )
+                                ()
+                             )
+                       )
+                     )
+                     (fun () -> many_iter (fun () -> consume "ab") ignore ())
+                     ()
+                  )
+            )
+        );
+        "done"
+    )
+  in
+  Alcotest.(check (pair string (list string)))
+    "the errors list what was tried before the context at the position"
+    ( "Ok done",
+      [
+        "expected 'b', found end of input";
+        "expected 'b' or \"ab\", found end of input";
+      ]
+    )
+    ( show r,
+      List.map
+        (fun (e : _ Diagnostics.entry) -> error_message e.value)
+        (Diagnostics.to_list d)
+    )
+
+type cg =
+  | C_chr of char
+  | C_any
+  | C_seq of cg list
+  | C_or of cg * cg
+  | C_opt of cg
+  | C_many of cg
+  | C_cut
+  | C_commit
+  | C_ctx of int * cg
+  | C_rec of cg
+  | C_req of cg
+
+type run = Value of string * int | Failed of int | Again
+
+let rec show_cg = function
+  | C_chr c ->
+      String.make 1 c
+  | C_any ->
+      "."
+  | C_seq l ->
+      "(" ^ String.concat " " (List.map show_cg l) ^ ")"
+  | C_or (a, b) ->
+      "or[" ^ show_cg a ^ " | " ^ show_cg b ^ "]"
+  | C_opt a ->
+      "opt[" ^ show_cg a ^ "]"
+  | C_many a ->
+      "many[" ^ show_cg a ^ "]"
+  | C_cut ->
+      "!"
+  | C_commit ->
+      "C"
+  | C_ctx (i, a) ->
+      Printf.sprintf "ctx%d[%s]" i (show_cg a)
+  | C_rec a ->
+      "rec[" ^ show_cg a ^ "]"
+  | C_req a ->
+      "req[" ^ show_cg a ^ "]"
+
+let gen_cg rs =
+  let ids = ref 0 in
+  let rec go depth =
+    let pick n = Random.State.int rs n in
+    if depth = 0 || pick 4 = 0 then
+      match pick 7 with
+      | 0 | 1 ->
+          C_chr 'a'
+      | 2 ->
+          C_chr 'b'
+      | 3 ->
+          C_chr ';'
+      | 4 ->
+          C_any
+      | 5 ->
+          C_cut
+      | _ ->
+          C_commit
+    else
+      match pick 9 with
+      | 0 | 1 ->
+          C_seq (List.init (2 + pick 2) (fun _ -> go (depth - 1)))
+      | 2 ->
+          C_or (go (depth - 1), go (depth - 1))
+      | 3 ->
+          C_opt (go (depth - 1))
+      | 4 | 5 ->
+          C_many (go (depth - 1))
+      | 6 ->
+          incr ids;
+          let id = !ids in
+          C_ctx
+            ( id,
+              C_seq
+                [
+                  ( if pick 3 = 0 then
+                      C_chr 'a'
+                    else
+                      C_cut
+                  );
+                  go (depth - 1);
+                ]
+            )
+      | 7 ->
+          C_rec (go (depth - 1))
+      | _ ->
+          C_req (go (depth - 1))
+  in
+  incr ids;
+  let id = !ids in
+  C_ctx (id, C_seq [ C_cut; go 4 ])
+
+let eval_cg log d g =
+  let sync () = skip_while (fun c -> c <> ';') in
+  let rec ev = function
+    | C_chr c ->
+        String.make 1 (char c)
+    | C_any ->
+        String.make 1 (any_char ())
+    | C_seq l ->
+        String.concat "" (List.map ev l)
+    | C_or (a, b) ->
+        or_ (fun () -> ev a) (fun () -> ev b) ()
+    | C_opt a ->
+        Option.value ~default:"-" (optional (fun () -> ev a) ())
+    | C_many a ->
+        "[" ^ String.concat "," (many (fun () -> ev a) ()) ^ "]"
+    | C_cut ->
+        cut ();
+        "!"
+    | C_commit ->
+        commit ();
+        "C"
+    | C_ctx (id, a) ->
+        context "c" (fun () ->
+            let start = position () in
+            match ev a with
+            | v ->
+                log := (id, start, Value (v, position ())) :: !log;
+                v
+            | exception e ->
+                let again =
+                  String.starts_with ~prefix:"Parseff.Undecided"
+                    (Printexc.to_string e)
+                in
+                log :=
+                  ( id,
+                    start,
+                    if again then
+                      Again
+                    else
+                      Failed (position ())
+                  )
+                  :: !log;
+                raise e
+        )
+    | C_rec a ->
+        recover d ~sync (fun () -> ev a) (fun _ -> "H")
+    | C_req a ->
+        require d (fun () -> ev a) (fun _ -> "M")
+  in
+  fun () -> ev g
+
+let show_run = function
+  | Value (v, stop) ->
+      Printf.sprintf "Ok %S at %d" v stop
+  | Failed pos ->
+      Printf.sprintf "failed at %d" pos
+  | Again ->
+      "runs again"
+
+let test_strict_run_is_plain () =
+  let rs = Random.State.make [| 1906 |] in
+  let compared = ref 0 in
+  for _ = 1 to 100_000 do
+    let g = gen_cg rs in
+    let input =
+      String.init (Random.State.int rs 9) (fun _ ->
+          "aab;;".[Random.State.int rs 5]
+      )
+    in
+    let plain_log = ref [] in
+    ignore
+      (parse ~consume:`Partial input
+         (eval_cg plain_log (Diagnostics.create ()) g)
+      );
+    let plain = Hashtbl.create 8 in
+    List.iter
+      (fun (id, start, r) -> Hashtbl.replace plain (id, start) r)
+      !plain_log;
+    let log = ref [] in
+    let d = Diagnostics.create () in
+    ignore (parse ~consume:`Partial ~diagnostics:d input (eval_cg log d g));
+    let rec check = function
+      | (id, start, Again) :: rest -> (
+          match List.find_opt (fun (i, s, _) -> i = id && s = start) rest with
+          | Some (_, _, r) -> (
+              match Hashtbl.find_opt plain (id, start) with
+              | Some p ->
+                  incr compared;
+                  if r <> p then
+                    Alcotest.failf
+                      "%s on %S: the context at %d, run without recovery: %s; \
+                       the parse without the collector: %s"
+                      (show_cg g) input start (show_run r) (show_run p);
+                  check rest
+              | None ->
+                  check rest
+            )
+          | None ->
+              check rest
+        )
+      | _ :: rest ->
+          check rest
+      | [] ->
+          ()
+    in
+    check (List.rev !log)
+  done;
+  if !compared < 1000 then
+    Alcotest.failf "only %d runs without recovery were compared" !compared
+
+let test_review_context_input () =
+  let input =
+    String.concat "" (List.init 40 (fun i -> Printf.sprintf "l%d\n" i))
+  in
+  let line () =
+    let s = take_while ~at_least:1 (fun c -> c <> '\n') in
+    ignore (char '\n');
+    s
+  in
+  let kept name body expected =
+    let d = Diagnostics.create () in
+    let r =
+      parse_source ~backtrack_window:16 ~diagnostics:d (chunk_source input 4)
+        (fun () -> context "file" body
+      )
+    in
+    let r =
+      match r with
+      | Error { kind = Backtrack_window_exceeded _; _ } ->
+          "window exceeded"
+      | r ->
+          show r
+    in
+    Alcotest.(check string) name expected r
+  in
+  kept "with the collector, a commit does not let the input of a context go"
+    (fun () ->
+      string_of_int
+        (List.length
+           (many
+              (fun () ->
+                let l = line () in
+                commit ();
+                l
+              )
+              ()
+           )
+        )
+    )
+    "window exceeded";
+  kept "with the collector, a cut does not let the input of a context go"
+    (fun () ->
+      string_of_int
+        (List.length
+           (many
+              (fun () ->
+                let l = line () in
+                cut ();
+                l
+              )
+              ()
+           )
+        )
+    )
+    "window exceeded";
+  kept "a value given out by many_iter lets the input go"
+    (fun () ->
+      let n = ref 0 in
+      many_iter line (fun _ -> incr n) ();
+      string_of_int !n
+    )
+    "Ok 40"
+
+let test_r2_seal () =
+  let block ~with_cut d () =
+    context "block" (fun () ->
+        if with_cut then cut ();
+        ignore
+          (many
+             (fun () ->
+               recover d ~sync:ignore (fun () -> char 'a') (fun _ -> 'H')
+             )
+             ()
+          );
+        commit ();
+        ignore (char '.');
+        "block"
+    )
+  in
+  let grammar ~with_cut d () =
+    or_
+      (fun () -> or_ (block ~with_cut d) (fun () -> "inner alternative") ())
+      (fun () ->
+        ignore (consume "ab");
+        "outer alternative"
+      )
+      ()
+  in
+  expect
+    "a context with cut that fails after a commit seals the choices outside"
+    "ab" (grammar ~with_cut:true)
+    ("Error at 1: expected '.'", 0);
+  expect "a context without cut seals nothing" "ab" (grammar ~with_cut:false)
+    ("Ok outer alternative", 0);
+  expect "the cut of a context that fails seals the choice outside" "ab"
+    (fun d () ->
+      or_
+        (fun () ->
+          context "block" (fun () ->
+              cut ();
+              ignore
+                (many
+                   (fun () ->
+                     recover d ~sync:ignore (fun () -> char 'a') (fun _ -> 'H')
+                   )
+                   ()
+                );
+              ignore (char '.');
+              "block"
+          )
+        )
+        (fun () ->
+          ignore (consume "ab");
+          "alternative"
+        )
+        ()
+    )
+    ("Error at 1: expected '.' or 'a'", 0);
+  expect ~consume:`Partial
+    "a context without cut that fails after a commit leaves an outer choice \
+     open"
+    "ab"
+    (fun d () ->
+      or_
+        (fun () ->
+          or_
+            (fun () ->
+              context "block" (fun () ->
+                  ignore
+                    (many
+                       (fun () ->
+                         recover d ~sync:ignore
+                           (fun () -> char 'a')
+                           (fun _ -> 'H')
+                       )
+                       ()
+                    );
+                  commit ();
+                  ignore (char '.');
+                  "block"
+              )
+            )
+            (fun () -> fail "inner")
+            ()
+        )
+        (fun () ->
+          String.make 1
+            (recover d ~sync:ignore (fun () -> char 'q') (fun _ -> 'Q'))
+        )
+        ()
+    )
+    ("Ok Q", 1)
+
+let test_r2_held () =
+  expect "the failure that a recover around the context holds" "b"
+    (fun d () ->
+      ignore (optional (fun () -> char 'x') ());
+      recover d ~sync:ignore
+        (fun () ->
+          context "c" (fun () ->
+              cut ();
+              ignore
+                (many
+                   (fun () -> require d (fun () -> char 'a') (fun _ -> 'M'))
+                   ()
+                );
+              if Diagnostics.length d = 0 then
+                ignore
+                  (optional
+                     (fun () ->
+                       commit ();
+                       char 'q'
+                     )
+                     ()
+                  )
+          )
+        )
+        ignore;
+      ignore (char 'z');
+      "z"
+    )
+    ("Error at 0: expected 'x' or 'z'", 1)
+
+let test_r2_limits () =
+  let grammar ~loop d () =
+    fold_right
+      (fun () ->
+        commit ();
+        "C"
+      )
+      (fun () ->
+        let t =
+          context "c" (fun () ->
+              cut ();
+              require d
+                (fun () ->
+                  if loop then
+                    ignore
+                      (many
+                         (fun () ->
+                           recover d
+                             ~sync:(fun () -> skip_while (fun c -> c <> 'b'))
+                             (fun () -> char 'a')
+                             (fun _ -> 'H')
+                         )
+                         ()
+                      );
+                  String.make 1 (any_char ())
+                )
+                (fun _ -> "M")
+          )
+        in
+        fun x y -> "{" ^ x ^ t ^ y ^ "}"
+      )
+      ()
+  in
+  expect ~consume:`Partial "limit: a step of fold_right that drops an insertion"
+    "bb" (grammar ~loop:false) ("Ok {Cb{CbC}}", 0);
+  expect ~consume:`Partial
+    "limit: the same step with a loop in a context that runs clean" "bb"
+    (grammar ~loop:true) ("Ok {Cb{CbC}}", 0)
+
+let test_r2_input () =
+  let input =
+    String.concat "" (List.init 40 (fun i -> Printf.sprintf "l%d\n" i))
+  in
+  let line () =
+    let s = take_while ~at_least:1 (fun c -> c <> '\n') in
+    ignore (char '\n');
+    s
+  in
+  let file () =
+    context "file" (fun () ->
+        commit ();
+        List.length (many line ())
+    )
+  in
+  let run p =
+    let d = Diagnostics.create () in
+    match
+      parse_source ~backtrack_window:16 ~diagnostics:d (chunk_source input 4) p
+    with
+    | Error { kind = Backtrack_window_exceeded _; _ } ->
+        "window exceeded"
+    | Ok n ->
+        "Ok " ^ string_of_int n
+    | Error e ->
+        error_message e
+  in
+  Alcotest.(check string)
+    "a commit that commits a choice outside lets the input of a context go"
+    "Ok 40"
+    (run (fun () -> match optional file () with Some n -> n | None -> -1));
+  Alcotest.(check string)
+    "with no choice outside, the commit does not" "window exceeded" (run file)
+
+let test_r2_bound () =
+  let count = ref 0 in
+  let at = Hashtbl.create 8 in
+  let hit () =
+    let p = position () in
+    let n = 1 + Option.value ~default:0 (Hashtbl.find_opt at p) in
+    Hashtbl.replace at p n;
+    if n > !count then count := n
+  in
+  let guard () =
+    match peek_char () with Some ('a' | 'b') -> () | _ -> fail "stop"
+  in
+  let leaf_or_inner level j k () =
+    if j = k then begin
+      hit ();
+      ignore (char 'a')
+    end else begin
+      ignore (level (j + 1) ());
+      ignore (char ';')
+    end
+  in
+  let v d k =
+    let rec level j () =
+      context "c" (fun () ->
+          cut ();
+          many
+            (fun () ->
+              or_
+                (fun () ->
+                  recover d ~sync:ignore (leaf_or_inner level j k) ignore
+                )
+                ignore ()
+            )
+            ()
+      )
+    in
+    fun () ->
+      ignore (level 1 ());
+      ignore (char 'z')
+  in
+  let e d k =
+    let rec level j () =
+      context "c" (fun () ->
+          cut ();
+          many
+            (fun () ->
+              guard ();
+              recover d ~sync:ignore (leaf_or_inner level j k) ignore
+            )
+            ()
+      )
+    in
+    fun () -> ignore (level 1 ())
+  in
+  let e2 d k =
+    let rec level j () =
+      context "c" (fun () ->
+          cut ();
+          many
+            (fun () ->
+              guard ();
+              or_
+                (fun () ->
+                  recover d ~sync:ignore (leaf_or_inner level j k) ignore
+                )
+                (fun () -> ignore (char 'x'))
+                ()
+            )
+            ()
+      )
+    in
+    fun () -> ignore (level 1 ())
+  in
+  let e3 d k =
+    let rec level j () =
+      context "c" (fun () ->
+          cut ();
+          many
+            (fun () ->
+              guard ();
+              recover d ~sync:ignore
+                (or_ (leaf_or_inner level j k) (fun () -> ignore (char 'x')))
+                ignore
+            )
+            ()
+      )
+    in
+    fun () -> ignore (level 1 ())
+  in
+  let w d k =
+    let rec level j () =
+      context "c" (fun () ->
+          if j < k then level (j + 1) ();
+          cut ();
+          ignore
+            (many
+               (fun () ->
+                 or_
+                   (fun () ->
+                     recover d ~sync:ignore
+                       (fun () ->
+                         if j = k then hit ();
+                         ignore (char 'a')
+                       )
+                       ignore
+                   )
+                   ignore ()
+               )
+               ()
+            )
+      )
+    in
+    fun () ->
+      level 1 ();
+      ignore (char 'z')
+  in
+  let w2 d k =
+    let rec level j () =
+      context "c" (fun () ->
+          if j < k then level (j + 1) ();
+          cut ();
+          ignore
+            (many
+               (fun () ->
+                 if j = k then hit ();
+                 ignore (char 'a')
+               )
+               ()
+            );
+          ignore
+            (many
+               (fun () ->
+                 recover d ~sync:ignore (fun () -> ignore (char 'b')) ignore
+               )
+               ()
+            );
+          ignore (optional (fun () -> char 'q') ())
+      )
+    in
+    fun () ->
+      level 1 ();
+      ignore (char 'z')
+  in
+  let bound ~d ~c ~l = (3 * (d + c)) + l + 2 in
+  List.iter
+    (fun (name, family, input, exact, dcl) ->
+      List.iter
+        (fun k ->
+          let errors = Diagnostics.create () in
+          count := 0;
+          Hashtbl.reset at;
+          ignore
+            (parse ~consume:`Partial ~diagnostics:errors (input k)
+               (family errors k)
+            );
+          let d, c, l = dcl k in
+          let label = Printf.sprintf "%s, %d nested contexts" name k in
+          Alcotest.(check int) label (exact k) !count;
+          if !count > bound ~d ~c ~l then
+            Alcotest.failf "%s: %d runs, more than 3(d + c) + l + 2 = %d" label
+              !count (bound ~d ~c ~l)
+        )
+        [ 1; 2; 3; 4; 8; 20 ]
+    )
+    [
+      ( "V: a choice, a loop and a recovery at each level, valid input",
+        v,
+        (fun _ -> "z"),
+        (fun _ -> 4),
+        fun k -> (k, k, k)
+      );
+      ( "E: a loop and a recovery at each level, one error for each",
+        e,
+        (fun k -> "ab" ^ String.make (k - 1) '!'),
+        (fun k -> (2 * k) + 1),
+        fun k -> (0, k, k)
+      );
+      ( "E2: the recovery in a choice",
+        e2,
+        (fun k -> "ab" ^ String.make (k - 1) '!'),
+        (fun k -> (4 * k) + 1),
+        fun k -> (k, k, k)
+      );
+      ( "E3: the choice in the recovery",
+        e3,
+        (fun k -> "ab" ^ String.make (k - 1) '!'),
+        (fun k -> (5 * k) - 2),
+        fun k -> (k, k, k)
+      );
+      ( "W: the inner context before the cut",
+        w,
+        (fun _ -> "z"),
+        (fun k -> (2 * k) + 2),
+        fun k -> (k, k, k)
+      );
+      ( "W2: the inner context before the cut, two loops",
+        w2,
+        (fun _ -> "z"),
+        (fun k -> (2 * k) + 1),
+        fun k -> (0, k, 2 * k)
+      );
+    ];
+  let calls = ref 0 in
+  let item d =
+    let rec item () =
+      rec_ (fun () ->
+          context "item" (fun () ->
+              incr calls;
+              ( match peek_char () with
+              | Some '(' ->
+                  ignore (char '(');
+                  item ();
+                  ignore (char ')')
+              | _ ->
+                  ignore (char 'x')
+              );
+              cut ();
+              ignore
+                (many
+                   (fun () ->
+                     or_
+                       (fun () ->
+                         recover d ~sync:ignore
+                           (fun () -> char 'a')
+                           (fun _ -> 'H')
+                       )
+                       (fun () -> 'e')
+                       ()
+                   )
+                   ()
+                )
+          )
+      )
+    in
+    item
+  in
+  let k = 22 in
+  let input = String.make k '(' ^ "x" ^ String.make k ')' in
+  let d = Diagnostics.create () in
+  let t = Sys.time () in
+  let r = parse ~diagnostics:d input (item d) in
+  let time = Sys.time () -. t in
+  Alcotest.(check (pair bool int))
+    "a recursive item 22 deep: Ok, and calls of item"
+    (true, (2 * k) + 2)
+    (Result.is_ok r, !calls);
+  if time > 1.0 then
+    Alcotest.failf "a recursive item 22 deep took %.2f s, more than 1 s" time
+
+let test_r3_seal () =
+  expect "a context without cut whose inner context with cut fails" "ab"
+    (fun d () ->
+      or_
+        (fun () ->
+          or_
+            (fun () ->
+              context "outer" (fun () ->
+                  ignore
+                    (many
+                       (fun () ->
+                         recover d ~sync:ignore
+                           (fun () -> char 'a')
+                           (fun _ -> 'H')
+                       )
+                       ()
+                    );
+                  commit ();
+                  context "inner" (fun () ->
+                      cut ();
+                      ignore (char '.')
+                  );
+                  "block"
+              )
+            )
+            (fun () -> "inner alternative")
+            ()
+        )
+        (fun () ->
+          ignore (consume "ab");
+          "outer alternative"
+        )
+        ()
+    )
+    ("Error at 1: expected '.'", 0);
+  expect ~consume:`Partial
+    "an inner context with cut also seals the loops outside" "ab"
+    (fun d () ->
+      let item () =
+        context "item" (fun () ->
+            ignore
+              (many
+                 (fun () ->
+                   recover d ~sync:ignore (fun () -> char 'a') (fun _ -> 'H')
+                 )
+                 ()
+              );
+            commit ();
+            context "tail" (fun () ->
+                cut ();
+                ignore (char '.')
+            )
+        )
+      in
+      let rows = many (fun () -> many item ()) () in
+      Printf.sprintf "%d rows, stopped at %d" (List.length rows) (position ())
+    )
+    ("Error at 1: expected '.'", 0)
+
+let test_r3_bound () =
+  let count = ref 0 in
+  let h d k =
+    let rec level j () =
+      context "c" (fun () ->
+          ignore
+            (capture (fun () ->
+                 ignore (require d (fun () -> char 'x') (fun _ -> 'M'));
+                 if j < k then
+                   level (j + 1) ()
+                 else
+                   incr count;
+                 fail "no"
+             )
+            );
+          ignore
+            (many (fun () -> require d (fun () -> char 'q') (fun _ -> 'M')) ())
+      )
+    in
+    level 1
+  in
+  List.iter
+    (fun k ->
+      let d = Diagnostics.create () in
+      count := 0;
+      let t = Sys.time () in
+      ignore (parse ~consume:`Partial ~diagnostics:d "z" (h d k));
+      let time = Sys.time () -. t in
+      Alcotest.(check int)
+        (Printf.sprintf "%d contexts whose capture drops an error" k)
+        1 !count;
+      if time > 1.0 then
+        Alcotest.failf "%d contexts whose capture drops an error: %.2f s" k time
+    )
+    [ 1; 2; 4; 8; 20 ];
+  let calls = ref 0 in
+  let item d =
+    let rec item () =
+      rec_ (fun () ->
+          context "item" (fun () ->
+              incr calls;
+              ignore
+                (capture (fun () ->
+                     ignore (require d (fun () -> char ':') (fun _ -> ':'));
+                     ignore (char '(');
+                     item ();
+                     ignore (char ')');
+                     ignore (char '!')
+                 )
+                );
+              ignore
+                (many
+                   (fun () -> require d (fun () -> char 'q') (fun _ -> 'q'))
+                   ()
+                )
+          )
+      )
+    in
+    item
+  in
+  let k = 22 in
+  let input = String.make k '(' ^ String.make k ')' in
+  let d = Diagnostics.create () in
+  let t = Sys.time () in
+  ignore (parse ~consume:`Partial ~diagnostics:d input (item d));
+  let time = Sys.time () -. t in
+  Alcotest.(check int) "a recursive item 22 deep inside captures" (k + 1) !calls;
+  if time > 1.0 then
+    Alcotest.failf "a recursive item 22 deep inside captures took %.2f s" time
+
+let test_r3_caught () =
+  let x d () = require d (fun () -> String.make 1 (char 'x')) (fun _ -> "M") in
+  let wrap ~ctx f =
+    if ctx then
+      context "c" (fun () ->
+          cut ();
+          f ()
+      )
+    else
+      f ()
+  in
+  let right () =
+    ignore (consume "ab");
+    "right"
+  in
+  let shapes =
+    [
+      ( "a capture between",
+        fun ~ctx d () ->
+          or_
+            (fun () ->
+              wrap ~ctx (fun () ->
+                  let v =
+                    match capture (x d) with
+                    | Ok v ->
+                        "ok " ^ v
+                    | Error _ ->
+                        "err"
+                  in
+                  ignore (consume "ab");
+                  "left(" ^ v ^ ")"
+              )
+            )
+            right ()
+      );
+      ( "a loop between, the context reads past it",
+        fun ~ctx d () ->
+          or_
+            (fun () ->
+              wrap ~ctx (fun () ->
+                  let l = many (x d) () in
+                  ignore (consume "ab");
+                  "left[" ^ String.concat "," l ^ "]"
+              )
+            )
+            right ()
+      );
+      ( "a loop between, the context ends at the loop stop",
+        fun ~ctx d () ->
+          or_
+            (fun () ->
+              let l = wrap ~ctx (fun () -> many (x d) ()) in
+              ignore (consume "ab");
+              "left[" ^ String.concat "," l ^ "]"
+            )
+            right ()
+      );
+      ( "an optional between",
+        fun ~ctx d () ->
+          or_
+            (fun () ->
+              wrap ~ctx (fun () ->
+                  let v =
+                    match optional (x d) () with
+                    | Some v ->
+                        "some " ^ v
+                    | None ->
+                        "none"
+                  in
+                  ignore (consume "ab");
+                  "left(" ^ v ^ ")"
+              )
+            )
+            right ()
+      );
+    ]
+  in
+  List.iter
+    (fun (name, g) ->
+      List.iter
+        (fun ctx ->
+          let plain = show (parse "ab" (g ~ctx (Diagnostics.create ()))) in
+          expect
+            (Printf.sprintf "%s%s" name
+               ( if ctx then
+                   ", in a context with cut"
+                 else
+                   ""
+               )
+            )
+            "ab" (g ~ctx) (plain, 0)
+        )
+        [ false; true ]
+    )
+    shapes
+
 type sync = Nothing | Skip_to of char
 
 type g =
@@ -2310,6 +4245,24 @@ let test_sound_cases () =
     (fun (g, input) -> sound g input)
     [
       (List (Seq (Chr 'b', Chr 'a'), true, true, None), "bab");
+      ( Ctx
+          (List
+             ( Or
+                 ( Guard
+                     (Seq
+                        ( Require (Chr 'a'),
+                          Recover (false, Chr 'b', Skip_to ',')
+                        )
+                     ),
+                   Seq (Recover (false, Chr 'a', Skip_to 'a'), Seq (Cut, Eps))
+                 ),
+               false,
+               true,
+               Some ']'
+             )
+          ),
+        "ba[ba"
+      );
       ( Seq
           ( List
               ( List
@@ -2692,6 +4645,58 @@ let () =
             test_undecided_steps;
           Alcotest.test_case "a step that recovered is kept" `Quick
             test_zero_width_steps;
+        ]
+      );
+      ( "context barrier",
+        [
+          Alcotest.test_case "a loop in a context after cut" `Quick
+            test_context_loop;
+          Alcotest.test_case "commit, cut and nested contexts" `Quick
+            test_context_seals;
+          Alcotest.test_case "limits" `Quick test_context_limits;
+          Alcotest.test_case "a stream keeps the input of the context" `Quick
+            test_context_window;
+          Alcotest.test_case "the bound on runs" `Quick test_context_bound;
+        ]
+      );
+      ( "context barrier, review",
+        [
+          Alcotest.test_case "nested blocks" `Quick test_review_nested_blocks;
+          Alcotest.test_case "inner contexts with cut" `Quick
+            test_review_inner_contexts;
+          Alcotest.test_case "a choice after a clean run" `Quick
+            test_review_recovered_choice;
+          Alcotest.test_case "frame identity" `Quick test_review_frame_identity;
+          Alcotest.test_case "which loops count" `Quick test_review_loops;
+          Alcotest.test_case "an undone recovery keeps the barrier" `Quick
+            test_review_undone_recovery;
+          Alcotest.test_case "the bound in nested contexts" `Quick
+            test_review_bound;
+          Alcotest.test_case "the bound in nested contexts with choices" `Quick
+            test_review_bound_shapes;
+          Alcotest.test_case "commit, read past, iter, warn, furthest failure"
+            `Quick test_review_rules;
+          Alcotest.test_case "a run without recovery is the plain parse" `Quick
+            test_strict_run_is_plain;
+          Alcotest.test_case "commit and cut keep the input of a context" `Quick
+            test_review_context_input;
+        ]
+      );
+      ( "context barrier, round 2",
+        [
+          Alcotest.test_case "the seal of a context that does not run again"
+            `Quick test_r2_seal;
+          Alcotest.test_case "the failure a recover holds" `Quick test_r2_held;
+          Alcotest.test_case "limits" `Quick test_r2_limits;
+          Alcotest.test_case "a commit lets the input of a context go" `Quick
+            test_r2_input;
+          Alcotest.test_case "the bound" `Quick test_r2_bound;
+          Alcotest.test_case "an inner cut seals what is outside" `Quick
+            test_r3_seal;
+          Alcotest.test_case "a recovery that is undone keeps the bound" `Quick
+            test_r3_bound;
+          Alcotest.test_case "a capture or loop between catches the failure"
+            `Quick test_r3_caught;
         ]
       );
       ( "random grammars",

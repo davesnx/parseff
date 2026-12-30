@@ -297,11 +297,43 @@ x = 1
 - : (string, Parseff.error) result * int = (Ok "ac", 0)
 ```
 
-A `commit` or `cut` before the recovery decides the construct, as without the collector, and so does a `cut` in a `context` around the recovery, and so does an earlier recovery in the same branch, also one that a loop body or a `capture` undid later (a case of the loop limit below). Thus `optional (fun () -> recover ...)` never recovers. To keep the errors of a branch, recover after the token that selects it, then `commit`. When the run without recovery reaches past the construct with a `commit` or `cut`, or gives out a value of a `*_iter` function, the construct does not run once more: it fails as without the collector.
+A `commit` or `cut` before the recovery decides the construct, as without the collector, and so does a `cut` in a `context` around the recovery, unless a `capture`, `look_ahead`, `peek_with` or a loop step that no `commit` or `cut` decided lies between the recovery and that context: that frame catches the failure first, so the context does not fail and the construct stays open. So does an earlier recovery in the same branch, which can be one that a loop body or a `capture` undid later (a case of the loop limit below). Thus `optional (fun () -> recover ...)` never recovers. To keep the errors of a branch, recover after the token that selects it, then `commit`. When the run without recovery reaches past the construct with a `commit` or `cut`, or gives out a value of a `*_iter` function, the construct does not run once more: it fails as without the collector.
 
-A parser call inside `d` open choices around one error runs at most `2d + 1` times, or `3d + 1` times when the branch fails after its recovery and runs again without it. While a construct runs without recovery, `parse_source` keeps its input from the start of the construct, so recovery can need a larger `~backtrack_window`. With `~trace`, a branch that runs again gives its events again. Do not wrap a recovery function in `try ... with _`: the decision travels as an exception, as a failure does.
+A parser call inside `d` open choices around one error runs at most `2d + 1` times, or `3d + 1 + l` times when the branch fails after its recovery and runs again without it, where `l` is the number of loops around the recovery that run their step again. A `context` that runs again for a loop, as below, counts as one more such construct. With `d` choices, `c` contexts and `l` loops around one error, a call runs at most `3(d + c) + l + 2` times: a construct can run again from the moment it starts, so the outermost one always runs again first, and inside its run with recovery each inner one runs again at most once. For example, `c` nested contexts with a loop each give `2(d + c) + 1` runs, or `3d + 1 + l + 2c` when the branch fails after its recovery. The whole parse does at most quadratic work. While a construct runs without recovery, `parse_source` keeps its input from the start of the construct, so recovery can need a larger `~backtrack_window`. With the collector, `parse_source` also keeps the input of each `context` from its start until the context ends. A `commit` that commits a choice outside the context, or a value given out by a `*_iter` function, lets it go; a `cut`, or a commit that stays inside the context, does not. A long context can thus fail with `Backtrack_window_exceeded` where the parse without the collector succeeds. With `~trace`, a branch that runs again gives its events again. Do not wrap a recovery function in `try ... with _`: the decision travels as an exception, as a failure does.
 
-**The end of a loop is not an alternative.** `many` stops where its element fails, and whether the input after the loop parses is not known there. Use `list` with `~close`. The same holds for a step of a fold after the first element, a recovery function in an operator parser, `capture`, which returns `Error e` where the parse without the collector fails, and an operand after an infix operator: the other operators are not tried first. With `+` and `++` on one level, `"1++"` reads as `1 + hole` with the collector; make each operator token take the longest match.
+**The end of a loop is not an alternative.** `many` stops where its element fails, and whether the input after the loop parses is not known there. Inside `many`, `recover` can recover at the token after the loop and skip it. Use `list` with `~close`.
+
+With the collector, any `context` that holds such a loop is a limit to this, with or without `cut`. Here a loop is the loop of `many`, `sep_by`, `end_by`, `many_iter`, `sep_by_iter`, the steps of `fold_left`, and the operator loop of `precedence` and `expression`; `list` and `fold_right` do not count. Such a context is one more construct that can run again: when a recovery function is about to record an error inside such a loop inside a context, the outermost construct that can run again, a choice or such a context, runs first, from its start without recovery. A context in which a recovery happened does not run again, also when a loop body or a `capture` undid that recovery, as for a choice. A `context` with `cut` that fails inside it during that run seals only what is inside the context. If that run succeeds and reads past the start of the failing iteration of the innermost loop around the recovery, the parse goes on with it and records nothing: the context parsed as without the collector. Otherwise the context runs once more with recovery, and the loop limit holds: for example when the context ends where the loop stops. `cut` still decides what is outside: when the context called it, or a `context` with `cut` inside it failed, and the context fails, the choices and loops outside are sealed, as without the collector. The context does not run once more when the run without recovery reached past it with a `commit`, or gave out a value of a `*_iter` function; then it fails as without the collector, and seals in the same two cases. As a consequence, an error after a context that parses without recovery is not recovered inside it: when the run without recovery reads past the loop, for example with an optional token after it, and the error comes after the context, the parse fails there with no error recorded. Here the `}` stays with the block, without `cut`:
+
+```ocaml
+# let errors = Parseff.Diagnostics.create () in
+  let statement () =
+    let n =
+      Parseff.take_while ~at_least:1 ~label:"name" (fun c ->
+          c >= 'a' && c <= 'z')
+    in
+    let _ = Parseff.char ';' in
+    n
+  in
+  let block () =
+    Parseff.context "block" (fun () ->
+        let _ = Parseff.char '{' in
+        let l =
+          Parseff.many
+            (fun () ->
+              Parseff.recover errors ~sync:(fun () -> ()) statement
+                (fun _ -> "hole"))
+            ()
+        in
+        let _ = Parseff.char '}' in
+        l)
+  in
+  let r = Parseff.parse ~diagnostics:errors "{a;b;}" block in
+  (r, Parseff.Diagnostics.length errors);;
+- : (string list, Parseff.error) result * int = (Ok ["a"; "b"], 0)
+```
+
+The same holds for a step of a fold after the first element, a recovery function in an operator parser, `capture`, which returns `Error e` where the parse without the collector fails, and an operand after an infix operator: the other operators are not tried first. With `+` and `++` on one level, `"1++"` reads as `1 + hole` with the collector; make each operator token take the longest match.
 
 **A branch that recovers and then fails runs again without recovery.** When a branch of `or_`, `one_of` or `optional`, a step of a repetition or a fold, or an operand of `precedence` or `expression` recovers and then fails, the construct removes the errors recorded in it, runs it again without recovery, and goes on as without the collector: the next alternative runs, or the repetition ends. Inside `look_ahead` and `peek_with`, the recovery functions do not recover.
 

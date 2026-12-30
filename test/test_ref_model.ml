@@ -201,7 +201,11 @@ let rec run env = function
         (fun _ -> ());
       check env "after recover"
   | Context a ->
-      context "context" (fun () -> run env a)
+      let s = save env in
+      context "context" (fun () ->
+          restore env s;
+          run env a
+      )
 
 let generate rs =
   let int n = Random.State.int rs n in
@@ -325,9 +329,47 @@ let test_seed seed () =
   done;
   Alcotest.(check bool) "the programs compared cells" true (!checks > programs)
 
+let test_context_rerun () =
+  let r = Ref.create 0 in
+  let set_in_run_without_recovery = ref 0 in
+  let observed = ref (-1) in
+  let statement () =
+    ignore (char 'a');
+    ignore (char ';')
+  in
+  let sync () =
+    skip_while (fun c -> c <> ';' && c <> '}');
+    ignore (optional (fun () -> char ';') ())
+  in
+  let errors = Diagnostics.create () in
+  let block () =
+    context "block" (fun () ->
+        ignore (char '{');
+        cut ();
+        ignore (many (fun () -> recover errors ~sync statement ignore) ());
+        if peek_char () = Some '@' then begin
+          incr set_in_run_without_recovery;
+          Ref.set r 99
+        end;
+        observed := Ref.get r;
+        ignore (char '}')
+    )
+  in
+  ignore (parse ~diagnostics:errors "{a;@;}" block);
+  Alcotest.(check int)
+    "the run without recovery set the cell once" 1
+    !set_in_run_without_recovery;
+  Alcotest.(check int)
+    "the context ran again and the set was undone" 0 !observed
+
 let () =
   Alcotest.run "Ref model"
     [
+      ( "a context that runs again",
+        [
+          Alcotest.test_case "undoes its Ref changes" `Quick test_context_rerun;
+        ]
+      );
       ( "rollback matches a model that copies every cell at each frame",
         List.map
           (fun seed ->

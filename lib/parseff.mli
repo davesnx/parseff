@@ -1001,23 +1001,42 @@ val recover :
     fails as without the collector. A {!commit} or {!cut} that reached the
     construct before the recovery decides it, as without the collector, and so
     does a {!cut} in a {!context} that encloses the recovery but not the
-    construct, as the failing context would seal the construct. A choice in
-    which a recovery already happened is decided too: while that recovery is
-    still part of the parse, the parse without the collector fails in that
-    branch. A recovery that a loop body or a {!capture} undid still decides the
-    choice; this is a case of the loop limit below. Thus
+    construct, as the failing context would seal the construct, unless a frame
+    between the recovery and that context catches the failure first: a
+    {!capture}, {!look_ahead} or {!peek_with}, or a loop step that no {!commit}
+    or {!cut} decided. Then the context does not fail, and the construct stays
+    open. A choice in which a recovery already happened is decided too: while
+    that recovery is still part of the parse, the parse without the collector
+    fails in that branch. A recovery that a loop body or a {!capture} undid can
+    still decide the choice; this is a case of the loop limit below. Thus
     [optional (fun () -> recover ...)] never recovers.
 
     Each open choice around the recovery runs its branch once without recovery
     and once more with it, so a parser call inside [d] such choices around one
     error runs at most [2d + 1] times. When a branch then fails after its
     recovery and runs again without it, as described below, the bound is
-    [3d + 1]. The whole parse does at most quadratic work in [d]. While a
-    construct runs without recovery, {!parse_source} keeps the input from the
-    start of the construct, so a recovery inside a long construct can need a
-    larger [~backtrack_window] than the parse without the collector. With
-    [~trace], a branch that runs again gives its events again, also on valid
-    input.
+    [3d + 1 + l], where [l] is the number of loops around the recovery that run
+    their step again in the same way. A {!context} that runs again for a loop,
+    as described below, counts as one more such construct. With [d] choices, [c]
+    contexts and [l] loops around one error, a parser call runs at most
+    [3(d + c) + l + 2] times: a construct can run again from the moment it
+    starts, so the outermost one always runs again first, and inside its run
+    with recovery each inner one runs again at most once; the runs add up along
+    the nesting instead of multiplying. For example, [c] nested contexts with a
+    loop each give [2(d + c) + 1] runs, or [3d + 1 + l + 2c] when the branch
+    fails after its recovery, and [d] choices outside a {!capture} that holds
+    such a context give [3d + 3]. The whole parse does at most quadratic work.
+    While a construct runs without recovery, {!parse_source} keeps the input
+    from the start of the construct, so a recovery inside a long construct can
+    need a larger [~backtrack_window] than the parse without the collector. With
+    the collector, {!parse_source} also keeps the input of each {!context} from
+    its start until the context ends. A {!commit} that commits a choice outside
+    the context, or a value given out by a [*_iter] function such as
+    {!many_iter}, lets it go; a {!cut}, or a commit that stays inside the
+    context, does not. A long context can thus fail with
+    [Backtrack_window_exceeded] where the parse without the collector succeeds.
+    With [~trace], a branch that runs again gives its events again, also on
+    valid input.
 
     The decision travels as an exception through the parsers of the branch, as a
     failure does. A [try ... with _] around a recovery function catches it and
@@ -1038,17 +1057,47 @@ val recover :
 
     The end of a loop is not an alternative: {!many} stops where its element
     fails, and whether the input after the loop parses is not known there. In
-    [many (fun () -> recover errors ~sync statement hole)], [recover] also
-    recovers at the token after the last statement, such as the [}] of a block,
-    and [sync] or the forced progress skips it. Use {!list} with [~close] for a
-    loop, or make the loop stop at that token before [recover] runs. The same
-    holds for a step of a fold after the first element, a {!capture}, which
-    returns [Error e] where the parse without the collector fails, a recovery
-    function in an operator parser of {!precedence} or {!expression}, and an
-    operand after an infix operator: the other operators of the table are not
-    tried before the operand recovers. With [+] and [++] on one level,
-    {!expression} reads ["1++"] as [1 + hole] with the collector. Make an
-    operator token take the longest match, so that [+] fails before [++].
+    [many (fun () -> recover errors ~sync statement hole)], [recover] can also
+    recover at the token after the last statement, such as the [}] of a block,
+    and [sync] or the forced progress can skip it. With the collector, any
+    {!context} that holds such a loop is a limit to this, with or without
+    {!cut}. Here a loop is the loop of {!many}, {!sep_by}, {!end_by},
+    {!many_iter}, {!sep_by_iter}, the steps of {!fold_left}, and the operator
+    loop of {!precedence} and {!expression}; {!list} and {!fold_right} do not
+    count. Such a context is one more construct that can run again: when a
+    recovery function is about to record an error inside such a loop inside a
+    context, the outermost construct that can run again, a choice as described
+    above or such a context, runs first. A context in which a recovery happened
+    does not run again, also when a loop body or a {!capture} undid that
+    recovery, as for a choice. The context runs again from its start without
+    recovery; during that run, a {!context} with {!cut} inside it that fails
+    seals only what is inside the context. If that run succeeds and reads past
+    the start of the failing iteration of the innermost loop around the
+    recovery, the parse goes on with it and nothing is recorded: the context
+    parsed as without the collector. Otherwise the context runs once more with
+    recovery, the error is recorded there, and the loop limit holds: for example
+    when the context ends where the loop stops. {!cut} still decides what is
+    outside: when the context called it, or a {!context} with {!cut} inside it
+    failed, and the context fails, the choices and loops outside are sealed, as
+    without the collector. The context does not run once more when the run
+    without recovery reached past it with a {!commit}, or gave out a value of a
+    [*_iter] function: then that run fails as without the collector, and the
+    choices and loops outside are sealed in the same two cases. As a
+    consequence, an error after a context that parses without recovery is not
+    recovered inside the context: in
+    [context "program" (fun () -> let l = many statement () in ignore (optional
+     (fun () -> char '@') ()); l)] with a [recover] around each statement, the
+    run without recovery reads ["a;@"] of ["a;@;b;"] and succeeds, so the parse
+    fails at the [;] after the context, where a recovery in the loop would have
+    skipped ["@;"]. Use {!list} with [~close] for a loop, or make the loop stop
+    at that token before [recover] runs. The same holds for a step of a fold
+    after the first element, a {!capture}, which returns [Error e] where the
+    parse without the collector fails, a recovery function in an operator parser
+    of {!precedence} or {!expression}, and an operand after an infix operator:
+    the other operators of the table are not tried before the operand recovers.
+    With [+] and [++] on one level, {!expression} reads ["1++"] as [1 + hole]
+    with the collector. Make an operator token take the longest match, so that
+    [+] fails before [++].
 
     A {!commit} or {!cut} in [parser] reaches the frames outside [recover], as
     without the collector, and [recover] still goes back to its start when it
