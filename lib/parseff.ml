@@ -293,24 +293,18 @@ module State = struct
 
   type slot = { owner : int; state : t }
 
-  let cache : slot ref = ref { owner = -1; state = none }
+  let cache : slot ref = ref { owner = min_int; state = none }
 
   let[@inline always] install (t : t) =
     let owner = (Domain.self () :> int) in
     let slot = !cache in
     if not (slot.owner = owner && slot.state == t) then begin
       Domain.DLS.set key t;
-      cache := { owner; state = t }
-    end
-
-  let[@inline always] current () =
-    let slot = !cache in
-    if slot.owner = (Domain.self () :> int) then
-      slot.state
-    else begin
-      let t = Domain.DLS.get key in
-      cache := { owner = (Domain.self () :> int); state = t };
-      t
+      cache :=
+        if t == none then
+          { owner = lnot owner; state = none }
+        else
+          { owner; state = t }
     end
 
   let leave (t : t) (previous : t) =
@@ -323,7 +317,16 @@ module State = struct
       )
 
   let enter (t : t) =
-    let previous = current () in
+    let owner = (Domain.self () :> int) in
+    let slot = !cache in
+    let previous =
+      if slot.owner = owner then
+        slot.state
+      else if slot.owner = lnot owner then
+        none
+      else
+        Domain.DLS.get key
+    in
     install t;
     t.active <- true;
     previous
@@ -435,10 +438,18 @@ let () =
         None
     )
 
-let[@inline always] get_state () =
-  let st = State.current () in
+let[@inline never] get_state_slow () =
+  let st = Domain.DLS.get State.key in
   if st == State.none then raise Not_in_parse_context;
+  State.cache := { owner = (Domain.self () :> int); state = st };
   st
+
+let[@inline always] get_state () =
+  let slot = !State.cache in
+  if slot.owner = (Domain.self () :> int) then
+    slot.state
+  else
+    get_state_slow ()
 
 let create_line_index () =
   let starts = Array.make 64 0 in
@@ -1539,8 +1550,7 @@ let take n =
     handle_take st n
   end
 
-let or_ left right () =
-  let st = get_state () in
+let[@inline] or_with st left right =
   let frame = State.push_rewind_frame st frame_choice in
   match left () with
   | v ->
@@ -1567,6 +1577,8 @@ let or_ left right () =
   | exception exn ->
       State.pop_rewind_frame st frame;
       raise exn
+
+let or_ left right () = or_with (get_state ()) left right
 
 let[@inline never] far_merge st saved =
   let t = st.far in
@@ -1941,17 +1953,16 @@ let expect label p =
       end;
       raise_notrace Fail
 
+let rec one_of_with st = function
+  | [] ->
+      fail_str st st.pos none_kind ""
+  | [ p ] ->
+      p ()
+  | p :: rest ->
+      or_with st p (fun () -> one_of_with st rest)
+
 let one_of parsers () =
-  let rec try_all = function
-    | [] ->
-        let st = get_state () in
-        fail_str st st.pos none_kind ""
-    | [ p ] ->
-        p ()
-    | p :: rest ->
-        or_ p (fun () -> try_all rest) ()
-  in
-  try_all parsers
+  match parsers with [ p ] -> p () | _ -> one_of_with (get_state ()) parsers
 
 let one_of_labeled labeled_parsers () =
   one_of (List.map (fun (label, p) () -> expect label p) labeled_parsers) ()
