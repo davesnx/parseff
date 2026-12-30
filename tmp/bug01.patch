@@ -1,0 +1,133 @@
+--- a/lib/parseff.ml
++++ b/lib/parseff.ml
+@@ -816,6 +816,22 @@
+ 
+   let commit_nearest (t : t) = commit_nearest_from t (t.frames_top - 1) (-1)
+ 
++  let keep_sealed_above (t : t) advanced =
++    let frames = t.frames in
++    let depth = trail_depth t lsl frame_trail_shift in
++    let mask = (1 lsl frame_trail_shift) - 1 in
++    for i = advanced + 1 to t.frames_top - 1 do
++      let slot = (i * frame_stride) + 1 in
++      let flags = Array.unsafe_get frames slot in
++      if
++        flags land frame_kind_mask <> frame_barrier
++        && flags land frame_recovered_bit = 0
++      then begin
++        Array.unsafe_set frames slot (flags land mask lor depth);
++        Array.unsafe_set frames (slot + 1) t.diag_len
++      end
++    done
++
+   let seal_frames ?(force = false) (t : t) ~captures ~floor =
+     let i = ref (t.frames_top - 1) in
+     let reached = ref true in
+@@ -839,7 +855,10 @@
+       else
+         reached := false
+     done;
+-    if !lowest >= 0 then keep_before_advance t !lowest;
++    if !lowest >= 0 then begin
++      keep_sealed_above t !lowest;
++      keep_before_advance t !lowest
++    end;
+     !reached
+ 
+   let grown a n =
+--- a/test/test_capture.ml
++++ b/test/test_capture.ml
+@@ -2322,6 +2322,86 @@
+       warn (Warning.Recorded w)
+   )
+ 
++let zero_width_cut ~release body =
++  let d = Diagnostics.create () in
++  let cell = Ref.create 0 in
++  let w = release_warning () in
++  let effects k =
++    Ref.set cell k;
++    warn (Warning.Recorded w)
++  in
++  let r =
++    parse ~diagnostics:d ~consume:`Partial "" (fun () ->
++        match capture ~release (fun () -> body effects) with
++        | Ok () ->
++            "Ok"
++        | Error e ->
++            error_message e
++    )
++  in
++  ( (match r with Ok v -> v | Error e -> "parse error " ^ error_message e),
++    Diagnostics.length d,
++    Ref.get cell
++  )
++
++let release_cut_in_zero_width_step =
++  let constructs =
++    [
++      ( "many",
++        1,
++        8,
++        fun effects ->
++          ignore
++            (many (fun () ->
++                 effects 8;
++                 cut ()
++             )
++            )
++      );
++      ("sep_by", 1, 1, fun effects -> ignore (sep_by cut (fun () -> effects 1)));
++      ("end_by", 1, 4, fun effects -> ignore (end_by (fun () -> effects 4) cut));
++      ( "fold_left",
++        1,
++        2,
++        fun effects ->
++          fold_left cut (fun () ->
++              effects 2;
++              fun () () -> ()
++          )
++      );
++      ( "expression infix_right",
++        2,
++        3,
++        fun effects ->
++          expression
++            ~operand:(fun () -> ())
++            [
++              [
++                infix_right (fun () ->
++                    effects 3;
++                    cut ();
++                    fun () () -> ()
++                );
++              ];
++            ]
++      );
++    ]
++  in
++  List.map
++    (fun (name, diags, cell, body) ->
++      Alcotest.test_case
++        ("release: a cut in a zero-width step keeps earlier effects, " ^ name)
++        `Quick (fun () ->
++          Alcotest.check release_outcome "capture ~release keeps them"
++            ("Ok", diags, cell)
++            (zero_width_cut ~release:true body);
++          Alcotest.check release_outcome "capture rewinds the whole step"
++            ("Ok", 0, 0)
++            (zero_width_cut ~release:false body)
++      )
++    )
++    constructs
++
+ let test_release_construct_rewinds () =
+   let x () = ignore (optional (fun () -> char 'x')) in
+   let num () =
+@@ -2563,5 +2643,6 @@
+           test_case "streaming nested release" `Quick
+             test_streaming_nested_release;
+         ]
++        @ release_cut_in_zero_width_step
+       );
+     ]
