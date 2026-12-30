@@ -54,12 +54,71 @@ let bench_be_any_int64 () =
   | Error _ ->
       failwith "bench_be_any_int64 failed"
 
+let varint_1 = "\x2A"
+
+let varint_5 = "\xFF\xFF\xFF\xFF\x0F"
+
+let three_bytes = "\x01\x02\x03"
+
+let bench_any_varint_1 () =
+  match Parseff.parse varint_1 (fun () -> ignore (Parseff.any_varint ())) with
+  | Ok _ ->
+      ()
+  | Error _ ->
+      failwith "bench_any_varint_1 failed"
+
+let bench_any_varint_5 () =
+  match Parseff.parse varint_5 (fun () -> ignore (Parseff.any_varint ())) with
+  | Ok _ ->
+      ()
+  | Error _ ->
+      failwith "bench_any_varint_5 failed"
+
+let bench_be_any_uint24 () =
+  match
+    Parseff.parse three_bytes (fun () -> ignore (Parseff.BE.any_uint24 ()))
+  with
+  | Ok _ ->
+      ()
+  | Error _ ->
+      failwith "bench_be_any_uint24 failed"
+
+let bench_be_any_uint32 () =
+  match
+    Parseff.parse four_bytes (fun () -> ignore (Parseff.BE.any_uint32 ()))
+  with
+  | Ok _ ->
+      ()
+  | Error _ ->
+      failwith "bench_be_any_uint32 failed"
+
 let bench_take_16 () =
   match Parseff.parse sixteen_bytes (fun () -> ignore (Parseff.take 16)) with
   | Ok _ ->
       ()
   | Error _ ->
       failwith "bench_take_16 failed"
+
+let bench_slice_take_16 () =
+  match
+    Parseff.parse sixteen_bytes (fun () -> ignore (Parseff.Slice.take 16))
+  with
+  | Ok _ ->
+      ()
+  | Error _ ->
+      failwith "bench_slice_take_16 failed"
+
+let bench_take_iter_16 () =
+  let total = ref 0 in
+  match
+    Parseff.parse sixteen_bytes (fun () ->
+        Parseff.take_iter 16 (fun s -> total := !total + Parseff.Slice.length s)
+    )
+  with
+  | Ok _ when !total = 16 ->
+      ()
+  | _ ->
+      failwith "bench_take_iter_16 failed"
 
 let bench_tlv_10x () =
   match
@@ -112,11 +171,23 @@ let () =
     [
       Bench_case.make ~name:"any_uint8 (1 byte)" ~iterations:20000000L
         bench_any_uint8;
+      Bench_case.make ~name:"any_varint (1 byte)" ~iterations:20000000L
+        bench_any_varint_1;
+      Bench_case.make ~name:"any_varint (5 bytes)" ~iterations:20000000L
+        bench_any_varint_5;
+      Bench_case.make ~name:"BE.any_uint24 (3 bytes)" ~iterations:20000000L
+        bench_be_any_uint24;
+      Bench_case.make ~name:"BE.any_uint32 (4 bytes)" ~iterations:20000000L
+        bench_be_any_uint32;
       Bench_case.make ~name:"BE.any_int32 (4 bytes)" ~iterations:20000000L
         bench_be_any_int32;
       Bench_case.make ~name:"BE.any_int64 (8 bytes)" ~iterations:20000000L
         bench_be_any_int64;
       Bench_case.make ~name:"take 16" ~iterations:20000000L bench_take_16;
+      Bench_case.make ~name:"Slice.take 16" ~iterations:20000000L
+        bench_slice_take_16;
+      Bench_case.make ~name:"take_iter 16" ~iterations:20000000L
+        bench_take_iter_16;
     ]
   in
   let structured_cases =

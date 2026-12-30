@@ -173,6 +173,41 @@ module Parseff_Arith_Table_Split = struct
         None
 end
 
+module Parseff_Arith_Precedence = struct
+  open Parseff_Arith_Generic
+
+  let read f () =
+    let _ = Parseff.any_char () in
+    f
+
+  let add = Parseff.infix_left (read ( + ))
+  let sub = Parseff.infix_left (read ( - ))
+  let mul = Parseff.infix_left (read ( * ))
+  let div = Parseff.infix_left (read ( / ))
+
+  let operator () =
+    match Parseff.peek_char () with
+    | Some '+' ->
+        Some (1, add)
+    | Some '-' ->
+        Some (1, sub)
+    | Some '*' ->
+        Some (2, mul)
+    | Some '/' ->
+        Some (2, div)
+    | _ ->
+        None
+
+  let expr () = Parseff.precedence ~operator number
+
+  let parse input =
+    match Parseff.parse input expr with
+    | Ok result ->
+        Some result
+    | Error _ ->
+        None
+end
+
 module Parseff_Arith_Fused = struct
   let[@inline always] is_digit c = c >= '0' && c <= '9'
 
@@ -260,6 +295,9 @@ let () =
       );
       Bench_case.make ~name:"Parseff (table, 4 ops)" ~iterations:5000000L
         (fun () -> ignore (Parseff_Arith_Table_Split.parse arith_input)
+      );
+      Bench_case.make ~name:"Parseff (precedence)" ~iterations:5000000L
+        (fun () -> ignore (Parseff_Arith_Precedence.parse arith_input)
       );
       Bench_case.make ~name:"Angstrom" ~iterations:5000000L (fun () ->
           ignore (Angstrom_Arith.parse arith_input)
