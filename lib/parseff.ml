@@ -6786,6 +6786,26 @@ let window ~number ~first text focus =
     }
   end
 
+let last_source : (string, line_index) Ephemeron.K1.t option Atomic.t =
+  Atomic.make None
+
+let min_cached_source = 1024
+
+let source_index s =
+  let len = String.length s in
+  if len < min_cached_source then
+    line_index s len
+  else
+    match
+      Option.bind (Atomic.get last_source) (fun e -> Ephemeron.K1.query e s)
+    with
+    | Some idx ->
+        idx
+    | None ->
+        let idx = line_index s len in
+        Atomic.set last_source (Some (Ephemeron.K1.make s idx));
+        idx
+
 let source_view s idx number focus =
   if number < 1 || number > idx.count then
     None
@@ -7428,7 +7448,7 @@ let render ~binary ?name ?source ?custom e =
   let src =
     match source with
     | Some s when not binary ->
-        Some (s, line_index s (String.length s))
+        Some (s, source_index s)
     | _ ->
         None
   in
