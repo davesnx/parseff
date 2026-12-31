@@ -6768,24 +6768,6 @@ let window_stop s len start limit =
   else
     !back
 
-let window ~number ~first text focus =
-  let len = String.length text in
-  if len <= window_size then
-    { number; text; first; left_cut = false; right_cut = false; ending = "" }
-  else begin
-    let bytes = Bytes.unsafe_of_string text in
-    let start = window_start bytes len 0 focus in
-    let stop = window_stop bytes len start len in
-    {
-      number;
-      text = String.sub text start (stop - start);
-      first = first + start;
-      left_cut = start > 0;
-      right_cut = stop < len;
-      ending = "";
-    }
-  end
-
 let last_source : (string, line_index) Ephemeron.K1.t option Atomic.t =
   Atomic.make None
 
@@ -6823,7 +6805,23 @@ let source_view s idx number focus =
       else
         b
     in
-    Some (window ~number ~first:a (String.sub s a (b - a)) focus)
+    let bytes = Bytes.unsafe_of_string s in
+    let start =
+      if b - a <= window_size then
+        a
+      else
+        window_start bytes b a focus
+    in
+    let stop = window_stop bytes b start b in
+    Some
+      {
+        number;
+        text = String.sub s start (stop - start);
+        first = start;
+        left_cut = start > a;
+        right_cut = stop < b;
+        ending = "";
+      }
   end
 
 let digits n =

@@ -1938,6 +1938,43 @@ let test_render_source () =
   | Stdlib.Ok _ ->
       Alcotest.fail "expected an error"
 
+let test_render_every_position_with_source () =
+  let check input pos =
+    let parser () =
+      Parseff.context "outer" (fun () ->
+          ignore (Parseff.take pos);
+          Parseff.fail
+            ~notes:
+              [
+                { Parseff.at = Some { start = pos; stop = pos }; text = "here" };
+              ]
+            "boom"
+      )
+    in
+    match Parseff.parse input parser with
+    | Stdlib.Error e ->
+        check_render
+          (Printf.sprintf "%S at %d" input pos)
+          (Parseff.render_error e)
+          (Parseff.render_error ~source:input e)
+    | Stdlib.Ok _ ->
+        Alcotest.fail "expected an error"
+  in
+  List.iter
+    (fun input ->
+      for pos = 0 to String.length input do
+        check input pos
+      done
+    )
+    [
+      "";
+      "\n";
+      "one\ntwo\n\nfour";
+      "é世 = 1\n  ñ = é\n";
+      "short\n" ^ String.make 239 'x' ^ "é" ^ String.make 300 'y' ^ "\nend";
+      String.make 241 'z';
+    ]
+
 let test_render_other_kinds () =
   ( match Parseff.parse "abc" (fun () -> Parseff.fail "boom") with
   | Stdlib.Error (e : Parseff.error) ->
@@ -4998,6 +5035,8 @@ let () =
             test_render_invalid_utf8_and_controls;
           test_case "window cut" `Quick test_render_window_cut;
           test_case "source" `Quick test_render_source;
+          test_case "every position with source" `Quick
+            test_render_every_position_with_source;
           test_case "many errors with source" `Quick
             test_render_many_errors_with_source;
           test_case "large sources from domains" `Quick
