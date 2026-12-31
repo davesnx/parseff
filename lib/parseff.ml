@@ -2444,8 +2444,7 @@ let far_relabel f n0 o0 label =
               No_extra
           )
       else
-        o.oitems <-
-          List.filteri (fun i _ -> i >= List.length o.oitems - o0) o.oitems
+        o.oitems <- drop_entries o.oitems (List.length o.oitems - o0)
   | None ->
       ()
   end;
