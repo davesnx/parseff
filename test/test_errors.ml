@@ -3237,6 +3237,37 @@ let test_known_line_without_a_buffered_start () =
 
 let header_of s = List.hd (String.split_on_char '\n' s)
 
+let test_render_many_errors_with_source () =
+  let input = "é = 1\r\nab = x\r\n\r\nñé = y\nlast" in
+  let error_at pos =
+    match
+      Parseff.parse input (fun () ->
+          let _ = Parseff.take pos in
+          Parseff.fail
+            ~notes:[ { Parseff.at = Some { start = 0; stop = 2 }; text = "n" } ]
+            "bad"
+      )
+    with
+    | Stdlib.Error e ->
+        e
+    | Stdlib.Ok _ ->
+        Alcotest.fail "expected an error"
+  in
+  let errors = List.map error_at [ 0; 6; 8; 13; 16; 25; 27; 31 ] in
+  let check name source expected =
+    Alcotest.(check (list string))
+      name
+      (List.map (fun at -> at ^ ": [error] bad") expected)
+      (List.map (fun e -> header_of (Parseff.render_error ~source e)) errors)
+  in
+  let whole = [ "1:1"; "1:6"; "2:1"; "2:6"; "3:1"; "4:6"; "5:1"; "5:5" ] in
+  check "whole source" input whole;
+  check "truncated source" (String.sub input 0 10)
+    [ "1:1"; "1:6"; "2:1"; "2:3"; "2:3"; "2:3"; "2:3"; "2:3" ];
+  check "empty source" "" (List.init 8 (fun _ -> "1:1"));
+  check "trailing newline" (input ^ "\n") whole;
+  check "whole source again" input whole
+
 let test_cut_line_keeps_line_and_column () =
   let statement () =
     Parseff.skip_whitespace ();
@@ -4913,6 +4944,8 @@ let () =
             test_render_invalid_utf8_and_controls;
           test_case "window cut" `Quick test_render_window_cut;
           test_case "source" `Quick test_render_source;
+          test_case "many errors with source" `Quick
+            test_render_many_errors_with_source;
           test_case "other kinds" `Quick test_render_other_kinds;
           test_case "streaming opener dropped" `Quick
             test_render_streaming_opener_dropped;

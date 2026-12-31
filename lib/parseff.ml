@@ -6466,11 +6466,12 @@ let far_chain st =
   else
     []
 
-let location_in input pos =
+let line_index input up_to =
   let idx = create_line_index () in
-  extend_line_index idx
-    (Bytes.unsafe_of_string input)
-    (min pos (String.length input));
+  extend_line_index idx (Bytes.unsafe_of_string input) up_to;
+  idx
+
+let location_at idx pos =
   let line_idx = find_line idx pos in
   {
     offset = pos;
@@ -6482,7 +6483,7 @@ let location_of_position input pos =
   if pos < 0 || pos > String.length input then
     invalid_arg
       "Parseff.location_of_position: pos is not between 0 and the input length";
-  location_in input pos
+  location_at (line_index input pos) pos
 
 let window_size = 240
 let max_frames = 5
@@ -6785,19 +6786,14 @@ let window ~number ~first text focus =
     }
   end
 
-let source_line_starts s =
-  let starts = ref [ 0 ] in
-  String.iteri (fun i c -> if c = '\n' then starts := (i + 1) :: !starts) s;
-  Array.of_list (List.rev !starts)
-
-let source_view s starts number focus =
-  if number < 1 || number > Array.length starts then
+let source_view s idx number focus =
+  if number < 1 || number > idx.count then
     None
   else begin
-    let a = starts.(number - 1) in
+    let a = idx.starts.(number - 1) in
     let b =
-      if number < Array.length starts then
-        starts.(number) - 1
+      if number < idx.count then
+        idx.starts.(number) - 1
       else
         String.length s
     in
@@ -7432,7 +7428,7 @@ let render ~binary ?name ?source ?custom e =
   let src =
     match source with
     | Some s when not binary ->
-        Some (s, source_line_starts s)
+        Some (s, line_index s (String.length s))
     | _ ->
         None
   in
@@ -7440,14 +7436,14 @@ let render ~binary ?name ?source ?custom e =
     match (src, e.location) with
     | _ when binary ->
         None
-    | Some (s, starts), _ ->
-        let l = location_in s e.range.start in
+    | Some (s, idx), _ ->
+        let l = location_at idx e.range.start in
         Some
           ( l,
             Some
               (1
               + count_code_points (Bytes.unsafe_of_string s)
-                  starts.(l.line - 1)
+                  idx.starts.(l.line - 1)
                   (imin e.range.start (String.length s))
               )
           )
@@ -7463,13 +7459,13 @@ let render ~binary ?name ?source ?custom e =
     match src with
     | _ when binary ->
         None
-    | Some (s, starts) ->
-        let l = location_in s f.start in
+    | Some (s, idx) ->
+        let l = location_at idx f.start in
         let shown =
           Some
             (1
             + count_code_points (Bytes.unsafe_of_string s)
-                starts.(l.line - 1)
+                idx.starts.(l.line - 1)
                 (imin f.start (String.length s))
             )
         in
@@ -7479,8 +7475,8 @@ let render ~binary ?name ?source ?custom e =
   in
   let get number focus =
     match src with
-    | Some (s, starts) ->
-        source_view s starts number focus
+    | Some (s, idx) ->
+        source_view s idx number focus
     | None ->
         List.find_opt (fun v -> v.number = number) (shown e.excerpt).views
   in
@@ -7516,8 +7512,8 @@ let render ~binary ?name ?source ?custom e =
     | Some r -> (
         let loc =
           match src with
-          | Some (s, _) ->
-              let l = location_in s r.start in
+          | Some (_, idx) ->
+              let l = location_at idx r.start in
               Some (l.line, l.byte_col)
           | None ->
               None
@@ -7593,23 +7589,13 @@ let render ~binary ?name ?source ?custom e =
         in
         let prev_line =
           match src with
-          | Some (s, starts) when e.range.start >= String.length s -> (
+          | Some (s, idx) when e.range.start >= String.length s -> (
               match
                 last_text_byte (Bytes.unsafe_of_string s) ~floor:0
-                  starts.(line - 1)
+                  idx.starts.(line - 1)
               with
               | Some q ->
-                  let rec search lo hi =
-                    if hi - lo <= 1 then
-                      lo + 1
-                    else
-                      let mid = (lo + hi) / 2 in
-                      if starts.(mid) <= q then
-                        search mid hi
-                      else
-                        search lo mid
-                  in
-                  search 0 (Array.length starts)
+                  find_line idx q + 1
               | None ->
                   line - 1
             )
