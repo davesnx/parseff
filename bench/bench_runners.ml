@@ -230,6 +230,41 @@ let records () =
     )
     [ 1; 64; 4096; len ]
 
+type custom_error += Bad_line
+
+let diagnostics count =
+  let input =
+    String.concat "" (List.init count (Printf.sprintf "name%04d = 1\n"))
+  in
+  let collected = Diagnostics.create () in
+  let line () =
+    warn Bad_line;
+    skip_while (fun c -> c <> '\n');
+    literal "\n"
+  in
+  get
+    (parse ~diagnostics:collected input (fun () ->
+         for _ = 1 to count do
+           line ()
+         done
+     )
+    );
+  let errors = Diagnostics.to_list collected in
+  if List.length errors <> count then failwith "diagnostics";
+  measure
+    (Printf.sprintf "render_%d" count)
+    "source" input (String.length input) count
+    (max 1 (10000 / count))
+    ()
+    (fun () ->
+      List.iter
+        (fun e ->
+          let _ = Sys.opaque_identity (render_error ~source:input e) in
+          ()
+        )
+        errors
+    )
+
 let bulk name input =
   let len = String.length input in
   let take () =
@@ -318,6 +353,7 @@ let () =
   http ();
   records ();
   List.iter pipeline [ 8; 128; 512 ];
+  List.iter diagnostics [ 1; 100; 1000 ];
   bulk "bulk" (repeat 32768 record);
   bulk "ascii_lines" (repeat 32768 (String.make 31 'a' ^ "\n"));
   bulk "ascii_long" (String.make (1 lsl 20) 'a');

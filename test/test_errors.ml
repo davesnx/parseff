@@ -3237,6 +3237,91 @@ let test_known_line_without_a_buffered_start () =
 
 let header_of s = List.hd (String.split_on_char '\n' s)
 
+let test_render_many_errors_with_source () =
+  let input = "é = 1\r\nab = x\r\n\r\nñé = y\nlast" in
+  let error_at pos =
+    match
+      Parseff.parse input (fun () ->
+          let _ = Parseff.take pos in
+          Parseff.fail
+            ~notes:[ { Parseff.at = Some { start = 0; stop = 2 }; text = "n" } ]
+            "bad"
+      )
+    with
+    | Stdlib.Error e ->
+        e
+    | Stdlib.Ok _ ->
+        Alcotest.fail "expected an error"
+  in
+  let errors = List.map error_at [ 0; 6; 8; 13; 16; 25; 27; 31 ] in
+  let check name source expected =
+    Alcotest.(check (list string))
+      name
+      (List.map (fun at -> at ^ ": [error] bad") expected)
+      (List.map (fun e -> header_of (Parseff.render_error ~source e)) errors)
+  in
+  let whole = [ "1:1"; "1:6"; "2:1"; "2:6"; "3:1"; "4:6"; "5:1"; "5:5" ] in
+  check "whole source" input whole;
+  check "truncated source" (String.sub input 0 10)
+    [ "1:1"; "1:6"; "2:1"; "2:3"; "2:3"; "2:3"; "2:3"; "2:3" ];
+  check "empty source" "" (List.init 8 (fun _ -> "1:1"));
+  check "trailing newline" (input ^ "\n") whole;
+  check "whole source again" input whole
+
+let source_with_error lines =
+  let source = String.make lines '\n' ^ "x" in
+  match
+    Parseff.parse source (fun () ->
+        let _ = Parseff.take lines in
+        Parseff.fail "bad"
+    )
+  with
+  | Stdlib.Error e ->
+      (source, e)
+  | Stdlib.Ok _ ->
+      Alcotest.fail "expected an error"
+
+let test_render_large_sources_from_domains () =
+  let cases =
+    List.map
+      (fun (lines, expected) -> (source_with_error lines, expected))
+      [
+        (2000, "2001:1: [error] bad");
+        (3000, "3001:1: [error] bad");
+        (4000, "4001:1: [error] bad");
+      ]
+  in
+  let render () =
+    List.concat
+      (List.init 200 (fun _ ->
+           List.filter
+             (fun ((source, e), expected) ->
+               header_of (Parseff.render_error ~source e) <> expected
+             )
+             cases
+       )
+      )
+  in
+  let wrong = render () in
+  let domains = List.init 4 (fun _ -> Domain.spawn render) in
+  let wrong = wrong @ List.concat_map Domain.join domains in
+  Alcotest.(check int) "wrong headers" 0 (List.length wrong)
+
+let test_render_releases_source () =
+  let released = Weak.create 1 in
+  let[@inline never] render () =
+    let source, e = source_with_error 2000 in
+    let copy = String.sub source 0 (String.length source) in
+    Weak.set released 0 (Some copy);
+    Alcotest.(check string)
+      "header" "2001:1: [error] bad"
+      (header_of (Parseff.render_error ~source:copy e))
+  in
+  render ();
+  Gc.full_major ();
+  Gc.full_major ();
+  Alcotest.(check bool) "source collected" false (Weak.check released 0)
+
 let test_cut_line_keeps_line_and_column () =
   let statement () =
     Parseff.skip_whitespace ();
@@ -4913,6 +4998,12 @@ let () =
             test_render_invalid_utf8_and_controls;
           test_case "window cut" `Quick test_render_window_cut;
           test_case "source" `Quick test_render_source;
+          test_case "many errors with source" `Quick
+            test_render_many_errors_with_source;
+          test_case "large sources from domains" `Quick
+            test_render_large_sources_from_domains;
+          test_case "rendering releases the source" `Quick
+            test_render_releases_source;
           test_case "other kinds" `Quick test_render_other_kinds;
           test_case "streaming opener dropped" `Quick
             test_render_streaming_opener_dropped;
