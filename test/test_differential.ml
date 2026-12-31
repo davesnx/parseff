@@ -299,25 +299,27 @@ let rec run cx g =
   | Recognize a ->
       Str (Parseff.recognize (fun () -> run cx a))
   | Expression (atom, table) ->
+      let token = function Char 'a' -> Some "a" | _ -> None in
+      let after = function Char 'a' -> Chr 'a' | t -> run cx t in
       let op = function
         | Infix_l t ->
-            Parseff.infix_left (fun () ->
-                let o = run cx t in
+            Parseff.infix_left ?token:(token t) (fun () ->
+                let o = after t in
                 fun a b -> Bin (o, a, b)
             )
         | Infix_r t ->
-            Parseff.infix_right (fun () ->
-                let o = run cx t in
+            Parseff.infix_right ?token:(token t) (fun () ->
+                let o = after t in
                 fun a b -> Bin (o, a, b)
             )
         | Prefix t ->
-            Parseff.prefix (fun () ->
-                let o = run cx t in
+            Parseff.prefix ?token:(token t) (fun () ->
+                let o = after t in
                 fun a -> Pre (o, a)
             )
         | Postfix t ->
-            Parseff.postfix (fun () ->
-                let o = run cx t in
+            Parseff.postfix ?token:(token t) (fun () ->
+                let o = after t in
                 fun a -> Post (o, a)
             )
       in

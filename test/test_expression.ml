@@ -335,7 +335,10 @@ let test_commit_in_nested_token () =
         (name ^ ", parse") "Ok (x!)@2, 0 notes, ref 0" parsed;
       Alcotest.(check string) (name ^ ", Source.parse") parsed streamed
     )
-    [ ("infix_left", Parseff.infix_left); ("infix_right", Parseff.infix_right) ]
+    [
+      ("infix_left", fun op -> Parseff.infix_left op);
+      ("infix_right", fun op -> Parseff.infix_right op);
+    ]
 
 let test_depth_limit () =
   let input = String.concat "" (List.init 200 (fun _ -> "-")) ^ "1" in
@@ -990,6 +993,95 @@ let test_guide_example () =
     "expected a '*' operator, a '+' operator, or a closing parenthesis, found \
      'x'"
     (msg "(1+2x")
+
+let test_token_matches_longhand () =
+  let show = function Ok v -> "Ok " ^ v | Error e -> Parseff.render_error e in
+  let long s op () =
+    Parseff.literal s;
+    op ()
+  in
+  let infix s () a b = "(" ^ a ^ s ^ b ^ ")" in
+  let unary s () a = "(" ^ s ^ a ^ ")" in
+  let single s () =
+    Parseff.not_followed_by (fun () -> Parseff.literal s);
+    infix s ()
+  in
+  let tokens =
+    Parseff.
+      [
+        [ infix_left ~token:"*" (single "*"); postfix ~token:"é" (unary "é") ];
+        [ infix_left ~token:"è" (infix "è"); infix_left (long "-" (infix "-")) ];
+        [ prefix ~token:"-" (unary "-"); infix_right ~token:"**" (infix "**") ];
+      ]
+  in
+  let longhand =
+    Parseff.
+      [
+        [ infix_left (long "*" (single "*")); postfix (long "é" (unary "é")) ];
+        [ infix_left (long "è" (infix "è")); infix_left (long "-" (infix "-")) ];
+        [ prefix (long "-" (unary "-")); infix_right (long "**" (infix "**")) ];
+      ]
+  in
+  let parser table () =
+    Parseff.expression table ~operand:(fun () ->
+        String.make 1 (Parseff.char '1')
+    )
+  in
+  let push input parser =
+    let t = Parseff.Push.parse parser in
+    let rec feed i =
+      if i = String.length input then
+        Result.map fst (Parseff.Push.finish t)
+      else
+        match Parseff.Push.feed t (String.make 1 input.[i]) with
+        | Await ->
+            feed (i + 1)
+        | Done result ->
+            Result.map fst result
+    in
+    feed 0
+  in
+  let rec inputs n =
+    if n = 0 then
+      [ "" ]
+    else
+      let shorter = inputs (n - 1) in
+      ""
+      :: List.concat_map
+           (fun piece -> List.map (fun rest -> piece ^ rest) shorter)
+           [ "1"; "*"; "é"; "è"; "-"; "?" ]
+  in
+  List.iter
+    (fun input ->
+      let check name run =
+        let expected = show (run (parser longhand)) in
+        let actual = show (run (parser tokens)) in
+        if expected <> actual then
+          Alcotest.failf "%s %S\nexpected: %s\nactual: %s" name input expected
+            actual
+      in
+      check "parse" (fun p -> Parseff.parse input p);
+      check "Source.parse" (fun p ->
+          Parseff.Source.parse (chunked_source input) p
+      );
+      check "Push.parse" (push input)
+    )
+    (inputs 5)
+
+let test_token_runs_only_on_its_byte () =
+  let calls = ref 0 in
+  let op token =
+    Parseff.infix_left ~token (fun () ->
+        incr calls;
+        fun a b -> a ^ token ^ b
+    )
+  in
+  let operand () = String.make 1 (Parseff.digit ()) in
+  let table = [ [ op "+" ]; [ op "*" ]; [ op "/" ] ] in
+  Alcotest.(check string)
+    "value" "Ok 1+2*3"
+    (show (Parseff.parse "1+2*3" (fun () -> Parseff.expression ~operand table)));
+  Alcotest.(check int) "operator calls" 2 !calls
 
 module Precedence = struct
   let lookups = ref 0
@@ -1913,6 +2005,10 @@ let () =
           test_case "commit in a token parser, streaming" `Quick
             test_commit_in_token_streaming;
           test_case "token parser runs once" `Quick test_token_runs_once;
+          test_case "~token matches the longhand" `Quick
+            test_token_matches_longhand;
+          test_case "~token runs only on its byte" `Quick
+            test_token_runs_only_on_its_byte;
           test_case "long infix_right chain" `Quick test_long_right_chain;
           test_case "build effects when an operator fails" `Quick
             test_build_effects_on_retry;

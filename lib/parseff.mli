@@ -1503,6 +1503,11 @@ type ('a, +'kind) operator
     in implementations, [(int, [> `Infix ]) operator] in signatures, and
     [(int, [ `Infix | `Prefix | `Postfix ]) operator] for full tables.
 
+    [~token] is the text the operator starts with: [infix_left ~token:"+" op]
+    parses the same as [infix_left (fun () -> literal "+"; op ())]. With it,
+    {!expression} skips the operator when the next byte differs, and still lists
+    it in [Expected] errors. Prefer it in tables with several operators.
+
     {@ocaml[
     module Ops : sig
       val add : (int, [> `Infix ]) operator
@@ -1527,20 +1532,23 @@ type ('a, +'kind) operator
         [ [ Ops.add ]; [ Ops.neg ] ]
     ]} *)
 
-val infix_left : (unit -> 'a -> 'a -> 'a) -> ('a, [> `Infix ]) operator
+val infix_left :
+  ?token:string -> (unit -> 'a -> 'a -> 'a) -> ('a, [> `Infix ]) operator
 (** [infix_left op] constructs a left-associative binary operator: [1-2-3]
     parses as [(1-2)-3]. *)
 
-val infix_right : (unit -> 'a -> 'a -> 'a) -> ('a, [> `Infix ]) operator
+val infix_right :
+  ?token:string -> (unit -> 'a -> 'a -> 'a) -> ('a, [> `Infix ]) operator
 (** [infix_right op] constructs a right-associative binary operator: [2^3^2]
     parses as [2^(3^2)]. *)
 
-val prefix : (unit -> 'a -> 'a) -> ('a, [> `Prefix ]) operator
+val prefix : ?token:string -> (unit -> 'a -> 'a) -> ('a, [> `Prefix ]) operator
 (** [prefix op] constructs a repeatable unary prefix operator ([- - 1] parses as
     [-(-1)]). Its operand accepts only strictly higher-precedence operators.
     Accepted by {!expression} only. *)
 
-val postfix : (unit -> 'a -> 'a) -> ('a, [> `Postfix ]) operator
+val postfix :
+  ?token:string -> (unit -> 'a -> 'a) -> ('a, [> `Postfix ]) operator
 (** [postfix op] constructs a repeatable unary postfix operator ([3!!] parses as
     [(3!)!]). *)
 
@@ -1579,34 +1587,34 @@ val expression :
       so with [+] left and [^] right, [1+2^3+4] parses as [(1+2)^(3+4)].
 
     {@ocaml[
-    let token c () =
+    let op f () =
       skip_whitespace ();
-      let _ = char c in
-      skip_whitespace ()
-
-    let op c f () =
-      token c ();
       f
 
     let table =
       [
-        [ infix_left (op '+' ( +. )); infix_left (op '-' ( -. )) ];
-        [ infix_left (op '*' ( *. )); infix_left (op '/' ( /. )) ];
-        [ prefix (op '-' Float.neg) ];
-        [ infix_right (op '^' Float.pow) ];
+        [ infix_left ~token:"+" (op ( +. )); infix_left ~token:"-" (op ( -. )) ];
+        [ infix_left ~token:"*" (op ( *. )); infix_left ~token:"/" (op ( /. )) ];
+        [ prefix ~token:"-" (op Float.neg) ];
+        [ infix_right ~token:"^" (op Float.pow) ];
       ]
 
     let rec expr () = expression ~operand table
 
     and operand () =
-      or_
-        (fun () ->
-          token '(' ();
-          let e = rec_ expr in
-          token ')' ();
-          e
-        )
-        number
+      let value =
+        or_
+          (fun () ->
+            literal "(";
+            skip_whitespace ();
+            let e = rec_ expr in
+            literal ")";
+            e
+          )
+          number
+      in
+      skip_whitespace ();
+      value
     ]} *)
 
 val precedence :
