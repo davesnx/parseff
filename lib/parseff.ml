@@ -171,6 +171,8 @@ let no_end = max_int
 type over = {
   opos : int;
   mutable oitems : (int * string) list;
+  mutable olen : int;
+  mutable oseen : (int * string, unit) Hashtbl.t option;
   mutable oend : int;
   mutable on : int;
   mutable opushes : int;
@@ -325,12 +327,7 @@ let far_copy f =
       kinds = Array.copy f.kinds;
       strs = Array.copy f.strs;
       extra =
-        ( match f.extra with
-        | Over o ->
-            Over { o with oitems = o.oitems }
-        | e ->
-            e
-        );
+        (match f.extra with Over o -> Over { o with oseen = None } | e -> e);
     }
 
 type expected =
@@ -2210,6 +2207,43 @@ let far_over f =
   | _ ->
       None
 
+let rec far_repeated f k s i =
+  i < imin f.n 8
+  && (far_item_kind f i = k
+      && ((not (far_carries_string k)) || far_item_str f i == s)
+     || far_repeated f k s (i + 1)
+     )
+
+let far_seen f o =
+  match o.oseen with
+  | Some seen ->
+      seen
+  | None ->
+      let seen = Hashtbl.create 256 in
+      for i = 0 to f.n - 1 do
+        let k = far_item_kind f i in
+        let s =
+          if far_carries_string k then
+            far_item_str f i
+          else
+            ""
+        in
+        Hashtbl.replace seen (k, s) ()
+      done;
+      List.iter (fun item -> Hashtbl.replace seen item ()) o.oitems;
+      o.oseen <- Some seen;
+      seen
+
+let rec far_drop_overflow o len =
+  match o.oitems with
+  | item :: rest when o.olen > len ->
+      Option.iter (fun seen -> Hashtbl.remove seen item) o.oseen;
+      o.oitems <- rest;
+      o.olen <- o.olen - 1;
+      far_drop_overflow o len
+  | _ ->
+      ()
+
 let[@inline never] far_overflow f k s =
   if f.special = 0 then begin
     let s =
@@ -2227,6 +2261,8 @@ let[@inline never] far_overflow f k s =
             {
               opos = f.pos;
               oitems = [];
+              olen = 0;
+              oseen = None;
               oend = no_end;
               on = 0;
               opushes = 0;
@@ -2240,20 +2276,15 @@ let[@inline never] far_overflow f k s =
           o
     in
     o.opushes <- o.opushes + 1;
-    let present = ref false in
-    for j = 0 to f.n - 1 do
-      if
-        far_item_kind f j = k
-        && ((not (far_carries_string k)) || far_item_str f j = s)
-      then
-        present := true
-    done;
-    if
-      (not !present)
-      && (not (List.mem (k, s) o.oitems))
-      && List.length o.oitems < far_max_over
-    then
-      o.oitems <- (k, s) :: o.oitems
+    if o.olen < far_max_over && not (far_repeated f k s 0) then begin
+      let item = (k, s) in
+      let seen = far_seen f o in
+      if not (Hashtbl.mem seen item) then begin
+        Hashtbl.add seen item ();
+        o.oitems <- item :: o.oitems;
+        o.olen <- o.olen + 1
+      end
+    end
   end
 
 let[@inline never] far_push_slow f k s =
@@ -2308,8 +2339,7 @@ let[@inline always] far_push_str f k s =
       far_push_slow f k s
   end
 
-let far_over_len f =
-  match far_over f with Some o -> List.length o.oitems | None -> 0
+let far_over_len f = match far_over f with Some o -> o.olen | None -> 0
 
 let far_over_pushes f =
   match f.extra with
@@ -2370,6 +2400,8 @@ let hint_over pos help notes proposals =
   {
     opos = pos;
     oitems = [];
+    olen = 0;
+    oseen = None;
     oend = no_end;
     on = 0;
     opushes = 0;
@@ -2408,7 +2440,7 @@ let far_token_width f n0 o0 =
   match f.extra with
   | Over o when f.special = 0 && o.opos = f.pos ->
       let fresh =
-        List.length o.oitems
+        o.olen
         -
         if n0 < far_total_capacity then
           0
@@ -2444,7 +2476,7 @@ let far_relabel f n0 o0 label =
               No_extra
           )
       else
-        o.oitems <- drop_entries o.oitems (List.length o.oitems - o0)
+        far_drop_overflow o o0
   | None ->
       ()
   end;
@@ -3649,6 +3681,8 @@ let[@inline never] clip_far st start limit =
             {
               opos = f.pos;
               oitems = [];
+              olen = 0;
+              oseen = None;
               oend = limit;
               on = f.n;
               opushes = 0;

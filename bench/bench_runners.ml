@@ -261,6 +261,26 @@ let bulk name input =
     )
     [ 1; 64; 4096; 65536; len ]
 
+let keywords count =
+  let names = List.init count (Printf.sprintf "kw%04d") in
+  let parsers = List.map (fun name () -> keyword name) names in
+  let input = String.concat " " names ^ " " in
+  let words = 400 / count in
+  let input = repeat words input in
+  let values = words * count in
+  let parser () =
+    for _ = 1 to values do
+      one_of parsers;
+      skip_whitespace ()
+    done
+  in
+  measure
+    (Printf.sprintf "keywords_%d" count)
+    "parse" input (String.length input) values
+    (max 1 (2000 / count))
+    ()
+    (fun () -> get (parse input parser))
+
 let pipeline count =
   let input = repeat count head in
   let len = String.length input in
@@ -317,6 +337,7 @@ let () =
     "case,runner,input_bytes,chunk_bytes,values_per_iteration,iterations,samples,median_ns_per_value,min_ns_per_value,max_ns_per_value,allocated_bytes_per_value,minor_words_per_value,MB_per_s";
   http ();
   records ();
+  List.iter keywords [ 20; 60; 100; 200; 400 ];
   List.iter pipeline [ 8; 128; 512 ];
   bulk "bulk" (repeat 32768 record);
   bulk "ascii_lines" (repeat 32768 (String.make 31 'a' ^ "\n"));
