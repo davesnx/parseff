@@ -1599,14 +1599,15 @@ val expression :
         [ infix_right ~token:"^" (op Float.pow) ];
       ]
 
-    let rec expr () = expression ~operand table
+    let rec expr () =
+      skip_whitespace ();
+      expression ~operand table
 
     and operand () =
       let value =
         or_
           (fun () ->
             literal "(";
-            skip_whitespace ();
             let e = rec_ expr in
             literal ")";
             e
