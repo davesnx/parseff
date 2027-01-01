@@ -2472,21 +2472,24 @@ let[@inline always] fail_int st p k =
     far_first_int st p k;
   raise_notrace Fail
 
-let[@inline always] fail_str st p k s =
+let[@inline always] record_str st p k s =
   let f = st.far in
   let fp = f.pos in
-  if p < fp then raise_notrace Fail;
   if p = fp then
     far_push_str f k s
-  else if f != far_none then begin
-    f.pos <- p;
-    f.fctx <- st.ctx_top;
-    f.special <- 0;
-    f.k0 <- k;
-    if f.s0 != s then f.s0 <- s;
-    f.n <- 1
-  end else
-    far_first_str st p k s;
+  else if p > fp then
+    if f != far_none then begin
+      f.pos <- p;
+      f.fctx <- st.ctx_top;
+      f.special <- 0;
+      f.k0 <- k;
+      if f.s0 != s then f.s0 <- s;
+      f.n <- 1
+    end else
+      far_first_str st p k s
+
+let[@inline always] fail_str st p k s =
+  record_str st p k s;
   raise_notrace Fail
 
 let[@inline never] fail_str_cold st p k s = fail_str st p k s
@@ -5115,11 +5118,43 @@ type ('a, 'k) operator =
   | Infix_right of (unit -> 'a -> 'a -> 'a)
   | Prefix of (unit -> 'a -> 'a)
   | Postfix of (unit -> 'a -> 'a)
+  | Token of string * ('a, 'k) operator
 
-let infix_left op = Infix_left op
-let infix_right op = Infix_right op
-let prefix op = Prefix op
-let postfix op = Postfix op
+let after token op () =
+  literal token;
+  op ()
+
+let infix_left ?token op =
+  match token with
+  | None ->
+      Infix_left op
+  | Some s ->
+      Token (s, Infix_left (after s op))
+
+let infix_right ?token op =
+  match token with
+  | None ->
+      Infix_right op
+  | Some s ->
+      Token (s, Infix_right (after s op))
+
+let prefix ?token op =
+  match token with None -> Prefix op | Some s -> Token (s, Prefix (after s op))
+
+let postfix ?token op =
+  match token with
+  | None ->
+      Postfix op
+  | Some s ->
+      Token (s, Postfix (after s op))
+
+let[@inline] token_absent st token =
+  String.length token > 0
+  && ((not (have st 1)) || char_at st st.pos <> String.unsafe_get token 0)
+  && begin
+    record_str st st.pos tag_literal token;
+    true
+  end
 
 exception Prec_build
 
@@ -5202,7 +5237,7 @@ let prec_postfix st start top build =
     | exception Fail ->
         raise_notrace Prec_build
 
-let prec_accept st operand start top prec = function
+let rec prec_accept st operand start top prec = function
   | Infix_left f ->
       if prec = max_int then
         prec_tightest st operand start top (f ())
@@ -5214,6 +5249,8 @@ let prec_accept st operand start top prec = function
       prec_postfix st start top (f ())
   | Prefix _ ->
       top
+  | Token (_, op) ->
+      prec_accept st operand start top prec op
 
 let prec_lower st frame start top prec =
   let again =
@@ -5409,8 +5446,13 @@ and expr_scan_ops st t frame start level hi rest = function
           | exception Fail ->
               expr_skip st t frame start level hi rest ops all
         )
-      | Prefix _ ->
+      | Prefix _ | Token (_, Prefix _) ->
           expr_scan_ops st t frame start level hi rest ops
+      | Token (token, op) ->
+          if token_absent st token then
+            expr_scan_ops st t frame start level hi rest ops
+          else
+            expr_scan_ops st t frame start level hi rest (op :: ops)
     )
 
 and expr_rescan st t frame start level hi rest ops =
@@ -5552,7 +5594,7 @@ and expr_step st operand t base top value hi ops =
             expr_unwind st base;
             raise exn
     )
-  | Prefix _ :: _ ->
+  | (Prefix _ | Token _) :: _ ->
       expr_end st operand t base top value
 
 and expr_rerun st operand t base top value hi =
@@ -5640,7 +5682,7 @@ let expr_run st min operand t =
 let rec expr_has_prefix_op = function
   | [] ->
       false
-  | Prefix _ :: _ ->
+  | (Prefix _ | Token (_, Prefix _)) :: _ ->
       true
   | _ :: ops ->
       expr_has_prefix_op ops
@@ -5706,6 +5748,8 @@ and expr_prefix_ops st t operand frame start level rest = function
           restore_rewind_frame st frame;
           expr_prefix_ops st t operand frame start level rest ops
     )
+  | Token (token, (Prefix _ as op)) :: ops when not (token_absent st token) ->
+      expr_prefix_ops st t operand frame start level rest (op :: ops)
   | _ :: ops ->
       expr_prefix_ops st t operand frame start level rest ops
 

@@ -169,6 +169,44 @@ let http () =
     )
     [ 1; 64; len ]
 
+let operators () =
+  let levels =
+    [
+      [ "||" ];
+      [ "&&" ];
+      [ "|" ];
+      [ "^" ];
+      [ "&" ];
+      [ "=="; "!=" ];
+      [ "<="; ">="; "<"; ">" ];
+      [ "<<"; ">>" ];
+      [ "+"; "-" ];
+      [ "*"; "/"; "%" ];
+    ]
+  in
+  let after () a b = ((a * 31) + b) land 0xffff in
+  let longhand token =
+    infix_left (fun () ->
+        literal token;
+        after ()
+    )
+  in
+  let count = 1024 in
+  let input = repeat count "1+" ^ "1" in
+  let expected = List.fold_left (after ()) 1 (List.init count (fun _ -> 1)) in
+  List.iter
+    (fun (name, operator) ->
+      let table = List.map (List.map operator) levels in
+      measure name "parse" input (String.length input) count 100 expected
+        (fun () ->
+          get (parse input (fun () -> expression ~operand:integer table))
+      )
+    )
+    [
+      ("operators_longhand", longhand);
+      ("operators_token", fun token -> infix_left ~token after);
+    ]
+
 let full parser () =
   let v = parser () in
   end_of_input ();
@@ -351,6 +389,7 @@ let () =
   print_endline
     "case,runner,input_bytes,chunk_bytes,values_per_iteration,iterations,samples,median_ns_per_value,min_ns_per_value,max_ns_per_value,allocated_bytes_per_value,minor_words_per_value,MB_per_s";
   http ();
+  operators ();
   records ();
   List.iter pipeline [ 8; 128; 512 ];
   List.iter diagnostics [ 1; 100; 1000 ];

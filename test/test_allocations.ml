@@ -965,6 +965,16 @@ let mul = Parseff.infix_left (token '*' ( * ))
 
 let table = Parseff.[ [ add; infix_left (token '-' ( - )) ]; [ mul ] ]
 
+let token_table =
+  Parseff.
+    [
+      [
+        infix_left ~token:"+" (fun () -> ( + ));
+        infix_left ~token:"-" (fun () -> ( - ));
+      ];
+      [ infix_left ~token:"*" (fun () -> ( * )) ];
+    ]
+
 let operator () =
   match Parseff.peek_char () with
   | Some '+' ->
@@ -999,6 +1009,16 @@ let test_operators () =
         67.,
         "1+2*3+4",
         fun () -> Parseff.expression ~operand:digit table
+      );
+      ( "expression with ~token",
+        46.,
+        "1",
+        fun () -> Parseff.expression ~operand:digit token_table
+      );
+      ( "expression with ~token",
+        66.,
+        "1+2+3",
+        fun () -> Parseff.expression ~operand:digit token_table
       );
       ("precedence", 13., "1", fun () -> Parseff.precedence ~operator digit);
       ("precedence", 39., "1+2+3", fun () -> Parseff.precedence ~operator digit);
