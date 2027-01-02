@@ -30,7 +30,15 @@ one release step; apply them in order when you skip a release.
   {tr
     {td [match e.kind with Expected { items; _ }] over every [expected]}
     {td add a case for [End_of_frame], reported for bytes left in a
-        {!val:Parseff.within} frame and by [end_of_input] inside one}}}
+        {!val:Parseff.within} frame and by [end_of_input] inside one}}
+  {tr
+    {td [(c : Parseff.context)] on an item of [e.contexts]}
+    {td [(c : Parseff.context_frame)]; {!type:Parseff.context} is now the type
+        of [~tag]}}
+  {tr
+    {td [Enter { name; pos }], [Return { name; start; stop }],
+        [Fail { name; start; pos }]}
+    {td add [tag] or [_] to the pattern}}}
 
 {1 From 0.5 to 0.6}
 

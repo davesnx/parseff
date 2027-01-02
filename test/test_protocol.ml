@@ -1191,7 +1191,7 @@ let check_limit_contexts name ~limit ~range = function
         (l, (e.range.start, e.range.stop));
       Alcotest.(check (list string))
         (name ^ " contexts") [ "outer"; "inner" ]
-        (List.map (fun (c : Parseff.context) -> c.name) e.contexts)
+        (List.map (fun (c : Parseff.context_frame) -> c.name) e.contexts)
   | Error e ->
       Alcotest.failf "%s: expected Limit_exceeded, got %s" name
         (Parseff.error_message e)

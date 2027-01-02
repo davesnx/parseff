@@ -186,7 +186,7 @@ type Parseff.custom_error += Soft
 let show_error (e : Parseff.error) =
   let contexts =
     List.map
-      (fun (c : Parseff.context) -> Printf.sprintf "%s@%d" c.name c.start)
+      (fun (c : Parseff.context_frame) -> Printf.sprintf "%s@%d" c.name c.start)
       e.contexts
   in
   let message = Parseff.error_message e in
@@ -373,11 +373,11 @@ type outcome = {
 }
 
 let show_event = function
-  | Parseff.Enter { name; pos } ->
+  | Parseff.Enter { name; pos; _ } ->
       Printf.sprintf "enter %s@%d" name pos
-  | Parseff.Return { name; start; stop } ->
+  | Parseff.Return { name; start; stop; _ } ->
       Printf.sprintf "exit %s@%d..%d" name start stop
-  | Parseff.Fail { name; start; pos } ->
+  | Parseff.Fail { name; start; pos; _ } ->
       Printf.sprintf "fail %s@%d from %d" name pos start
   | Parseff.Captured { start; error } ->
       Printf.sprintf "captured @%d: %s" start (show_error error)

@@ -141,7 +141,15 @@ starting position, reported outermost first in [error.contexts] and printed as
 for constructs with an opening token (such as arrays or blocks) so multi-line
 error reports draw a bracket from the opener to the failure.
 
-{@ocaml skip[val context : ?delimited:bool -> ?start:int -> string -> (unit -> 'a) -> 'a]}
+Pass [~tag] to identify the construct in code. The tag appears on the
+{!type:Parseff.context_frame} and in [Enter], [Return] and [Fail] trace
+events. Both printers use the name. See {{!page:errors}Errors} for an example.
+
+{@ocaml skip[
+val context :
+  ?delimited:bool -> ?start:int -> ?tag:context ->
+  string -> (unit -> 'a) -> 'a
+]}
 
 {@ocaml[
 let array_parser value () =

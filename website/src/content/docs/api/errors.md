@@ -104,6 +104,27 @@ let dot () = Parseff.expect "a dot separator" (fun () -> Parseff.char '.')
 
 [`Parseff.context`](./Parseff.md#val-context) names a grammar construct so failures inside it report `* while parsing <name>`. [`Parseff.cut`](./Parseff.md#val-cut) seals backtracking frames inside the enclosing `context` so a later failure becomes the parse error instead of retrying outer alternatives. See [`combinators`](./combinators.md).
 
+Use `~tag` to identify a construct independently of its printed name. For example, a JSON parser can keep the keys leading to a malformed value:
+
+```ocaml
+type Parseff.context += Member of string
+
+let member key value () =
+  let start = Parseff.position () in
+  let name = key () in
+  Parseff.context ~start ~tag:(Member name) "object member" (fun () ->
+      let _ = Parseff.char ':' in
+      value ())
+
+let keys (e : Parseff.error) =
+  List.filter_map
+    (fun (frame : Parseff.context_frame) ->
+      match frame.tag with Some (Member key) -> Some key | _ -> None)
+    e.contexts
+```
+
+A frame is reported only when the failure is past its start, so `~start` opens the context at the key: a value that is wrong at its first byte still has one. Frames run from outermost to innermost. Untagged frames have `tag = None`.
+
 To collect multiple errors and keep parsing, see the [Error recovery](./error-recovery.md) guide.
 
 ## Furthest-failure selection
@@ -124,7 +145,7 @@ type error = private {
   kind : error_kind;
   range : range;
   location : location option;
-  contexts : context list;
+  contexts : context_frame list;
   notes : note list;
   help : string option;
   excerpt : excerpt;

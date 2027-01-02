@@ -387,11 +387,11 @@ let test_trace_across_values () =
   let trace (e : Parseff.trace_event) =
     let s =
       match e with
-      | Parseff.Enter { name; pos } ->
+      | Parseff.Enter { name; pos; _ } ->
           Printf.sprintf "enter %s %d" name pos
-      | Parseff.Return { name; start; stop } ->
+      | Parseff.Return { name; start; stop; _ } ->
           Printf.sprintf "exit %s %d %d" name start stop
-      | Parseff.Fail { name; start; pos } ->
+      | Parseff.Fail { name; start; pos; _ } ->
           Printf.sprintf "fail %s %d %d" name start pos
       | Parseff.Captured { start; error } ->
           Printf.sprintf "captured %d %s" start (Parseff.error_message error)
