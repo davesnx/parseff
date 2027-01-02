@@ -4672,6 +4672,56 @@ let test_expect_relabels_after_duplicate_overflow () =
     )
     [ 62; 63; 64; 100 ]
 
+let test_large_alternatives_keep_errors () =
+  let literals prefix n =
+    List.init n (fun i () -> Parseff.literal (Printf.sprintf "%s%04d" prefix i))
+  in
+  let check name expected parser =
+    match Parseff.parse "!" parser with
+    | Stdlib.Error { kind = Expected { items = first, rest; more; _ }; _ } ->
+        let items =
+          List.map
+            (function
+              | Parseff.Literal s | Parseff.Label s ->
+                  s
+              | _ ->
+                  Alcotest.fail "expected a literal or a label"
+              )
+            (first :: rest)
+        in
+        Alcotest.(check (list string))
+          (name ^ ": first items")
+          (List.init 64 (Printf.sprintf "k%04d"))
+          items;
+        Alcotest.(check int) (name ^ ": total") expected (64 + more)
+    | _ ->
+        Alcotest.fail "expected Expected"
+  in
+  List.iter
+    (fun (n, distinct, with_label, with_reused) ->
+      let alternatives = literals "k" n in
+      let one_of ps () = Parseff.one_of ps in
+      let labeled () =
+        Parseff.expect "label" (one_of (literals "k" 70 @ literals "x" 5))
+      in
+      let name = Printf.sprintf "%d alternatives" n in
+      check name distinct (one_of alternatives);
+      check (name ^ " twice") distinct (one_of (alternatives @ alternatives));
+      check (name ^ " and a label") with_label
+        (one_of (alternatives @ [ labeled; labeled ]));
+      check
+        (name ^ ", a label and its items")
+        with_reused
+        (one_of (alternatives @ [ labeled ] @ literals "x" 5))
+    )
+    [
+      (70, 70, 71, 76);
+      (200, 200, 201, 206);
+      (1000, 1000, 1001, 1006);
+      (1060, 1060, 1061, 1064);
+      (1400, 1064, 1064, 1064);
+    ]
+
 let test_char_and_one_byte_literal_print_once () =
   Alcotest.(check string)
     "one item" "expected ',', found '!'"
@@ -5189,6 +5239,8 @@ let () =
             test_expect_relabels_after_duplicates;
           test_case "expect relabels after duplicate overflow" `Quick
             test_expect_relabels_after_duplicate_overflow;
+          test_case "large alternatives keep errors" `Quick
+            test_large_alternatives_keep_errors;
           test_case "char and one-byte literal print once" `Quick
             test_char_and_one_byte_literal_print_once;
         ]
