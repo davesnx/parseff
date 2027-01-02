@@ -136,8 +136,12 @@ let dot () = Parseff.expect "a dot separator" (fun () -> Parseff.char '.')
 
 [`Parseff.context`](./Parseff.md#val-context) attaches a construct name to failures strictly past its starting position, reported outermost first in `error.contexts` and printed as `* while parsing <name>` by [`Parseff.render_error`](./Parseff.md#val-render_error). Pass `~delimited:true` for constructs with an opening token (such as arrays or blocks) so multi-line error reports draw a bracket from the opener to the failure.
 
+Pass `~tag` to identify the construct in code. The tag appears on the [`Parseff.context_frame`](./Parseff.md#type-context_frame) and in `Enter`, `Return` and `Fail` trace events. Both printers use the name. See [Errors](./errors.md) for an example.
+
 ```ocaml
-val context : ?delimited:bool -> ?start:int -> string -> (unit -> 'a) -> 'a
+val context :
+  ?delimited:bool -> ?start:int -> ?tag:context ->
+  string -> (unit -> 'a) -> 'a
 ```
 
 ```ocaml

@@ -16,6 +16,14 @@ type response = {
 
 type body = No_body | Data of int | Form of (string * string) list
 
+type Parseff.context +=
+  | Head
+  | Method
+  | Request_target
+  | Header_section
+  | Trailer_section
+  | Body
+
 type Parseff.custom_error +=
   | Bad_framing of string
   | Unsupported_coding of string
@@ -123,8 +131,8 @@ let field () =
   crlf ();
   (name, trim_ows value)
 
-let fields name () =
-  Parseff.context name (fun () ->
+let fields name tag () =
+  Parseff.context ~tag name (fun () ->
       let fields = Parseff.many ~at_most:max_headers field in
       crlf ();
       fields
@@ -133,14 +141,14 @@ let fields name () =
 let request_head () =
   if Parseff.peek_char () = Some '\r' then crlf ();
   let meth =
-    Parseff.context "method" (fun () ->
+    Parseff.context ~tag:Method "method" (fun () ->
         Parseff.take_while_in ~at_least:1 ~at_most:max_method ~label:"method"
           tchar
     )
   in
   let _ = Parseff.char ' ' in
   let target =
-    Parseff.context "request target" (fun () ->
+    Parseff.context ~tag:Request_target "request target" (fun () ->
         Parseff.take_while_in ~at_least:1 ~at_most:max_target
           ~label:"request target" target_char
     )
@@ -148,7 +156,7 @@ let request_head () =
   let _ = Parseff.char ' ' in
   let version = version () in
   crlf ();
-  let headers = fields "header section" () in
+  let headers = fields "header section" Header_section () in
   { meth; target; version; headers }
 
 let status () =
@@ -164,7 +172,7 @@ let status () =
       Parseff.fail (Printf.sprintf "status code too long: %S" code)
 
 let folded_fields () =
-  Parseff.context "header section" (fun () ->
+  Parseff.context ~tag:Header_section "header section" (fun () ->
       let start = Parseff.position () in
       let line () =
         match Parseff.peek_char () with
@@ -310,7 +318,7 @@ let chunked_body ?(max_body = default_max_body) on_data () =
     end
   in
   let total = chunks 0 in
-  let trailers = fields "trailer section" () in
+  let trailers = fields "trailer section" Trailer_section () in
   (total, trailers)
 
 let form_char () =
@@ -415,7 +423,7 @@ let response_body ?(max_body = default_max_body) ~meth (head : response) on_data
     body ~max_body ~version:head.version head.headers on_data
   else
     let total = ref 0 in
-    Parseff.context "body" (fun () ->
+    Parseff.context ~tag:Body "body" (fun () ->
         Parseff.Iter.take_while_in ~at_most:max_body any_byte (fun piece ->
             total := !total + Parseff.Slice.length piece;
             on_data piece
@@ -424,32 +432,33 @@ let response_body ?(max_body = default_max_body) ~meth (head : response) on_data
     Data !total
 
 let request ?max_body on_data () =
-  let head = Parseff.context "head" request_head in
+  let head = Parseff.context ~tag:Head "head" request_head in
   Parseff.commit ();
   let body = body ?max_body ~version:head.version head.headers on_data in
   (head, body)
 
 let status_of_error (e : Parseff.error) =
   let innermost =
-    match List.rev e.contexts with c :: _ -> c.name | [] -> ""
+    match List.rev e.contexts with c :: _ -> c.tag | [] -> None
   in
   match e.kind with
-  | Parseff.Limit_exceeded _ when innermost = "method" ->
+  | Parseff.Limit_exceeded _ when innermost = Some Method ->
       (501, "Not Implemented")
   | Custom (Unsupported_coding _) ->
       (501, "Not Implemented")
   | Custom (Body_too_large _) ->
       (413, "Content Too Large")
-  | Parseff.Limit_exceeded _ when innermost = "body" ->
+  | Parseff.Limit_exceeded _ when innermost = Some Body ->
       (413, "Content Too Large")
-  | Parseff.Limit_exceeded _ when innermost = "request target" ->
+  | Parseff.Limit_exceeded _ when innermost = Some Request_target ->
       (414, "URI Too Long")
   | Parseff.Limit_exceeded _
-    when innermost = "header section" || innermost = "trailer section" ->
+    when innermost = Some Header_section || innermost = Some Trailer_section ->
       (431, "Request Header Fields Too Large")
   | Backtrack_window_exceeded _
-    when List.exists (fun (c : Parseff.context) -> c.name = "head") e.contexts
-    ->
+    when List.exists
+           (fun (c : Parseff.context_frame) -> c.tag = Some Head)
+           e.contexts ->
       (431, "Request Header Fields Too Large")
   | Backtrack_window_exceeded _ ->
       (413, "Content Too Large")

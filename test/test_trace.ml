@@ -1,10 +1,45 @@
+type Parseff.context += Member of string
+
+let test_context_tag () =
+  let events = ref [] in
+  let trace event = events := event :: !events in
+  let parser () =
+    Parseff.context ~tag:(Member "id") "field" (fun () ->
+        let _ =
+          Parseff.context ~tag:(Member "a") "letter" (fun () -> Parseff.char 'a')
+        in
+        Parseff.context "suffix" (fun () -> Parseff.literal "bc")
+    )
+  in
+  let result = Parseff.parse ~trace "abx" parser in
+  ( match List.rev !events with
+  | [
+   Parseff.Enter { tag = Some (Member "id"); _ };
+   Parseff.Enter { tag = Some (Member "a"); _ };
+   Parseff.Return { tag = Some (Member "a"); _ };
+   Parseff.Enter { tag = None; _ };
+   Parseff.Fail { tag = None; _ };
+   Parseff.Fail { tag = Some (Member "id"); _ };
+  ] ->
+      ()
+  | _ ->
+      Alcotest.fail "expected tags on entry and exit"
+  );
+  match result with
+  | Error
+      { contexts = [ { tag = Some (Member "id"); _ }; { tag = None; _ } ]; _ }
+    ->
+      ()
+  | _ ->
+      Alcotest.fail "expected the member key on the error"
+
 let show (e : Parseff.trace_event) =
   match e with
-  | Parseff.Enter { name; pos } ->
+  | Parseff.Enter { name; pos; _ } ->
       Printf.sprintf "enter %s %d" name pos
-  | Parseff.Return { name; start; stop } ->
+  | Parseff.Return { name; start; stop; _ } ->
       Printf.sprintf "exit %s %d %d" name start stop
-  | Parseff.Fail { name; start; pos } ->
+  | Parseff.Fail { name; start; pos; _ } ->
       Printf.sprintf "fail %s %d %d" name start pos
   | Parseff.Captured { start; error } ->
       Printf.sprintf "captured %d %d %s" start error.range.start
@@ -504,6 +539,7 @@ let () =
             test_fail_pos_ignores_earlier_failures;
           Alcotest.test_case "fail position is the parser position" `Quick
             test_fail_pos_is_parser_position;
+          Alcotest.test_case "context tag" `Quick test_context_tag;
           Alcotest.test_case "many iterations" `Quick test_many_iterations;
           Alcotest.test_case "look_ahead" `Quick test_look_ahead;
           Alcotest.test_case "fail and error" `Quick test_fail_and_error;

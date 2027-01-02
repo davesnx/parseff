@@ -42,8 +42,8 @@
     silence it per file with [[@@@alert "-unstable"]].
 
     1.x releases may add constructors to {!type:trace_event} and fields to
-    {!type:location}, {!type:context}, and {!type:error} (match those records
-    with [_]). {!type:error_kind}, {!type:expected}, {!type:found},
+    {!type:location}, {!type:context_frame}, and {!type:error} (match those
+    records with [_]). {!type:error_kind}, {!type:expected}, {!type:found},
     {!type:range}, and {!type:note} are fixed until 2.0. *)
 
 (** {1 Locations} *)
@@ -107,9 +107,20 @@ type found = private
       (** A mismatched integer formatted in hexadecimal (such as [0x0002]) or a
           negative length passed to {!val:take} (such as [-1]). *)
 
-type context = private { name : string; start : int; delimited : bool }
+type context = ..
+(** Extensible variant that tags a {!val:context} for code that inspects errors,
+    as {!type:custom_error} does for {!val-error}. Extend with
+    [type Parseff.context += Header_section]. *)
+
+type context_frame = private {
+  name : string;
+  start : int;
+  delimited : bool;
+  tag : context option;
+}
 (** A construct open at the failure (see {!val:context}). [start] is the opening
-    byte offset; [delimited] is [true] for constructs with an opening token. *)
+    byte offset; [delimited] is [true] for constructs with an opening token;
+    [tag] is the [~tag] passed to {!val:context}. *)
 
 type note = { at : range option; text : string }
 (** Annotation attached via [~notes] on {!val:fail}, {!val-error}, or
@@ -172,7 +183,7 @@ type error = private {
   location : location option;
       (** 1-based line and [byte_col] of [range.start], or [None] in streaming
           when [range.start] precedes the buffered input. *)
-  contexts : context list;  (** Open constructs, outermost first. *)
+  contexts : context_frame list;  (** Open constructs, outermost first. *)
   notes : note list;
   help : string option;  (** Text passed via [~help]. *)
   proposals : proposal list;
@@ -372,11 +383,11 @@ type trace_event = private ..
 
 type trace_event +=
   private
-  | Enter of { name : string; pos : int }
+  | Enter of { name : string; tag : context option; pos : int }
         (** {!val:context} [name] started at byte offset [pos]. *)
-  | Return of { name : string; start : int; stop : int }
+  | Return of { name : string; tag : context option; start : int; stop : int }
         (** Construct returned after reading bytes from [start] to [stop]. *)
-  | Fail of { name : string; start : int; pos : int }
+  | Fail of { name : string; tag : context option; start : int; pos : int }
         (** Construct failed or raised at parser position [pos]. *)
   | Captured of { start : int; error : error }
         (** {!val:capture}, {!val:recover}, {!val:require}, or {!val:list}
@@ -941,8 +952,9 @@ val commit : unit -> unit
         )
     ]} *)
 
-val context : ?delimited:bool -> ?start:int -> string -> (unit -> 'a) -> 'a
-(** [context ?delimited ?start name parser] runs [parser] inside a named
+val context :
+  ?delimited:bool -> ?start:int -> ?tag:context -> string -> (unit -> 'a) -> 'a
+(** [context ?delimited ?start ?tag name parser] runs [parser] inside a named
     construct reported by {!render_error} when a failure occurs strictly past
     its start offset.
 
@@ -951,6 +963,9 @@ val context : ?delimited:bool -> ?start:int -> string -> (unit -> 'a) -> 'a
     - [~start] overrides the starting byte offset (default: current position),
       for example when a lookahead lexer already consumed the opener. Raises
       [Invalid_argument] if [start < 0] or [start > position ()].
+    - [~tag] is stored in the error's {!type:context_frame} and in trace events,
+      so code can match on the construct instead of on [name]. Rendering prints
+      only [name].
     - When two failures tie at the furthest position, the first group's context
       chain is kept.
     - Inside [context], {!cut} decides the whole construct so outer frames

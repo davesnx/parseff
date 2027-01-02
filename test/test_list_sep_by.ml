@@ -550,7 +550,9 @@ let test_outer_false () =
     in
     ignore r;
     List.concat_map
-      (fun (e : error) -> List.map (fun (c : context) -> c.name) e.contexts)
+      (fun (e : error) ->
+        List.map (fun (c : context_frame) -> c.name) e.contexts
+      )
       (Diagnostics.to_list d)
   in
   Alcotest.(check (list string)) "default" [ "list"; "element" ] (run None);

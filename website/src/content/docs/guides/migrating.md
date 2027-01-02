@@ -17,6 +17,8 @@ How to update code written for an older Parseff release. Each section covers one
 | `~keep:(fun entry inner -> ...)` on entries | `~keep:(fun e inner -> ...)` on `error` values |
 | `take_while ~set:cs pred`, `skip_while ~set:cs pred`, `Slice.take_while ~set:cs pred`, `Iter.take_while ~set:cs pred f` | `take_while_in cs`, `skip_while_in cs`, `Slice.take_while_in cs`, `Iter.take_while_in cs f` |
 | `match e.kind with Expected { items; _ }` over every `expected` | add a case for `End_of_frame`, reported for bytes left in a [`Parseff.within`](./Parseff.md#val-within) frame and by `end_of_input` inside one |
+| `(c : Parseff.context)` on an item of `e.contexts` | `(c : Parseff.context_frame)`; [`Parseff.context`](./Parseff.md#type-context) is now the type of `~tag` |
+| `Enter { name; pos }`, `Return { name; start; stop }`, `Fail { name; start; pos }` | add `tag` or `_` to the pattern |
 
 ## From 0.5 to 0.6
 
