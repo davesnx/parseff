@@ -1889,6 +1889,18 @@ let test_failure_punches_through_or_streaming () =
       Alcotest.fail "Unexpected error type"
 
 let test_whitespace () =
+  for n = 31 to 65 do
+    let spaces = String.make n ' ' in
+    let input = spaces ^ "\t\nX" ^ spaces in
+    let parser () =
+      Parseff.skip_whitespace ();
+      Parseff.literal "X";
+      Parseff.whitespace ()
+    in
+    Alcotest.(check (result string reject))
+      "stop at first non-whitespace" (Ok spaces)
+      (Result.map_error Parseff.error_message (Parseff.parse input parser))
+  done;
   match
     Parseff.parse ~consume:`Partial "  \t\nX" (fun () -> Parseff.whitespace ())
   with

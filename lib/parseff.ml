@@ -1304,11 +1304,17 @@ let[@inline always] zero_bytes x =
 let[@inline always] find_byte s from limit byte word =
   let i = ref from in
   while
-    !i + 8 <= limit
-    && zero_bytes (Int64.logxor (Bytes.get_int64_ne s !i) word) = 0L
+    !i + 16 <= limit
+    &&
+    let a = zero_candidates (Int64.logxor (bytes_get64u s !i) word) in
+    let b = zero_candidates (Int64.logxor (bytes_get64u s (!i + 8)) word) in
+    Int64.logand (Int64.logor a b) 0x8080808080808080L = 0L
   do
-    i := !i + 8
+    i := !i + 16
   done;
+  if !i + 8 <= limit && zero_bytes (Int64.logxor (bytes_get64u s !i) word) = 0L
+  then
+    i := !i + 8;
   while !i < limit && Bytes.unsafe_get s !i <> byte do
     incr i
   done;
@@ -3885,6 +3891,27 @@ let[@inline always] scan_run (type r) (result : r scan_result) ~name at_least
   | Skip ->
       ()
 
+let[@inline never] skip_short_misses inp miss limit t =
+  let k = ref 1 in
+  while Bytes.get inp (miss + !k) = t.[!k] do
+    incr k
+  done;
+  let k = !k in
+  let repeat c = Int64.mul (Int64.of_int (Char.code c)) 0x0101010101010101L in
+  let first = repeat (String.unsafe_get t 0) in
+  let other = repeat (String.unsafe_get t k) in
+  let i = ref (miss + 1) in
+  while
+    !i + 8 <= limit
+    &&
+    let a = Int64.logxor (bytes_get64u inp !i) first in
+    let b = Int64.logxor (bytes_get64u inp (!i + k)) other in
+    zero_bytes (Int64.logor a b) = 0L
+  do
+    i := !i + 8
+  done;
+  !i
+
 let[@inline never] find_terminator st ~name ~keep_from ~at_most ?label t =
   let m = String.length t in
   if m = 0 then invalid_arg (name ^ ": empty terminator");
@@ -3958,6 +3985,8 @@ let[@inline never] find_terminator st ~name ~keep_from ~at_most ?label t =
       if !i < lim && not long then
         begin if m = 1 || literal_at_offset inp !i t m then
           found := !i + base
+        else if lim - !i > 8 then
+          i := skip_short_misses inp !i lim t
         else
           incr i
         end
@@ -5793,15 +5822,19 @@ let rec optional (p : unit -> 'a) : 'a option =
       State.pop_rewind_frame st frame;
       raise exn
 
+let[@tail_mod_cons] rec count_loop p n =
+  if n >= 2 then
+    let a = p () in
+    let b = p () in
+    a :: b :: count_loop p (n - 2)
+  else if n = 1 then
+    [ p () ]
+  else
+    []
+
 let count n (p : unit -> 'a) : 'a list =
   if n < 0 then invalid_arg "Parseff.count: n must be at least 0";
-  let rec loop acc i =
-    if i <= 0 then
-      List.rev acc
-    else
-      loop (p () :: acc) (i - 1)
-  in
-  loop [] n
+  count_loop p n
 
 let expect label p =
   let st = get_state () in
@@ -6166,11 +6199,26 @@ let[@inline] letter () = satisfy ~label:"letter" is_letter_char
 let[@inline always] is_whitespace c =
   c <= ' ' && (c = ' ' || c = '\t' || c = '\n' || c = '\r')
 
+let[@inline never] skip_spaces inp start len =
+  let i = ref start in
+  while
+    !i + 32 <= len
+    && bytes_get64u inp !i = 0x2020202020202020L
+    && bytes_get64u inp (!i + 8) = 0x2020202020202020L
+    && bytes_get64u inp (!i + 16) = 0x2020202020202020L
+    && bytes_get64u inp (!i + 24) = 0x2020202020202020L
+  do
+    i := !i + 32
+  done;
+  !i
+
 let[@inline always] scan_whitespace st ~keep_from start =
   let base = st.base in
   let inp = st.input in
   let len = st.input_len - base in
   let i = ref (start - base) in
+  if !i + 32 <= len && Bytes.unsafe_get inp !i = ' ' then
+    i := skip_spaces inp !i len;
   while !i < len && is_whitespace (Bytes.unsafe_get inp !i) do
     incr i
   done;
